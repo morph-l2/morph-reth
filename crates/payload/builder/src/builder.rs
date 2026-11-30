@@ -32,7 +32,7 @@ use reth_execution_types::BlockExecutionOutput;
 use reth_payload_builder::PayloadId;
 use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadBuilderError};
 use reth_payload_util::{BestPayloadTransactions, NoopPayloadTransactions, PayloadTransactions};
-use reth_primitives_traits::{FastInstant as Instant, Recovered, RecoveredBlock, SealedHeader};
+use reth_primitives_traits::{FastInstant as Instant, RecoveredBlock, SealedHeader};
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_storage_api::{StateProvider, StateProviderFactory};
 use reth_transaction_pool::{BestTransactionsAttributes, PoolTransaction, TransactionPool};
@@ -656,8 +656,6 @@ impl MorphPayloadBuilderCtx {
     fn execute_pool_transactions<BestTxs, Client, Pool>(
         &self,
         builder: &mut impl BlockBuilder<Primitives = morph_primitives::MorphPrimitives>,
-        state_provider: &(impl StateProvider + ?Sized),
-        next_block_attrs: &MorphNextBlockEnvAttributes,
         info: &mut ExecutionInfo,
         executed_txs: &mut Vec<Bytes>,
         best_txs: BestTxs,
@@ -678,24 +676,6 @@ impl MorphPayloadBuilderCtx {
             best_txs,
             breaker,
             || is_synchronized_canonical_parent(client, pool, parent_hash),
-            |tx| {
-                let Ok(evm_env) = self
-                    .evm_config
-                    .next_evm_env(self.parent(), next_block_attrs)
-                else {
-                    return false;
-                };
-                let tx_env = self.evm_config.tx_env(tx);
-                let mut clean_evm = self
-                    .evm_config
-                    .evm_with_env(StateProviderDatabase::new(state_provider), evm_env);
-                match clean_evm.validate_only(tx_env) {
-                    Err(revm::context::result::EVMError::Transaction(morph_err)) => {
-                        is_evictable_token_fee_error(&morph_err)
-                    }
-                    _ => false,
-                }
-            },
             |tx_hash| {
                 pool.remove_transactions(vec![tx_hash]);
             },
@@ -711,7 +691,6 @@ impl MorphPayloadBuilderCtx {
         mut best_txs: BestTxs,
         breaker: &PayloadBuildingBreaker,
         mut is_still_canonical_parent: impl FnMut() -> bool,
-        mut confirm_eviction_on_clean_parent: impl FnMut(&Recovered<MorphTxEnvelope>) -> bool,
         mut evict_from_pool: impl FnMut(B256),
     ) -> Result<Option<()>, PayloadBuilderError>
     where
@@ -835,9 +814,6 @@ impl MorphPayloadBuilderCtx {
                             && is_evictable_token_fee_error(error.as_ref())
                             && !info.executed_senders.contains(&tx.signer())
                             && is_still_canonical_parent()
-                            && (info.transaction_count == 0
-                                || (confirm_eviction_on_clean_parent(&tx)
-                                    && is_still_canonical_parent()))
                         {
                             tracing::debug!(
                                 target: "payload_builder",
@@ -1017,7 +993,7 @@ where
     // Create block builder
     let mut builder = ctx
         .evm_config
-        .builder_for_next_block(&mut db, ctx.parent(), next_block_attrs.clone())
+        .builder_for_next_block(&mut db, ctx.parent(), next_block_attrs)
         .map_err(PayloadBuilderError::other)?;
 
     // If the engine tree provided a sparse-trie state root handle, wire the
@@ -1062,8 +1038,6 @@ where
         if ctx
             .execute_pool_transactions(
                 &mut builder,
-                state_provider,
-                &next_block_attrs,
                 &mut info,
                 &mut executed_txs,
                 best_txs,
@@ -1954,7 +1928,6 @@ mod tests {
             best_txs,
             &breaker,
             || true,
-            |_| true,
             |hash| evicted.push(hash),
         )
         .expect("pool execution should complete");
@@ -2174,7 +2147,6 @@ mod tests {
             best_txs,
             &breaker,
             || true,
-            |_| true,
             |hash| evicted.push(hash),
         )
         .expect("pool execution should complete");
@@ -2188,9 +2160,8 @@ mod tests {
     }
 
     #[test]
-    fn test_execute_pool_transactions_does_not_evict_when_non_canonical_or_caused_by_in_block_state()
-     {
-        use alloy_consensus::{Sealable, Signed, TxEip1559};
+    fn test_execute_pool_transactions_does_not_evict_when_non_canonical_or_supplied_sender() {
+        use alloy_consensus::{Sealable, Signed};
         use alloy_primitives::{Signature, TxKind};
         use morph_primitives::{TxL1Msg, TxMorph};
         use morph_txpool::MorphPooledTransaction;
@@ -2219,29 +2190,7 @@ mod tests {
             (hash, MorphPooledTransaction::new(recovered, len))
         };
 
-        let make_eth_tx = |signer: Address, nonce: u64, tag: u8| {
-            let tx = TxEip1559 {
-                chain_id: 2818,
-                nonce,
-                gas_limit: 21_000,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 10,
-                to: TxKind::Call(Address::repeat_byte(0xee)),
-                ..Default::default()
-            };
-            let hash = B256::repeat_byte(tag);
-            let env = MorphTxEnvelope::Eip1559(Signed::new_unchecked(
-                tx,
-                Signature::test_signature(),
-                hash,
-            ));
-            let recovered = Recovered::new_unchecked(env, signer);
-            let len = recovered.encode_2718_len();
-            (hash, MorphPooledTransaction::new(recovered, len))
-        };
-
-        // 1. Non-canonical parent build (`can_evict_from_pool == false`): never evicts even
-        //    at `transaction_count == 0`.
+        // 1. Non-canonical parent build (`can_evict_from_pool == false`): never evicts.
         let sender_a = Address::repeat_byte(0x10);
         let (h_stale_inactive, tx_stale_inactive) = make_morph_tx(sender_a, 0, 0xa1);
         let mut outcomes = HashMap::new();
@@ -2267,7 +2216,6 @@ mod tests {
             },
             &breaker,
             || panic!("live canonical recheck should not run when can_evict_from_pool is false"),
-            |_| panic!("clean-parent check should not run when can_evict_from_pool is false"),
             |hash| evicted.push(hash),
         )
         .expect("pool execution should complete");
@@ -2276,56 +2224,7 @@ mod tests {
             "non-canonical parent build must never evict from global pool"
         );
 
-        // 2. In-block state mutation by an earlier transaction from another sender:
-        //    `h_mutated_in_block` is valid on clean parent (`confirm == false` -> NOT evicted),
-        //    whereas `h_broken_on_parent` also fails on clean parent (`confirm == true` -> evicted).
-        let sender_mutator = Address::repeat_byte(0x20);
-        let sender_victim = Address::repeat_byte(0x21);
-        let sender_broken = Address::repeat_byte(0x22);
-        let (h_mutator, tx_mutator) = make_eth_tx(sender_mutator, 0, 0xb1);
-        let (h_mutated_in_block, tx_mutated_in_block) = make_morph_tx(sender_victim, 0, 0xb2);
-        let (h_broken_on_parent, tx_broken_on_parent) = make_morph_tx(sender_broken, 0, 0xb3);
-
-        let mut outcomes = HashMap::new();
-        outcomes.insert(h_mutator, Ok(21_000));
-        outcomes.insert(
-            h_mutated_in_block,
-            Err(MorphInvalidTransaction::TokenTransferFailed {
-                reason: "paused mid-block".into(),
-            }),
-        );
-        outcomes.insert(
-            h_broken_on_parent,
-            Err(MorphInvalidTransaction::TokenBalanceQueryFailed),
-        );
-        let mut builder = ScriptedBlockBuilder::new(outcomes);
-        let mut info = ExecutionInfo::default();
-        let mut executed_txs = Vec::new();
-        let ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, vec![]);
-        let breaker = ctx.builder_config.breaker(30_000_000);
-        let mut evicted = Vec::new();
-
-        ctx.execute_pool_transactions_with_evictor(
-            &mut builder,
-            &mut info,
-            &mut executed_txs,
-            ScriptedPoolTxs {
-                txs: VecDeque::from([tx_mutator, tx_mutated_in_block, tx_broken_on_parent]),
-                marked_invalid: Vec::new(),
-            },
-            &breaker,
-            || true,
-            |tx| *tx.tx_hash() == h_broken_on_parent,
-            |hash| evicted.push(hash),
-        )
-        .expect("pool execution should complete");
-        assert_eq!(
-            evicted,
-            vec![h_broken_on_parent],
-            "only tx confirmed invalid on clean parent may be evicted after earlier txs ran"
-        );
-
-        // 3. Supplied L1 message from `sender_l1` seeds `info.executed_senders`, preventing
+        // 2. Supplied L1 message from `sender_l1` seeds `info.executed_senders`, preventing
         //    eviction of a subsequent failing pool tx from `sender_l1`.
         let sender_l1 = Address::repeat_byte(0x30);
         let l1_msg = TxL1Msg {
@@ -2369,7 +2268,6 @@ mod tests {
             },
             &breaker,
             || true,
-            |_| true,
             |hash| evicted.push(hash),
         )
         .expect("pool execution should complete");
@@ -2378,16 +2276,11 @@ mod tests {
             "sender with executed supplied L1 message in block must not be evicted"
         );
 
-        // 4. Mid-build canonical head advance / reorg (`can_evict_from_pool == true` at build
-        //    start, but `is_still_canonical_parent` flips to `false` before or during the
-        //    clean-parent check): must suppress global pool eviction in both cases.
-        let sender_race_zero = Address::repeat_byte(0x40);
-        let (h_race_zero, tx_race_zero) = make_morph_tx(sender_race_zero, 0, 0xd1);
+        // 3. Mid-build canonical head advance / reorg suppresses global pool eviction.
+        let sender_race = Address::repeat_byte(0x40);
+        let (h_race, tx_race) = make_morph_tx(sender_race, 0, 0xd1);
         let mut outcomes = HashMap::new();
-        outcomes.insert(
-            h_race_zero,
-            Err(MorphInvalidTransaction::TokenNotRegistered(99)),
-        );
+        outcomes.insert(h_race, Err(MorphInvalidTransaction::TokenNotRegistered(99)));
         let mut builder = ScriptedBlockBuilder::new(outcomes);
         let mut info = ExecutionInfo::default();
         let mut executed_txs = Vec::new();
@@ -2399,56 +2292,17 @@ mod tests {
             &mut info,
             &mut executed_txs,
             ScriptedPoolTxs {
-                txs: VecDeque::from([tx_race_zero]),
+                txs: VecDeque::from([tx_race]),
                 marked_invalid: Vec::new(),
             },
             &breaker,
             || false,
-            |_| panic!("clean-parent check should not run once canonical head moved"),
             |hash| evicted.push(hash),
         )
         .expect("pool execution should complete");
         assert!(
             evicted.is_empty(),
-            "canonical head advance mid-build must suppress pool eviction at transaction_count == 0"
-        );
-
-        // Also test head advancing *during* `confirm_eviction_on_clean_parent` (`transaction_count > 0`):
-        let sender_prev = Address::repeat_byte(0x41);
-        let sender_race_mid = Address::repeat_byte(0x42);
-        let (h_prev, tx_prev) = make_eth_tx(sender_prev, 0, 0xd2);
-        let (h_race_mid, tx_race_mid) = make_morph_tx(sender_race_mid, 0, 0xd3);
-        let mut outcomes = HashMap::new();
-        outcomes.insert(h_prev, Ok(21_000));
-        outcomes.insert(h_race_mid, Err(MorphInvalidTransaction::TokenNotActive(99)));
-        let mut builder = ScriptedBlockBuilder::new(outcomes);
-        let mut info = ExecutionInfo::default();
-        let mut executed_txs = Vec::new();
-        let mut canonical_checks = 0usize;
-        let mut evicted = Vec::new();
-        ctx.execute_pool_transactions_with_evictor(
-            &mut builder,
-            &mut info,
-            &mut executed_txs,
-            ScriptedPoolTxs {
-                txs: VecDeque::from([tx_prev, tx_race_mid]),
-                marked_invalid: Vec::new(),
-            },
-            &breaker,
-            || {
-                canonical_checks += 1;
-                // First check (before clean-parent EVM) sees head unchanged; second check
-                // (after clean-parent EVM) sees head moved to a newer block.
-                canonical_checks == 1
-            },
-            |_| true,
-            |hash| evicted.push(hash),
-        )
-        .expect("pool execution should complete");
-        assert_eq!(canonical_checks, 2);
-        assert!(
-            evicted.is_empty(),
-            "canonical head advance during clean-parent recheck must suppress pool eviction"
+            "canonical head advance mid-build must suppress pool eviction"
         );
     }
 

@@ -1804,22 +1804,36 @@ async fn validate_next_l1_msg_index_pre_jade_empty_l1_and_unpersisted_tree_paren
     assert!(c_status.is_valid());
 
     // `child_c` is now `AlreadySeen` in `follower`'s `tree_state`, and its parent `parent_p`
-    // is only in `tree_state` (`TreeHeaderCache`): tampering `next_l1_message_index` on
-    // `engine_newL2BlockV2` MUST fail!
+    // is only in `tree_state`: tampering `next_l1_message_index` on `new_payload` MUST fail
+    // via `convert_payload_to_block` without poisoning `invalid_headers`!
     let mut child_c_tampered = child_c.clone();
     child_c_tampered.next_l1_message_index = 99;
-    let err = import_l2_block(&follower, child_c_tampered)
-        .await
-        .expect_err(
-            "newL2BlockV2 must reject tampered next_l1_message_index with tree_state parent",
-        )
-        .to_string();
-    assert!(err.contains("invalid block.NextL1MsgIndex"), "got: {err}");
+    let tampered_status = follower
+        .inner
+        .add_ons_handle
+        .beacon_engine_handle
+        .new_payload(decode_sealed(&child_c_tampered)?)
+        .await?;
+    assert!(
+        tampered_status.is_invalid(),
+        "new_payload must reject tampered next_l1_message_index with tree_state parent: {tampered_status:?}"
+    );
+    assert!(
+        format!("{tampered_status:?}").contains("invalid block.NextL1MsgIndex"),
+        "unexpected validation error: {tampered_status:?}"
+    );
 
-    // Honest `child_c` reorgs `follower` onto `Genesis -> parent_p -> child_c` cleanly.
-    let imported_c = import_l2_block(&follower, child_c.clone()).await?;
-    assert_eq!(imported_c.hash_slow(), child_c.hash);
-    assert_eq!(canonical_snapshot(&follower)?.hash, child_c.hash);
+    // Honest `child_c` must still be valid (`invalid_headers` not poisoned).
+    let honest_status = follower
+        .inner
+        .add_ons_handle
+        .beacon_engine_handle
+        .new_payload(decode_sealed(&child_c)?)
+        .await?;
+    assert!(
+        honest_status.is_valid(),
+        "honest AlreadySeen child_c must remain valid: {honest_status:?}"
+    );
 
     Ok(())
 }

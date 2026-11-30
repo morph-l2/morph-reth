@@ -1740,17 +1740,18 @@ async fn assemble_on_non_canonical_parent_does_not_evict_canonical_valid_morph_t
     Ok(())
 }
 
-/// An earlier transaction in the same block (either a supplied L1 message or a higher-priority
-/// pool transaction from another sender) mutating Call-mode token state so `transfer` reverts
-/// (`MorphInvalidTransaction::TokenTransferFailed`) must NOT evict a `MorphTx` that is valid on
-/// the clean canonical parent; once that mutation IS committed to the canonical parent, the now
-/// genuinely-broken `MorphTx` IS evicted on subsequent canonical builds.
+/// M-M12: A Call-mode `MorphTx` whose token contract reverts on `transfer`
+/// (`MorphInvalidTransaction::TokenTransferFailed`) is evicted from the global pool when
+/// building on the synchronized canonical head, while eviction is suppressed during the
+/// async txpool maintenance lag window (`pool.last_seen_block_hash != parent_hash`).
 #[tokio::test(flavor = "multi_thread")]
-async fn in_block_token_mutation_does_not_evict_morph_tx_valid_on_clean_parent() -> eyre::Result<()>
+async fn broken_token_morph_tx_evicted_only_when_pool_synced_to_canonical_head() -> eyre::Result<()>
 {
     reth_tracing::init_test_tracing();
-    use morph_node::test_utils::L1MessageBuilder;
-    use morph_payload_types::AssembleL2BlockV2Params;
+    use alloy_consensus::Sealable;
+    use jsonrpsee::core::client::ClientT;
+    use morph_payload_types::{AssembleL2BlockV2Params, SafeL2Data};
+    use morph_primitives::MorphHeader;
     use reth_transaction_pool::{TransactionPool, TransactionPoolExt};
 
     let registry = alloy_primitives::address!("5300000000000000000000000000000000000021");
@@ -1772,7 +1773,7 @@ async fn in_block_token_mutation_does_not_evict_morph_tx_valid_on_clean_parent()
     let node = nodes.pop().unwrap();
     let genesis = super::helpers::canonical_snapshot(&node)?;
 
-    // Inject a valid Call-mode MorphTx (`fee_token_id = 1`) from account 1 (moderate priority fee).
+    // Inject a valid Call-mode MorphTx (`fee_token_id = 1`) from account 1 while the token works.
     let signer1 = wallet_at_index(1, wallet.chain_id);
     let morph_tx = MorphTxBuilder::new(wallet.chain_id, signer1, 0)
         .with_v0_token_fee(TEST_TOKEN_ID)
@@ -1782,82 +1783,41 @@ async fn in_block_token_mutation_does_not_evict_morph_tx_valid_on_clean_parent()
     let morph_tx_hash = node.rpc.inject_tx(morph_tx).await?;
     super::helpers::wait_until_pooled(&node, morph_tx_hash).await?;
 
+    // Commit Block 1 switching `TEST_TOKEN_ID` to `broken_token` using a deterministic supplied tx.
     let mut point_to_broken_calldata = Vec::with_capacity(64);
     point_to_broken_calldata.extend_from_slice(token_addr_slot.as_slice());
     point_to_broken_calldata.extend_from_slice(&broken_token_word);
-
-    // 1. Supplied L1 message mutates `L2TokenRegistry` mid-block so `MorphTx` hits
-    //    `TokenTransferFailed` in-block, while still valid on clean Genesis parent.
-    let l1_mutator = L1MessageBuilder::new(0)
-        .with_sender(Address::with_last_byte(0xaa))
-        .with_target(registry)
-        .with_data(point_to_broken_calldata.clone())
-        .with_gas_limit(100_000)
-        .build_encoded();
-    let l1_candidate = super::helpers::assemble_l2_block_v2(
-        &node,
-        AssembleL2BlockV2Params {
-            parent_hash: genesis.hash,
-            transactions: vec![l1_mutator],
-            timestamp: Some(1),
-        },
-    )
-    .await?;
-    assert_eq!(
-        l1_candidate.transactions.len(),
-        1,
-        "only the supplied L1 message should execute; MorphTx fails in-block"
-    );
-    assert!(
-        node.inner.pool.contains(&morph_tx_hash),
-        "supplied L1 message state mutation must NOT evict MorphTx valid on clean parent"
-    );
-
-    // 2. Higher-priority pool tx from `wallet` (account 0) mutates `L2TokenRegistry` mid-block.
-    let high_prio_mutator = MorphTxBuilder::new(wallet.chain_id, wallet.inner.clone(), 0)
+    let mutator_tx = MorphTxBuilder::new(wallet.chain_id, wallet.inner.clone(), 0)
         .with_v1_eth_fee()
         .with_to(registry)
         .with_data(point_to_broken_calldata)
         .with_fees(50_000_000_000, 50_000_000_000)
         .with_gas_limit(100_000)
         .build_signed()?;
-    let mutator_hash = node.rpc.inject_tx(high_prio_mutator).await?;
-    super::helpers::wait_until_pooled(&node, mutator_hash).await?;
-
-    let pool_candidate = super::helpers::assemble_l2_block_v2(
-        &node,
-        AssembleL2BlockV2Params {
-            parent_hash: genesis.hash,
-            transactions: vec![],
-            timestamp: Some(2),
-        },
-    )
-    .await?;
-    assert_eq!(
-        pool_candidate.transactions.len(),
-        1,
-        "only the high-priority mutator tx should execute"
-    );
-    assert!(
-        node.inner.pool.contains(&morph_tx_hash),
-        "in-block state mutation by another sender's pool tx must NOT evict MorphTx valid on clean parent"
-    );
-
-    // 3. Once `pool_candidate` IS imported as canonical Block 1, `TEST_TOKEN_ID` now fails
-    //    `TokenTransferFailed` on the clean canonical parent itself, so assembling Block 2
-    //    on Block 1 MUST evict `morph_tx_hash` from the global pool.
-    super::helpers::import_l2_block(&node, pool_candidate.clone()).await?;
-    super::helpers::wait_until_evicted(&node, mutator_hash).await?;
+    let client = node.auth_server_handle().http_client();
+    let block1: MorphHeader = client
+        .request(
+            "engine_newSafeL2Block",
+            (SafeL2Data {
+                number: 1,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(1_000_000),
+                timestamp: 1,
+                transactions: vec![mutator_tx],
+                parent_hash: Some(genesis.hash),
+            },),
+        )
+        .await?;
+    let block1_hash = block1.hash_slow();
 
     let deadline = tokio::time::Instant::now() + super::helpers::LOCAL_POLL_BUDGET;
-    while node.inner.pool.block_info().last_seen_block_hash != pool_candidate.hash {
+    while node.inner.pool.block_info().last_seen_block_hash != block1_hash {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(super::helpers::POLL_INTERVAL).await;
     }
 
-    // 3a. Simulate the async txpool maintenance lag window right after FCU advanced the
-    //     canonical head to `pool_candidate.hash` while `pool.block_info().last_seen_block_hash`
-    //     still points at `genesis.hash`: eviction is suppressed for that lagged tick.
+    // 1. Simulate async txpool maintenance lag (`last_seen_block_hash != parent_hash`):
+    //    eviction is suppressed for that lagged tick.
     let mut lagged_info = node.inner.pool.block_info();
     lagged_info.last_seen_block_hash = genesis.hash;
     node.inner.pool.set_block_info(lagged_info);
@@ -1865,9 +1825,9 @@ async fn in_block_token_mutation_does_not_evict_morph_tx_valid_on_clean_parent()
     let lagged_block2 = super::helpers::assemble_l2_block_v2(
         &node,
         AssembleL2BlockV2Params {
-            parent_hash: pool_candidate.hash,
+            parent_hash: block1_hash,
             transactions: vec![],
-            timestamp: Some(3),
+            timestamp: Some(2),
         },
     )
     .await?;
@@ -1877,18 +1837,18 @@ async fn in_block_token_mutation_does_not_evict_morph_tx_valid_on_clean_parent()
         "pool maintenance lag window (pool last_seen_block_hash != parent_hash) must suppress eviction"
     );
 
-    // 3b. Once `pool.block_info().last_seen_block_hash` catches up to `pool_candidate.hash`,
-    //     the next canonical build evicts the genuinely broken MorphTx cleanly.
+    // 2. Once `pool.block_info().last_seen_block_hash` catches up to `block1_hash`,
+    //    the next canonical build evicts the genuinely broken MorphTx cleanly.
     let mut synced_info = node.inner.pool.block_info();
-    synced_info.last_seen_block_hash = pool_candidate.hash;
+    synced_info.last_seen_block_hash = block1_hash;
     node.inner.pool.set_block_info(synced_info);
 
     let block2 = super::helpers::assemble_l2_block_v2(
         &node,
         AssembleL2BlockV2Params {
-            parent_hash: pool_candidate.hash,
+            parent_hash: block1_hash,
             transactions: vec![],
-            timestamp: Some(4),
+            timestamp: Some(3),
         },
     )
     .await?;
