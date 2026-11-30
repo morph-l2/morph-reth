@@ -1626,3 +1626,233 @@ async fn morph_tx_v2_self_delegation_executes_delegate_code_in_same_tx() -> eyre
 
     Ok(())
 }
+
+// =============================================================================
+// M-M12 regression tests: Call-mode alt-token fee pool eviction safety
+// =============================================================================
+
+/// Building a candidate block via `engine_assembleL2BlockV2` on an older non-canonical
+/// ancestor (where a Call-mode token was NOT yet active) must NOT evict a `MorphTx` that
+/// IS valid on the current canonical head.
+#[tokio::test(flavor = "multi_thread")]
+async fn assemble_on_non_canonical_parent_does_not_evict_canonical_valid_morph_tx()
+-> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    use alloy_consensus::TxReceipt;
+    use morph_payload_types::AssembleL2BlockV2Params;
+    use reth_provider::ReceiptProvider;
+    use reth_transaction_pool::TransactionPool;
+
+    let registry = alloy_primitives::address!("5300000000000000000000000000000000000021");
+    // Token 1 `decimals | isActive` packed slot in `test-genesis.json`:
+    // `0x1200` = decimals 18, `isActive = false`; `0x1201` = decimals 18, `isActive = true`.
+    let active_slot: B256 =
+        "0x53bdca72fa8d2e145a1b3bd11cde5bd75428acd18eac3d6adf4e06e7e637706f".parse()?;
+    let inactive_word = B256::from(U256::from(0x1200u64));
+    let active_word = B256::from(U256::from(0x1201u64));
+
+    // 7-byte runtime on L2TokenRegistry: `SSTORE(CALLDATALOAD(0), CALLDATALOAD(32))` (`6020355f355500`).
+    let (mut nodes, wallet) = TestNodeBuilder::new()
+        .with_account_code(registry, "0x6020355f355500")
+        .with_account_storage(registry, active_slot, inactive_word)
+        .build()
+        .await?;
+    let node = nodes.pop().unwrap();
+    let genesis = super::helpers::canonical_snapshot(&node)?;
+
+    // Block 1: activate `TEST_TOKEN_ID` on canonical chain.
+    let mut activate_calldata = Vec::with_capacity(64);
+    activate_calldata.extend_from_slice(active_slot.as_slice());
+    activate_calldata.extend_from_slice(active_word.as_slice());
+    let activate_tx = MorphTxBuilder::new(wallet.chain_id, wallet.inner.clone(), 0)
+        .with_v1_eth_fee()
+        .with_to(registry)
+        .with_data(activate_calldata)
+        .with_gas_limit(100_000)
+        .build_signed()?;
+    let activate_hash = node.rpc.inject_tx(activate_tx).await?;
+    super::helpers::wait_until_pooled(&node, activate_hash).await?;
+    let block1 = super::helpers::assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: genesis.hash,
+            transactions: vec![],
+            timestamp: Some(1),
+        },
+    )
+    .await?;
+    super::helpers::import_l2_block(&node, block1.clone()).await?;
+    super::helpers::wait_until_evicted(&node, activate_hash).await?;
+
+    // Inject a valid Call-mode MorphTx (`fee_token_id = 1`) from account 1 on canonical Block 1.
+    let signer1 = wallet_at_index(1, wallet.chain_id);
+    let morph_tx = MorphTxBuilder::new(wallet.chain_id, signer1, 0)
+        .with_v0_token_fee(TEST_TOKEN_ID)
+        .with_to(Address::with_last_byte(0x77))
+        .build_signed()?;
+    let morph_tx_hash = node.rpc.inject_tx(morph_tx).await?;
+    super::helpers::wait_until_pooled(&node, morph_tx_hash).await?;
+
+    // Assemble a candidate block on Genesis (Block 0), where `TEST_TOKEN_ID` is inactive
+    // (`MorphInvalidTransaction::TokenNotActive(1)`).
+    let stale_branch = super::helpers::assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: genesis.hash,
+            transactions: vec![],
+            timestamp: Some(10),
+        },
+    )
+    .await?;
+    assert!(
+        stale_branch.transactions.is_empty(),
+        "MorphTx must be skipped on stale parent where token was inactive"
+    );
+    assert!(
+        node.inner.pool.contains(&morph_tx_hash),
+        "non-canonical parent build must NOT evict canonical-valid MorphTx from global pool"
+    );
+
+    // Assembling & importing Block 2 on canonical Block 1 must include and execute the MorphTx cleanly.
+    let block2 = super::helpers::assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: block1.hash,
+            transactions: vec![],
+            timestamp: Some(2),
+        },
+    )
+    .await?;
+    assert_eq!(block2.transactions.len(), 1);
+    super::helpers::import_l2_block(&node, block2).await?;
+    super::helpers::wait_until_evicted(&node, morph_tx_hash).await?;
+    let receipt = node
+        .inner
+        .provider
+        .receipt_by_hash(morph_tx_hash)?
+        .expect("MorphTx receipt must exist");
+    assert!(receipt.status());
+
+    Ok(())
+}
+
+/// M-M12: A Call-mode `MorphTx` whose token contract reverts on `transfer`
+/// (`MorphInvalidTransaction::TokenTransferFailed`) is evicted from the global pool when
+/// building on the synchronized canonical head, while eviction is suppressed during the
+/// async txpool maintenance lag window (`pool.last_seen_block_hash != parent_hash`).
+#[tokio::test(flavor = "multi_thread")]
+async fn broken_token_morph_tx_evicted_only_when_pool_synced_to_canonical_head() -> eyre::Result<()>
+{
+    reth_tracing::init_test_tracing();
+    use alloy_consensus::Sealable;
+    use jsonrpsee::core::client::ClientT;
+    use morph_payload_types::{AssembleL2BlockV2Params, SafeL2Data};
+    use morph_primitives::MorphHeader;
+    use reth_transaction_pool::{TransactionPool, TransactionPoolExt};
+
+    let registry = alloy_primitives::address!("5300000000000000000000000000000000000021");
+    let token_addr_slot: B256 =
+        "0x53bdca72fa8d2e145a1b3bd11cde5bd75428acd18eac3d6adf4e06e7e637706d".parse()?;
+    let broken_token = Address::with_last_byte(0x99);
+    let mut broken_token_word = [0u8; 32];
+    broken_token_word[12..].copy_from_slice(broken_token.as_slice());
+
+    // `broken_token`: `balanceOf(address)` (`0x70a08231`) returns `U256::MAX` so balance checks
+    // pass, while `transfer(address,uint256)` reverts -> `TokenTransferFailed`.
+    let broken_token_runtime = "0x5f3560e01c6370a08231146011575f5ffd5b5f195f5260205ff3";
+
+    let (mut nodes, wallet) = TestNodeBuilder::new()
+        .with_account_code(registry, "0x6020355f355500")
+        .with_account_code(broken_token, broken_token_runtime)
+        .build()
+        .await?;
+    let node = nodes.pop().unwrap();
+    let genesis = super::helpers::canonical_snapshot(&node)?;
+
+    // Inject a valid Call-mode MorphTx (`fee_token_id = 1`) from account 1 while the token works.
+    let signer1 = wallet_at_index(1, wallet.chain_id);
+    let morph_tx = MorphTxBuilder::new(wallet.chain_id, signer1, 0)
+        .with_v0_token_fee(TEST_TOKEN_ID)
+        .with_to(Address::with_last_byte(0x77))
+        .with_fees(5_000_000_000, 1_000_000_000)
+        .build_signed()?;
+    let morph_tx_hash = node.rpc.inject_tx(morph_tx).await?;
+    super::helpers::wait_until_pooled(&node, morph_tx_hash).await?;
+
+    // Commit Block 1 switching `TEST_TOKEN_ID` to `broken_token` using a deterministic supplied tx.
+    let mut point_to_broken_calldata = Vec::with_capacity(64);
+    point_to_broken_calldata.extend_from_slice(token_addr_slot.as_slice());
+    point_to_broken_calldata.extend_from_slice(&broken_token_word);
+    let mutator_tx = MorphTxBuilder::new(wallet.chain_id, wallet.inner.clone(), 0)
+        .with_v1_eth_fee()
+        .with_to(registry)
+        .with_data(point_to_broken_calldata)
+        .with_fees(50_000_000_000, 50_000_000_000)
+        .with_gas_limit(100_000)
+        .build_signed()?;
+    let client = node.auth_server_handle().http_client();
+    let block1: MorphHeader = client
+        .request(
+            "engine_newSafeL2Block",
+            (SafeL2Data {
+                number: 1,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(1_000_000),
+                timestamp: 1,
+                transactions: vec![mutator_tx],
+                parent_hash: Some(genesis.hash),
+            },),
+        )
+        .await?;
+    let block1_hash = block1.hash_slow();
+
+    let deadline = tokio::time::Instant::now() + super::helpers::LOCAL_POLL_BUDGET;
+    while node.inner.pool.block_info().last_seen_block_hash != block1_hash {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(super::helpers::POLL_INTERVAL).await;
+    }
+
+    // 1. Simulate async txpool maintenance lag (`last_seen_block_hash != parent_hash`):
+    //    eviction is suppressed for that lagged tick.
+    let mut lagged_info = node.inner.pool.block_info();
+    lagged_info.last_seen_block_hash = genesis.hash;
+    node.inner.pool.set_block_info(lagged_info);
+
+    let lagged_block2 = super::helpers::assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: block1_hash,
+            transactions: vec![],
+            timestamp: Some(2),
+        },
+    )
+    .await?;
+    assert!(lagged_block2.transactions.is_empty());
+    assert!(
+        node.inner.pool.contains(&morph_tx_hash),
+        "pool maintenance lag window (pool last_seen_block_hash != parent_hash) must suppress eviction"
+    );
+
+    // 2. Once `pool.block_info().last_seen_block_hash` catches up to `block1_hash`,
+    //    the next canonical build evicts the genuinely broken MorphTx cleanly.
+    let mut synced_info = node.inner.pool.block_info();
+    synced_info.last_seen_block_hash = block1_hash;
+    node.inner.pool.set_block_info(synced_info);
+
+    let block2 = super::helpers::assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: block1_hash,
+            transactions: vec![],
+            timestamp: Some(3),
+        },
+    )
+    .await?;
+    assert!(block2.transactions.is_empty());
+    assert!(
+        !node.inner.pool.contains(&morph_tx_hash),
+        "genuinely broken MorphTx on clean canonical head MUST be evicted"
+    );
+
+    Ok(())
+}
