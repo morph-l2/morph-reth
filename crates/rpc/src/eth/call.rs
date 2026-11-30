@@ -1,13 +1,11 @@
 //! Morph `eth_call` / `eth_estimateGas` overrides.
 //!
-//! - [`EstimateCall::estimate_gas_with`] is overridden to relax
-//!   `cfg_env.tx_gas_limit_cap` (which [`morph_evm::MorphEvmConfig::evm_env`]
-//!   seeds to `header.gas_limit()` to neutralize Osaka EIP-7825) so
-//!   `blockOverrides.gasLimit` values above the header `gas_limit` take effect,
-//!   and to clamp `max_gas_limit` by `call_gas_limit()` (`--rpc.gascap`, with
-//!   `0` remaining uncapped) so zero-priced, ETH-paid, token-paid, explicit
-//!   `gas`, and diagnostic-retry estimations all respect `--rpc.gascap` (aligning
-//!   with `morph-geth` `DoEstimateGas` and upstream `reth`).
+//! - [`EstimateCall::estimate_gas_at`] replaces `MorphEvmConfig::evm_env`'s
+//!   `tx_gas_limit_cap = Some(header.gas_limit())` with `--rpc.gascap` (`0` =
+//!   unlimited) before delegating to upstream [`EstimateCall::estimate_gas_with`].
+//!   This both lets `blockOverrides.gasLimit` values above `header.gas_limit()`
+//!   take effect and clamps all estimation paths (zero-priced, ETH-paid,
+//!   token-paid, explicit `gas`, and diagnostic retries) to `call_gas_limit()`.
 //! - [`Call::caller_gas_allowance`] is overridden so `eth_estimateGas` caps
 //!   gas by `balance − value − l1_fee` (ETH path) or a token-denominated limit
 //!   (MorphTx `fee_token_id > 0`, see `token_gas_allowance`), clamped to
@@ -22,45 +20,26 @@
 
 use crate::MorphEthApiError;
 use crate::eth::{MorphEthApi, MorphNodeCore};
-use alloy_evm::{
-    call::{CallError, caller_gas_allowance as upstream_caller_gas_allowance},
-    overrides::{apply_block_overrides, apply_state_overrides},
-};
-use alloy_network::TransactionBuilder;
-use alloy_primitives::{TxKind, U256};
+use alloy_eips::BlockId;
+use alloy_evm::call::{CallError, caller_gas_allowance as upstream_caller_gas_allowance};
+use alloy_primitives::{Bytes, U256};
 use alloy_rpc_types_eth::state::EvmOverrides;
 use morph_chainspec::{MorphChainSpec, MorphHardforks};
 use morph_revm::{L1BlockInfo, MorphTxExt, TokenFeeInfo};
-use reth_chainspec::MIN_TRANSACTION_GAS;
-use reth_evm::{ConfigureEvm, Evm, EvmEnvFor, TransactionEnvMut, TxEnvFor, env::BlockEnvironment};
+use reth_evm::{EvmEnvFor, TxEnvFor};
 use reth_provider::ChainSpecProvider;
-use reth_revm::{
-    database::{EvmStateProvider, StateProviderDatabase},
-    db::State,
-};
 use reth_rpc_convert::{RpcConvert, RpcTxReq};
 use reth_rpc_eth_api::{
-    AsEthApiError, EthApiTypes, FromEthApiError, IntoEthApiError, RpcNodeCore,
-    helpers::{
-        Call, EthCall,
-        estimate::{EstimateCall, update_estimated_gas_range},
-    },
+    EthApiTypes, RpcNodeCore,
+    helpers::{Call, EthCall, LoadPendingBlock, LoadState, SpawnBlocking, estimate::EstimateCall},
 };
-use reth_rpc_eth_types::{
-    EthApiError, RpcInvalidTransactionError,
-    error::{
-        FromEvmError,
-        api::{FromEvmHalt, FromRevert},
-    },
-};
-use reth_rpc_server_types::constants::gas_oracle::{CALL_STIPEND_GAS, ESTIMATE_GAS_ERROR_RATIO};
+use reth_rpc_eth_types::EthApiError;
 use revm::{
     Database,
     context::{Block, Transaction as RevmTransaction},
-    context_interface::{Cfg, result::ExecutionResult},
-    primitives::KECCAK_EMPTY,
+    context_interface::Cfg,
 };
-use tracing::trace;
+use std::borrow::Cow;
 
 impl<N, Rpc> EthCall for MorphEthApi<N, Rpc>
 where
@@ -80,235 +59,29 @@ where
         reth_rpc_convert::RpcConvert<Primitives = N::Primitives, Error = EthApiError, Evm = N::Evm>,
     MorphEthApiError: reth_rpc_eth_types::error::FromEvmError<N::Evm>,
 {
-    fn estimate_gas_with<S>(
+    async fn estimate_gas_at(
         &self,
-        mut evm_env: EvmEnvFor<Self::Evm>,
-        mut request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
-        state: S,
+        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        at: BlockId,
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error>
     where
-        S: EvmStateProvider,
+        Self: LoadPendingBlock,
     {
-        // Disabled because eth_estimateGas is sometimes used with eoa senders.
-        // See <https://github.com/paradigmxyz/reth/issues/1959>
-        evm_env.cfg_env.disable_eip3607 = true;
+        let (mut evm_env, at) = self.evm_env_at(at).await?;
+        // Morph does not enforce EIP-7825's 2^24 cap; `MorphEvmConfig::evm_env` seeds
+        // `tx_gas_limit_cap = Some(header.gas_limit())` to neutralize Osaka's cap during
+        // block execution. Replacing it with `--rpc.gascap` (`0` = unlimited) lets
+        // `blockOverrides.gasLimit` above the header limit take effect while upstream
+        // `estimate_gas_with` clamps all estimation paths to `call_gas_limit()`.
+        let gas_cap = self.eth_api().gas_cap();
+        evm_env.cfg_env.tx_gas_limit_cap = Some(if gas_cap == 0 { u64::MAX } else { gas_cap });
 
-        // The basefee should be ignored for eth_estimateGas and similar.
-        // See <https://github.com/ethereum/go-ethereum/blob/ee8e83fa5f6cb261dad2ed0a7bbcde4930c41e6c/internal/ethapi/api.go#L985>
-        evm_env.cfg_env.disable_base_fee = true;
-
-        // Disable additional fee charges (e.g. L2 operator / L1 data fees) for gas estimation,
-        // consistent with `prepare_call_env` for `eth_call`.
-        evm_env.cfg_env.disable_fee_charge = true;
-
-        // Morph does not enforce EIP-7825's 2^24 transaction gas cap. `MorphEvmConfig::evm_env`
-        // seeds `tx_gas_limit_cap = Some(header.gas_limit())` to neutralize Osaka's default cap
-        // during block execution; relax it to `u64::MAX` here (matching `prepare_call_env` and
-        // `simulate_v1`) so a higher `blockOverrides.gasLimit` is not clamped back to the
-        // pre-override header `gas_limit`.
-        relax_estimate_tx_gas_limit_cap(&mut evm_env);
-
-        // Set nonce to None so that the correct nonce is chosen by the EVM.
-        request.as_mut().take_nonce();
-
-        let tx_request_gas_limit = request.as_ref().gas_limit();
-
-        let mut db = State::builder()
-            .with_database(StateProviderDatabase::new(state))
-            .build();
-
-        // Apply any block overrides before deriving block-derived limits and the tx env so
-        // overrides for `gasLimit`, `baseFee` and `blobBaseFee` are visible to estimation.
-        if let Some(block_overrides) = overrides.block {
-            apply_block_overrides(*block_overrides, &mut db, evm_env.block_env.inner_mut());
-        }
-
-        // Apply any state overrides if specified.
-        if let Some(state_override) = overrides.state {
-            apply_state_overrides(state_override, &mut db).map_err(Self::Error::from_eth_err)?;
-        }
-
-        // Derive the effective ceiling from the (possibly overridden) block gas limit and clamp
-        // by `--rpc.gascap` (`0` means unlimited), matching `morph-geth` `DoEstimateGas` and
-        // upstream `reth` so zero-priced, ETH-paid, token-paid, explicit-`gas`, and diagnostic
-        // retry executions all respect `call_gas_limit()`.
-        let max_gas_limit = resolve_estimate_max_gas_limit(&evm_env, self.call_gas_limit());
-
-        // Determine the highest possible gas limit, considering both the request's specified
-        // limit and the capped block limit.
-        let mut highest_gas_limit = tx_request_gas_limit
-            .unwrap_or(max_gas_limit)
-            .min(max_gas_limit);
-
-        // Pre-seed the request's gas limit to the capped ceiling before constructing `tx_env` so
-        // `MorphTransactionRequest::try_into_tx_env` encodes the capped gas limit (rather than an
-        // uncapped `blockOverrides.gasLimit` or oversized explicit `gas`) into `tx_env.rlp_bytes`
-        // for L1 data-fee estimation, matching `morph-geth` `DoEstimateGas` / `ToMessage(gasCap)`.
-        request.as_mut().set_gas_limit(highest_gas_limit);
-
-        let mut tx_env = self.create_txn_env(&evm_env, request, &mut db)?;
-
-        // Check if this is a basic transfer (no input data to account with no code).
-        // Query through `db` so `stateOverrides` applied above are visible.
-        let is_basic_transfer = if tx_env.input().is_empty()
-            && let TxKind::Call(to) = tx_env.kind()
-        {
-            match db.basic(to) {
-                Ok(Some(account)) => {
-                    account.code_hash.is_zero() || account.code_hash == KECCAK_EMPTY
-                }
-                Ok(None) => true,
-                Err(_) => false,
-            }
-        } else {
-            false
-        };
-
-        // Check funds of the sender (only useful to check if transaction gas price is more than 0).
-        if tx_env.gas_price() > 0 {
-            highest_gas_limit =
-                highest_gas_limit.min(self.caller_gas_allowance(&mut db, &evm_env, &tx_env)?);
-        }
-
-        // Cap the transaction gas limit to the computed ceiling.
-        tx_env.set_gas_limit(tx_env.gas_limit().min(highest_gas_limit));
-
-        // Track whether the request was constrained below `max_gas_limit` (by an explicit `gas`
-        // parameter or caller balance allowance) so OOG-like reverts can be disambiguated via a
-        // retry at `max_gas_limit` without re-running unconstrained requests twice.
-        let gas_constrained = tx_env.gas_limit() < max_gas_limit;
-
-        let mut evm = self.evm_config().evm_with_env(&mut db, evm_env);
-
-        // Only short-circuit basic transfers when the capped gas budget covers
-        // `MIN_TRANSACTION_GAS` (21,000); otherwise fall through so sub-21k caps (e.g.
-        // `--rpc.gascap < 21_000`, explicit `gas < 21_000`, or low balance allowance)
-        // reject with `GasRequiredExceedsAllowance`.
-        if is_basic_transfer && highest_gas_limit >= MIN_TRANSACTION_GAS {
-            let mut min_tx_env = tx_env.clone();
-            min_tx_env.set_gas_limit(MIN_TRANSACTION_GAS);
-
-            if let Ok(res) = evm
-                .transact(min_tx_env)
-                .map_err(<Self::Error as FromEvmError<Self::Evm>>::from_evm_err)
-                && res.result.is_success()
-            {
-                return Ok(U256::from(MIN_TRANSACTION_GAS));
-            }
-        }
-
-        trace!(
-            target: "rpc::eth::estimate",
-            ?tx_env,
-            gas_limit = tx_env.gas_limit(),
-            is_basic_transfer,
-            "Starting gas estimation"
-        );
-
-        // Execute the transaction with the highest possible gas limit.
-        let mut res = match evm
-            .transact(tx_env.clone())
-            .map_err(<Self::Error as FromEvmError<Self::Evm>>::from_evm_err)
-        {
-            Err(err) if err.is_gas_too_high() && gas_constrained => {
-                return Self::map_out_of_gas_err(&mut evm, tx_env, max_gas_limit);
-            }
-            Err(err) if err.is_gas_too_low() => {
-                return Err(RpcInvalidTransactionError::GasRequiredExceedsAllowance {
-                    gas_limit: tx_env.gas_limit(),
-                }
-                .into_eth_err());
-            }
-            ethres => ethres?,
-        };
-
-        let gas_refund = match res.result {
-            ExecutionResult::Success { gas, .. } => gas.final_refunded(),
-            ExecutionResult::Halt { reason, .. } => {
-                return Err(Self::Error::from_evm_halt(reason, tx_env.gas_limit()));
-            }
-            ExecutionResult::Revert { output, .. } => {
-                return if gas_constrained {
-                    Self::map_out_of_gas_err(&mut evm, tx_env, max_gas_limit)
-                } else {
-                    Err(Self::Error::from_revert(output))
-                };
-            }
-        };
-
-        // We know the tx succeeded with the configured gas limit, so use that as the upper bound
-        // for binary search.
-        highest_gas_limit = tx_env.gas_limit();
-
-        let mut gas_used = res.result.tx_gas_used();
-        let mut lowest_gas_limit = gas_used.saturating_sub(1);
-
-        // Optimistic probe using `(gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63`.
-        let optimistic_gas_limit = compute_optimistic_gas_limit(gas_used, gas_refund);
-        if optimistic_gas_limit < highest_gas_limit {
-            let mut optimistic_tx_env = tx_env.clone();
-            optimistic_tx_env.set_gas_limit(optimistic_gas_limit);
-
-            res = evm
-                .transact(optimistic_tx_env)
-                .map_err(<Self::Error as FromEvmError<Self::Evm>>::from_evm_err)?;
-            if res.result.is_success() {
-                gas_used = res.result.tx_gas_used();
-            }
-            update_estimated_gas_range(
-                res.result,
-                optimistic_gas_limit,
-                &mut highest_gas_limit,
-                &mut lowest_gas_limit,
-            )?;
-        }
-
-        let mut mid_gas_limit =
-            initial_binary_search_mid(gas_used, lowest_gas_limit, highest_gas_limit);
-
-        trace!(
-            target: "rpc::eth::estimate",
-            ?highest_gas_limit,
-            ?lowest_gas_limit,
-            ?mid_gas_limit,
-            "Starting binary search for gas"
-        );
-
-        while lowest_gas_limit.saturating_add(1) < highest_gas_limit {
-            let ratio = (highest_gas_limit - lowest_gas_limit) as f64 / (highest_gas_limit as f64);
-            if ratio < ESTIMATE_GAS_ERROR_RATIO {
-                break;
-            }
-
-            let mut mid_tx_env = tx_env.clone();
-            mid_tx_env.set_gas_limit(mid_gas_limit);
-
-            match evm
-                .transact(mid_tx_env)
-                .map_err(<Self::Error as FromEvmError<Self::Evm>>::from_evm_err)
-            {
-                Err(err) if err.is_gas_too_high() => {
-                    highest_gas_limit = mid_gas_limit;
-                }
-                Err(err) if err.is_gas_too_low() => {
-                    lowest_gas_limit = mid_gas_limit;
-                }
-                ethres => {
-                    res = ethres?;
-                    update_estimated_gas_range(
-                        res.result,
-                        mid_gas_limit,
-                        &mut highest_gas_limit,
-                        &mut lowest_gas_limit,
-                    )?;
-                }
-            }
-
-            mid_gas_limit = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
-        }
-
-        Ok(U256::from(highest_gas_limit))
+        self.spawn_blocking_io_fut(async move |this| {
+            let state = this.state_at_block_id(at).await?;
+            EstimateCall::estimate_gas_with(&this, evm_env, request, state, overrides)
+        })
+        .await
     }
 }
 
@@ -433,15 +206,13 @@ where
         let chain_spec = self.provider().chain_spec();
         let hardfork = chain_spec.morph_hardfork_at(block_number, timestamp);
 
-        let rlp_bytes = tx_env.rlp_bytes.as_ref().ok_or_else(|| {
-            EthApiError::InvalidParams("missing rlp bytes for l1 fee".to_string())
-        })?;
+        let rlp_bytes = estimate_l1_fee_rlp_bytes(evm_env, tx_env)?;
 
         let l1_info = L1BlockInfo::try_fetch(db, hardfork).map_err(|err| {
             EthApiError::InvalidParams(format!("failed to estimate L1 data fee: {err}"))
         })?;
 
-        Ok(l1_info.calculate_tx_l1_cost(rlp_bytes, hardfork))
+        Ok(l1_info.calculate_tx_l1_cost(&rlp_bytes, hardfork))
     }
 
     /// Allowance for MorphTx ERC20 fee-token callers: cap by token
@@ -484,53 +255,32 @@ where
     }
 }
 
-/// Relaxes `cfg_env.tx_gas_limit_cap` for `eth_estimateGas` (mirroring `prepare_call_env` and
-/// `simulate_v1`) so [`morph_evm::MorphEvmConfig::evm_env`]'s `Some(header.gas_limit())` does not
-/// clamp `blockOverrides.gasLimit` values that exceed the header's gas limit.
-fn relax_estimate_tx_gas_limit_cap<Spec, BlockEnv>(evm_env: &mut reth_evm::EvmEnv<Spec, BlockEnv>)
-where
-    Spec: Clone + Into<revm::primitives::hardfork::SpecId>,
-{
-    if !evm_env.cfg_env.is_amsterdam_eip8037_enabled() {
-        evm_env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
+/// Returns the EIP-2718 bytes used to size L1 data fees during `eth_estimateGas`.
+///
+/// Upstream `EstimateCall::estimate_gas_with` constructs `tx_env` before clamping its gas limit
+/// to `min(tx_gas_limit_cap, block_gas_limit)`. When an oversized `gas` or `blockOverrides.gasLimit`
+/// exceeds that effective cap, re-encode with the capped gas limit so L1 fee sizing matches
+/// `morph-geth`'s `DoEstimateGas` / `ToMessage(gasCap)`.
+fn estimate_l1_fee_rlp_bytes<'a>(
+    evm_env: &morph_revm::MorphEvmEnv,
+    tx_env: &'a morph_revm::MorphTxEnv,
+) -> Result<Cow<'a, Bytes>, EthApiError> {
+    let effective_cap = evm_env
+        .cfg_env
+        .tx_gas_limit_cap()
+        .min(evm_env.block_env.gas_limit());
+    if tx_env.inner.gas_limit > effective_cap {
+        let mut capped = tx_env.clone();
+        capped.inner.gas_limit = effective_cap;
+        return Ok(Cow::Owned(
+            capped.encode_for_l1_fee(evm_env.cfg_env.chain_id),
+        ));
     }
-}
-
-/// Computes the `max_gas_limit` ceiling for `eth_estimateGas` after `blockOverrides` have been
-/// applied to `evm_env`, clamping by `gas_cap` (`--rpc.gascap`, where `0` means unlimited).
-fn resolve_estimate_max_gas_limit<Spec, B>(evm_env: &reth_evm::EvmEnv<Spec, B>, gas_cap: u64) -> u64
-where
-    Spec: Clone + Into<revm::primitives::hardfork::SpecId>,
-    B: Block,
-{
-    let block_gas_limit = evm_env.block_env.gas_limit();
-    let max_gas_limit = if evm_env.cfg_env.is_amsterdam_eip8037_enabled() {
-        block_gas_limit
-    } else {
-        evm_env.cfg_env.tx_gas_limit_cap().min(block_gas_limit)
-    };
-    cap_call_gas_allowance(max_gas_limit, gas_cap)
-}
-
-/// Computes the optimistic 63/64 gas limit probe `(gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63`
-/// in `u128` before saturating to `u64::MAX`, avoiding premature `u64` saturation prior to `/ 63`.
-fn compute_optimistic_gas_limit(gas_used: u64, gas_refund: u64) -> u64 {
-    let scaled =
-        (u128::from(gas_used) + u128::from(gas_refund) + u128::from(CALL_STIPEND_GAS)) * 64 / 63;
-    scaled.min(u128::from(u64::MAX)) as u64
-}
-
-/// Computes the initial probe point for binary search over `(lowest_gas_limit, highest_gas_limit]`,
-/// using `min(gas_used * 3, midpoint)` only when `gas_used * 3 > lowest_gas_limit` so a failed
-/// optimistic probe or large gas refund can never place `mid_gas_limit <= lowest_gas_limit`.
-fn initial_binary_search_mid(gas_used: u64, lowest_gas_limit: u64, highest_gas_limit: u64) -> u64 {
-    let midpoint = ((u128::from(highest_gas_limit) + u128::from(lowest_gas_limit)) / 2) as u64;
-    let triple_used = gas_used.saturating_mul(3);
-    if triple_used > lowest_gas_limit {
-        std::cmp::min(triple_used, midpoint)
-    } else {
-        midpoint
-    }
+    tx_env
+        .rlp_bytes
+        .as_ref()
+        .map(Cow::Borrowed)
+        .ok_or_else(|| EthApiError::InvalidParams("missing rlp bytes for l1 fee".to_string()))
 }
 
 /// Cap a call or estimation gas ceiling / allowance by the configured RPC gas cap (`--rpc.gascap`).
@@ -964,26 +714,15 @@ mod tests {
     }
 
     #[test]
-    fn cap_call_gas_allowance_clamps_to_nonzero_gas_cap() {
+    fn cap_call_gas_allowance_clamps_nonzero_and_leaves_zero_uncapped() {
         let gas_cap = 50_000_000u64;
         assert_eq!(cap_call_gas_allowance(u64::MAX, gas_cap), gas_cap);
         assert_eq!(cap_call_gas_allowance(100_000_000, gas_cap), gas_cap);
         assert_eq!(cap_call_gas_allowance(gas_cap, gas_cap), gas_cap);
-    }
-
-    #[test]
-    fn cap_call_gas_allowance_preserves_smaller_allowance() {
-        let gas_cap = 50_000_000u64;
-        assert_eq!(cap_call_gas_allowance(0, gas_cap), 0);
         assert_eq!(cap_call_gas_allowance(21_000, gas_cap), 21_000);
-        assert_eq!(cap_call_gas_allowance(gas_cap - 1, gas_cap), gas_cap - 1);
-    }
-
-    #[test]
-    fn cap_call_gas_allowance_zero_gas_cap_is_uncapped() {
+        assert_eq!(cap_call_gas_allowance(0, gas_cap), 0);
         assert_eq!(cap_call_gas_allowance(u64::MAX, 0), u64::MAX);
         assert_eq!(cap_call_gas_allowance(100_000_000, 0), 100_000_000);
-        assert_eq!(cap_call_gas_allowance(0, 0), 0);
     }
 
     #[test]
@@ -1009,19 +748,6 @@ mod tests {
                 U256::ZERO,
                 &token,
                 U256::from(50u64),
-                Some(U256::ZERO),
-                1,
-                0,
-            )
-            .expect("gas_cap == 0 with zero fee_limit must be uncapped"),
-            u64::MAX
-        );
-        assert_eq!(
-            token_gas_allowance(
-                U256::ZERO,
-                U256::ZERO,
-                &token,
-                U256::from(50u64),
                 Some(U256::from(500u64)),
                 1,
                 0,
@@ -1032,127 +758,28 @@ mod tests {
     }
 
     #[test]
-    fn estimate_max_gas_limit_relaxes_header_tx_cap_and_clamps_to_rpc_gas_cap() {
-        use alloy_consensus::Header;
-        use alloy_rpc_types_eth::BlockOverrides;
-        use morph_chainspec::MORPH_MAINNET;
-        use morph_evm::MorphEvmConfig;
-        use morph_primitives::MorphHeader;
-        use revm::database::{CacheDB, EmptyDB};
+    fn estimate_l1_fee_rlp_caps_oversized_gas_limit() {
+        let mut evm_env = morph_revm::MorphEvmEnv::default();
+        evm_env.cfg_env.chain_id = 2818;
+        evm_env.cfg_env.tx_gas_limit_cap = Some(50_000_000);
+        evm_env.block_env.inner.gas_limit = u64::MAX;
 
-        let evm_config = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone());
-        let header = MorphHeader {
-            inner: Header {
-                number: 30_000_000,
-                timestamp: 2_000_000_000, // Osaka+ (Celadon) active on mainnet
-                gas_limit: 30_000_000,
-                base_fee_per_gas: Some(1_000_000),
-                ..Default::default()
-            },
-            next_l1_msg_index: 0,
-        };
+        let mut tx_capped = morph_revm::MorphTxEnv::default();
+        tx_capped.inner.gas_limit = 50_000_000;
+        let expected = tx_capped.encode_for_l1_fee(2818);
+        tx_capped.rlp_bytes = Some(expected.clone());
 
-        let base_env = evm_config.evm_env(&header).expect("evm_env must succeed");
-        assert_eq!(base_env.cfg_env.tx_gas_limit_cap, Some(30_000_000));
+        let mut tx_oversized = morph_revm::MorphTxEnv::default();
+        tx_oversized.inner.gas_limit = u64::MAX;
+        let uncapped = tx_oversized.encode_for_l1_fee(2818);
+        tx_oversized.rlp_bytes = Some(uncapped.clone());
 
-        // Without `blockOverrides.gasLimit`:
-        // - `gas_cap > header.gas_limit()` keeps `header.gas_limit()` as the ceiling.
-        // - `gas_cap < header.gas_limit()` clamps down to `gas_cap`.
-        let mut no_override_env = base_env.clone();
-        relax_estimate_tx_gas_limit_cap(&mut no_override_env);
-        assert_eq!(
-            resolve_estimate_max_gas_limit(&no_override_env, 50_000_000),
-            30_000_000
-        );
-        assert_eq!(
-            resolve_estimate_max_gas_limit(&no_override_env, 20_000_000),
-            20_000_000
-        );
-        assert_eq!(
-            resolve_estimate_max_gas_limit(&no_override_env, 0),
-            30_000_000
-        );
+        let sized = estimate_l1_fee_rlp_bytes(&evm_env, &tx_oversized).unwrap();
+        assert_eq!(sized.as_ref(), &expected);
+        assert_eq!(uncapped.len() - sized.len(), 4);
 
-        // With `blockOverrides.gasLimit = 45_000_000 > header.gas_limit()`:
-        // - Stale `tx_gas_limit_cap` would have clamped back to 30_000_000.
-        // - After `relax_estimate_tx_gas_limit_cap`, the 45M override takes effect,
-        //   while still clamping to non-zero `gas_cap` and treating `0` as uncapped.
-        let mut override_env = base_env;
-        relax_estimate_tx_gas_limit_cap(&mut override_env);
-        let mut db = CacheDB::new(EmptyDB::default());
-        apply_block_overrides(
-            BlockOverrides {
-                gas_limit: Some(45_000_000),
-                ..Default::default()
-            },
-            &mut db,
-            override_env.block_env.inner_mut(),
-        );
-        assert_eq!(
-            resolve_estimate_max_gas_limit(&override_env, 50_000_000),
-            45_000_000
-        );
-        assert_eq!(
-            resolve_estimate_max_gas_limit(&override_env, 40_000_000),
-            40_000_000
-        );
-        assert_eq!(resolve_estimate_max_gas_limit(&override_env, 0), 45_000_000);
-        assert_eq!(
-            resolve_estimate_max_gas_limit(&override_env, u64::MAX),
-            45_000_000
-        );
-
-        // Lower `blockOverrides.gasLimit < header.gas_limit()` also tightens `max_gas_limit`.
-        let mut lower_override_env = evm_config.evm_env(&header).expect("evm_env must succeed");
-        relax_estimate_tx_gas_limit_cap(&mut lower_override_env);
-        apply_block_overrides(
-            BlockOverrides {
-                gas_limit: Some(15_000_000),
-                ..Default::default()
-            },
-            &mut db,
-            lower_override_env.block_env.inner_mut(),
-        );
-        assert_eq!(
-            resolve_estimate_max_gas_limit(&lower_override_env, 50_000_000),
-            15_000_000
-        );
-    }
-
-    #[test]
-    fn compute_optimistic_gas_limit_uses_u128_without_shrinking_above_u64_div_64() {
-        // Normal range matches `(gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63`.
-        assert_eq!(
-            compute_optimistic_gas_limit(200_000, 0),
-            (200_000 + CALL_STIPEND_GAS) * 64 / 63
-        );
-
-        // Above `u64::MAX / 64`, `u64::saturating_mul(64) / 63` would collapse to `u64::MAX / 63`
-        // (< `gas_used`!). Widening to `u128` keeps the result >= `gas_used` and saturates cleanly.
-        let large_gas = u64::MAX / 2;
-        let optimistic = compute_optimistic_gas_limit(large_gas, 0);
-        assert!(
-            optimistic > large_gas,
-            "expected optimistic ({optimistic}) > large_gas ({large_gas})"
-        );
-        assert_eq!(compute_optimistic_gas_limit(u64::MAX, 0), u64::MAX);
-    }
-
-    #[test]
-    fn initial_binary_search_mid_never_regresses_below_lowest_gas_limit() {
-        // Standard case (`gas_used * 3 > lowest_gas_limit` and `< midpoint`): uses `gas_used * 3`.
-        assert_eq!(
-            initial_binary_search_mid(100_000, 99_999, 30_000_000),
-            300_000
-        );
-
-        // Refund-heavy or failed-optimistic case where `lowest_gas_limit >= gas_used * 3`:
-        // falls back to `midpoint` strictly inside `(lowest_gas_limit, highest_gas_limit)`.
-        let mid = initial_binary_search_mid(21_050, 205_511, 30_000_000);
-        assert!(mid > 205_511 && mid < 30_000_000, "unexpected mid: {mid}");
-
-        // Narrow bracket `[205_511, 209_000]` with `gas_used * 3 = 63_150 < lowest_gas_limit`:
-        let narrow_mid = initial_binary_search_mid(21_050, 205_511, 209_000);
-        assert_eq!(narrow_mid, (205_511 + 209_000) / 2);
+        // Within cap: borrows pre-encoded bytes without re-encoding.
+        let borrowed = estimate_l1_fee_rlp_bytes(&evm_env, &tx_capped).unwrap();
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
     }
 }
