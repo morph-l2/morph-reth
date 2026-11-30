@@ -1,14 +1,30 @@
 //! Morph transaction pool builder.
 
 use crate::MorphNode;
+use alloy_consensus::BlockHeader;
 use morph_evm::MorphEvmConfig;
 use morph_primitives;
 use morph_txpool::MorphTransactionValidator;
 use reth_node_api::FullNodeTypes;
 use reth_node_builder::components::{TxPoolBuilder, spawn_maintenance_tasks};
 use reth_node_builder::{BuilderContext, components::PoolBuilder};
+use reth_provider::BlockReaderIdExt;
 use reth_tracing::tracing::{debug, info};
 use reth_transaction_pool::{TransactionValidationTaskExecutor, blobstore::InMemoryBlobStore};
+
+/// Resolves the initial block gas limit for the transaction pool and validator from
+/// the latest canonical header, falling back to genesis only if no latest header exists.
+fn initial_block_gas_limit<Provider>(provider: &Provider, genesis_gas_limit: u64) -> u64
+where
+    Provider: BlockReaderIdExt,
+{
+    provider
+        .latest_header()
+        .ok()
+        .flatten()
+        .map(|header| header.gas_limit())
+        .unwrap_or(genesis_gas_limit)
+}
 
 /// Builder for Morph transaction pool.
 ///
@@ -36,7 +52,14 @@ where
         ctx: &BuilderContext<Node>,
         _evm_config: Evm,
     ) -> eyre::Result<Self::Pool> {
-        let pool_config = ctx.pool_config();
+        // Initialize both `pool_config.gas_limit` (enforced by `AllTransactions::insert_tx`)
+        // and the validator's `block_gas_limit` from the latest canonical header (falling back
+        // to genesis on an empty DB) so transactions above upstream `PoolConfig::default()`'s
+        // hardcoded 30M limit are accepted immediately on startup before a new block arrives.
+        let initial_gas_limit =
+            initial_block_gas_limit(ctx.provider(), ctx.chain_spec().inner.genesis().gas_limit);
+        let mut pool_config = ctx.pool_config();
+        pool_config.gas_limit = initial_gas_limit;
 
         // Use in-memory blob store (Morph doesn't support EIP-4844 blobs)
         let blob_store = InMemoryBlobStore::default();
@@ -54,7 +77,7 @@ where
         .with_local_transactions_config(pool_config.local_transactions_config.clone())
         .set_tx_fee_cap(ctx.config().rpc.rpc_tx_fee_cap)
         .with_max_tx_gas_limit(ctx.config().txpool.max_tx_gas_limit)
-        .set_block_gas_limit(ctx.chain_spec().inner.genesis().gas_limit)
+        .set_block_gas_limit(initial_gas_limit)
         .with_minimum_priority_fee(ctx.config().txpool.minimum_priority_fee)
         .with_additional_tasks(ctx.config().txpool.additional_validation_tasks)
         // Register MorphTx (0x7F) type for ERC20 gas payment
@@ -190,5 +213,30 @@ mod tests {
         // Test that the pool builder can be created with defaults
         let builder = MorphPoolBuilder::default();
         assert!(matches!(builder, MorphPoolBuilder));
+    }
+
+    #[test]
+    fn test_initial_block_gas_limit_uses_latest_header_or_genesis_fallback() {
+        use alloy_primitives::Sealable;
+
+        let empty = reth_provider::noop::NoopProvider::default();
+        assert_eq!(initial_block_gas_limit(&empty, 30_000_000), 30_000_000);
+
+        let provider =
+            reth_provider::test_utils::MockEthProvider::<morph_primitives::MorphPrimitives>::new()
+                .with_chain_spec(morph_chainspec::MORPH_MAINNET.clone());
+        let tip_header = morph_primitives::MorphHeader::from(alloy_consensus::Header {
+            number: 10,
+            gas_limit: 60_000_000,
+            ..Default::default()
+        });
+        provider.add_block(
+            tip_header.hash_slow(),
+            morph_primitives::Block {
+                header: tip_header,
+                body: Default::default(),
+            },
+        );
+        assert_eq!(initial_block_gas_limit(&provider, 30_000_000), 60_000_000);
     }
 }
