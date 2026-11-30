@@ -196,23 +196,119 @@ impl MorphConsensus {
         Ok(())
     }
 
-    /// Validates parent-header continuity and timestamp progression for locally assembled blocks
-    /// (exempting the 1/1024 gas-limit bound).
-    pub fn validate_header_against_parent_locally_built(
+    /// Validates cross-block L1 message queue invariants against `parent`:
+    ///
+    /// 1. Across **all** hardforks (pre-Jade and post-Jade), if the block contains leading L1
+    ///    messages, the first message's `queue_index` must be `>= parent.next_l1_msg_index`.
+    ///    Violations are cross-block replays and return cacheable
+    ///    [`MorphConsensusError::L1MessagesNotInOrder`] (since transactions are committed by the
+    ///    block hash). Forward skips (`first_queue_index > parent.next_l1_msg_index`) are allowed.
+    /// 2. From Jade onward, `header.next_l1_msg_index` must equal the exact derived index
+    ///    (`parent.next_l1_msg_index` when no L1 messages are present, or `last_queue_index + 1`
+    ///    otherwise). Mismatches return transient [`MorphConsensusError::InvalidNextL1MessageIndex`]
+    ///    so an unhashed header field cannot poison `invalid_headers`.
+    pub fn validate_l1_msg_index_against_parent(
         &self,
-        header: &SealedHeader<MorphHeader>,
-        parent: &SealedHeader<MorphHeader>,
+        block: &SealedBlock<Block>,
+        parent: &MorphHeader,
     ) -> Result<(), ConsensusError> {
-        self.validate_header_against_parent_structural(header, parent)?;
-        let is_emerald = self
+        let mut expected = parent.next_l1_msg_index;
+        let mut first_l1_msg = true;
+        for tx in block.body().transactions() {
+            if !tx.is_l1_msg() {
+                break;
+            }
+            let queue_index = tx.queue_index().ok_or_else(|| {
+                ConsensusError::msg("L1 message transaction is missing queue index")
+            })?;
+            if first_l1_msg {
+                first_l1_msg = false;
+                if queue_index < parent.next_l1_msg_index {
+                    return Err(ConsensusError::other(
+                        MorphConsensusError::L1MessagesNotInOrder {
+                            expected: parent.next_l1_msg_index,
+                            actual: queue_index,
+                        },
+                    ));
+                }
+            }
+            expected = queue_index.checked_add(1).ok_or_else(|| {
+                ConsensusError::other(MorphConsensusError::InvalidNextL1MessageIndex {
+                    expected: u64::MAX,
+                    actual: block.header().next_l1_msg_index,
+                })
+            })?;
+        }
+
+        if !self
             .chain_spec
-            .is_emerald_active_at_timestamp(header.timestamp());
-        validate_against_parent_timestamp(header.header(), parent.header(), is_emerald)
+            .is_jade_active_at_timestamp(block.header().timestamp())
+        {
+            return Ok(());
+        }
+
+        let actual = block.header().next_l1_msg_index;
+        if actual != expected {
+            return Err(ConsensusError::other(
+                MorphConsensusError::InvalidNextL1MessageIndex { expected, actual },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates only the unhashed `header.next_l1_msg_index` field against `parent`.
+    ///
+    /// Called during payload conversion so `AlreadySeen` hits cannot bypass an unhashed
+    /// `next_l1_msg_index` tamper without poisoning `invalid_headers`. Malformed or replayed L1
+    /// messages are committed by the block hash and left to full validation.
+    pub fn validate_unhashed_next_l1_msg_index(
+        &self,
+        block: &SealedBlock<Block>,
+        parent: &MorphHeader,
+    ) -> Result<(), MorphConsensusError> {
+        let mut expected = parent.next_l1_msg_index;
+        let mut first_l1_msg = true;
+        for tx in block.body().transactions() {
+            if !tx.is_l1_msg() {
+                break;
+            }
+            let Some(queue_index) = tx.queue_index() else {
+                return Ok(());
+            };
+            if first_l1_msg {
+                first_l1_msg = false;
+                if queue_index < parent.next_l1_msg_index {
+                    return Ok(());
+                }
+            }
+            expected = queue_index.checked_add(1).ok_or(
+                MorphConsensusError::InvalidNextL1MessageIndex {
+                    expected: u64::MAX,
+                    actual: block.header().next_l1_msg_index,
+                },
+            )?;
+        }
+
+        let has_l1_msgs = !first_l1_msg;
+        let actual = block.header().next_l1_msg_index;
+        let is_jade = self
+            .chain_spec
+            .is_jade_active_at_timestamp(block.header().timestamp());
+        let invalid = if is_jade {
+            actual != expected
+        } else {
+            has_l1_msgs && actual < expected
+        };
+        if invalid {
+            return Err(MorphConsensusError::InvalidNextL1MessageIndex { expected, actual });
+        }
+
+        Ok(())
     }
 
     /// Validates pre-execution body invariants except the local per-block DA byte limit
-    /// (`max_tx_payload_bytes_per_block`), matching morph-geth's `verified` and `NewSafeL2Block`
-    /// (`safe = true`) exemptions.
+    /// (`max_tx_payload_bytes_per_block`), matching morph-geth's `NewSafeL2Block` (`safe = true`)
+    /// exemption.
     pub fn validate_block_pre_execution_without_da_limit(
         &self,
         block: &SealedBlock<Block>,
@@ -2539,13 +2635,13 @@ mod tests {
     }
 
     #[test]
-    fn test_structural_and_locally_built_exemptions_preserve_hard_invariants() {
+    fn test_structural_exemptions_preserve_hard_invariants() {
         let consensus = MorphConsensus::new(create_test_chainspec_with_payload_limit(64));
 
         let parent = SealedHeader::seal_slow(create_valid_morph_header(1000, 30_000_000, 100));
 
         // Future timestamp, doubled gas_limit (> 1/1024), and base_fee > MORPH_MAXIMUM_BASE_FEE:
-        // full validation rejects each, while structural / locally-built exempts the intended checks.
+        // full validation rejects each, while structural (Safe) validation exempts them.
         let future_ts = u64::MAX - 10;
         let mut child = create_valid_morph_header(future_ts, 60_000_000, 101);
         child.inner.parent_hash = parent.hash();
@@ -2564,21 +2660,16 @@ mod tests {
         ));
         assert!(
             consensus
-                .validate_header_against_parent_locally_built(&child_sealed, &parent)
-                .is_ok()
-        );
-        assert!(
-            consensus
                 .validate_header_against_parent_structural(&child_sealed, &parent)
                 .is_ok()
         );
 
-        // Timestamp behind parent: rejected for LocallyBuilt, exempted for Safe (structural).
+        // Timestamp behind parent: rejected by full validation, exempted for Safe (structural).
         let mut past_child = child;
         past_child.inner.timestamp = 999;
         let past_sealed = SealedHeader::seal_slow(past_child);
         assert!(matches!(
-            consensus.validate_header_against_parent_locally_built(&past_sealed, &parent),
+            consensus.validate_header_against_parent(&past_sealed, &parent),
             Err(ConsensusError::TimestampIsInPast { .. })
         ));
         assert!(
