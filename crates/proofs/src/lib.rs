@@ -14,7 +14,7 @@ pub use api::{
 };
 
 pub mod initialize;
-pub use initialize::{InitializationJob, RethTrieStorageLayout};
+pub use initialize::InitializationJob;
 
 /// Default proof-history retention window: 7 days at a one-second block time.
 pub const DEFAULT_PROOFS_HISTORY_WINDOW: u64 = 604_800;
@@ -59,6 +59,6 @@ pub use error::{MorphProofsStorageError, MorphProofsStorageResult};
 
 mod prune;
 pub use prune::{
-    DEFAULT_PRUNE_BATCH_SIZE, MorphProofStoragePruner, MorphProofStoragePrunerResult,
-    MorphProofStoragePrunerTask, PrunerError, PrunerOutput, persisted_canonical_head,
+    MorphProofStoragePruner, MorphProofStoragePrunerResult, MorphProofStoragePrunerTask,
+    PrunerError, PrunerOutput,
 };
