@@ -144,7 +144,7 @@ where
         let l1_fee = self.estimate_l1_fee(&mut db, evm_env, tx_env)?;
 
         if let Some(fee_token_id) = tx_env.fee_token_id.filter(|id| *id > 0) {
-            return self.caller_gas_allowance_with_token(
+            return load_caller_token_gas_allowance(
                 &mut db,
                 evm_env,
                 tx_env.caller(),
@@ -153,6 +153,7 @@ where
                 fee_token_id,
                 tx_env.fee_limit,
                 tx_env.gas_price(),
+                self.eth_api().gas_cap(),
             );
         }
 
@@ -217,37 +218,6 @@ where
         })?;
 
         Ok(l1_info.calculate_tx_l1_cost(rlp_bytes, hardfork))
-    }
-
-    /// Allowance for MorphTx ERC20 fee-token callers: cap by token
-    /// balance, not by ETH balance.
-    #[allow(clippy::too_many_arguments)]
-    fn caller_gas_allowance_with_token<DB>(
-        &self,
-        db: &mut DB,
-        evm_env: &MorphEvmEnv,
-        caller: Address,
-        value: U256,
-        l1_fee: U256,
-        fee_token_id: u16,
-        fee_limit: Option<U256>,
-        gas_price: u128,
-    ) -> Result<u64, MorphEthApiError>
-    where
-        DB: revm::Database,
-        DB::Error: Into<EthApiError>,
-    {
-        load_caller_token_gas_allowance(
-            db,
-            evm_env,
-            caller,
-            value,
-            l1_fee,
-            fee_token_id,
-            fee_limit,
-            gas_price,
-            self.eth_api().gas_cap(),
-        )
     }
 }
 
@@ -421,12 +391,7 @@ fn token_amount_to_eth(token_amount: U256, info: &TokenFeeInfo) -> Option<U256> 
     }
     let numerator = U512::from(token_amount) * U512::from(info.price_ratio);
     let quotient = numerator / U512::from(info.scale);
-    let eth = if quotient > U512::from(U256::MAX) {
-        U256::MAX
-    } else {
-        U256::from_limbs_slice(&quotient.as_limbs()[..4])
-    };
-    Some(eth)
+    Some(quotient.saturating_to::<U256>())
 }
 
 #[cfg(test)]
@@ -910,69 +875,29 @@ mod tests {
             db
         };
 
-        // 1. Call-mode `balanceOf` returns 500, no fee_limit -> (500 - 50) / 1 = 450.
-        let mut db = build_call_mode_db(500, true, 1, 1);
-        let allowance = load_caller_token_gas_allowance(
-            &mut db,
-            &evm_env,
-            caller,
-            U256::ZERO,
-            U256::from(50u64),
-            1,
-            None,
-            1,
-            50_000_000,
-        )
-        .expect("call-mode balanceOf should resolve 500 tokens");
-        assert_eq!(allowance, 450);
+        let eval = |balance: u64, fee_limit: Option<U256>| {
+            let mut db = build_call_mode_db(balance, true, 1, 1);
+            load_caller_token_gas_allowance(
+                &mut db,
+                &evm_env,
+                caller,
+                U256::ZERO,
+                U256::from(50u64),
+                1,
+                fee_limit,
+                1,
+                50_000_000,
+            )
+        };
 
-        // 2. Call-mode `balanceOf` = 500 with tighter `fee_limit = 200` -> (200 - 50) / 1 = 150.
-        let mut db = build_call_mode_db(500, true, 1, 1);
-        let allowance = load_caller_token_gas_allowance(
-            &mut db,
-            &evm_env,
-            caller,
-            U256::ZERO,
-            U256::from(50u64),
-            1,
-            Some(U256::from(200u64)),
-            1,
-            50_000_000,
-        )
-        .expect("tighter fee_limit should cap call-mode allowance");
-        assert_eq!(allowance, 150);
-
-        // 3. Call-mode `balanceOf` = 500 with looser `fee_limit = 1_000` -> balance binds -> 450.
-        let mut db = build_call_mode_db(500, true, 1, 1);
-        let allowance = load_caller_token_gas_allowance(
-            &mut db,
-            &evm_env,
-            caller,
-            U256::ZERO,
-            U256::from(50u64),
-            1,
-            Some(U256::from(1_000u64)),
-            1,
-            50_000_000,
-        )
-        .expect("balance should bind when fee_limit exceeds balanceOf");
-        assert_eq!(allowance, 450);
-
-        // 4. Call-mode `balanceOf` = 20 cannot cover L1 fee 50 even with large `fee_limit`.
-        let mut db = build_call_mode_db(20, true, 1, 1);
-        let err = load_caller_token_gas_allowance(
-            &mut db,
-            &evm_env,
-            caller,
-            U256::ZERO,
-            U256::from(50u64),
-            1,
-            Some(U256::from(1_000u64)),
-            1,
-            50_000_000,
-        )
-        .expect_err("insufficient call-mode balance must reject");
-        assert!(matches!(err, MorphEthApiError::InsufficientFundsForL1Fee));
+        // 1-4. Call-mode `balanceOf` resolution, `fee_limit` capping, and L1 fee shortfall.
+        assert_eq!(eval(500, None).unwrap(), 450);
+        assert_eq!(eval(500, Some(U256::from(200u64))).unwrap(), 150);
+        assert_eq!(eval(500, Some(U256::from(1_000u64))).unwrap(), 450);
+        assert!(matches!(
+            eval(20, Some(U256::from(1_000u64))),
+            Err(MorphEthApiError::InsufficientFundsForL1Fee)
+        ));
 
         struct FailingAddrDb {
             inner: CacheDB<EmptyDB>,
@@ -1000,6 +925,19 @@ mod tests {
                 Ok(self.inner.block_hash(number).unwrap())
             }
         }
+        let run_failing = |db: &mut FailingAddrDb| {
+            load_caller_token_gas_allowance(
+                db,
+                &evm_env,
+                caller,
+                U256::ZERO,
+                U256::from(50u64),
+                1,
+                None,
+                1,
+                50_000_000,
+            )
+        };
 
         // 5. Inactive / zero price_ratio / zero scale tokens fail fast as `InvalidFeeToken`
         //    WITHOUT touching `token` (if `balanceOf` ran, `FailingAddrDb` would return `Eth`).
@@ -1012,68 +950,25 @@ mod tests {
                 inner: build_call_mode_db(500, is_active, price_ratio, scale),
                 fail_addr: token,
             };
-            let err = load_caller_token_gas_allowance(
-                &mut db,
-                &evm_env,
-                caller,
-                U256::ZERO,
-                U256::from(50u64),
-                1,
-                None,
-                1,
-                50_000_000,
-            )
-            .expect_err("unusable token must reject before call-mode balanceOf");
+            let err = run_failing(&mut db).expect_err(label);
             assert!(
                 matches!(err, MorphEthApiError::InvalidFeeToken),
-                "{label}: expected InvalidFeeToken (without touching token DB), got {err:?}"
+                "{label}: {err:?}"
             );
         }
 
-        // 6. DB failure during call-mode `balanceOf` propagates as `MorphEthApiError::Eth`,
-        //    NOT `MorphEthApiError::InvalidFeeToken`.
-        let mut failing_token_db = FailingAddrDb {
-            inner: build_call_mode_db(500, true, 1, 1),
-            fail_addr: token,
-        };
-        let err = load_caller_token_gas_allowance(
-            &mut failing_token_db,
-            &evm_env,
-            caller,
-            U256::ZERO,
-            U256::from(50u64),
-            1,
-            None,
-            1,
-            50_000_000,
-        )
-        .expect_err("DB failure during balanceOf must propagate as Eth error");
-        assert!(
-            matches!(err, MorphEthApiError::Eth(_)),
-            "expected MorphEthApiError::Eth, got {err:?}"
-        );
-
-        // 7. DB failure reading `L2_TOKEN_REGISTRY_ADDRESS` propagates as `MorphEthApiError::Eth`.
-        let mut failing_registry_db = FailingAddrDb {
-            inner: build_call_mode_db(500, true, 1, 1),
-            fail_addr: L2_TOKEN_REGISTRY_ADDRESS,
-        };
-        let err = load_caller_token_gas_allowance(
-            &mut failing_registry_db,
-            &evm_env,
-            caller,
-            U256::ZERO,
-            U256::from(50u64),
-            1,
-            None,
-            1,
-            50_000_000,
-        )
-        .expect_err("DB failure reading token registry must propagate as Eth error");
-        assert!(
-            matches!(err, MorphEthApiError::Eth(_)),
-            "expected MorphEthApiError::Eth, got {err:?}"
-        );
+        // 6-7. DB failures during call-mode `balanceOf` or registry read propagate as `Eth`.
+        for fail_addr in [token, L2_TOKEN_REGISTRY_ADDRESS] {
+            let mut db = FailingAddrDb {
+                inner: build_call_mode_db(500, true, 1, 1),
+                fail_addr,
+            };
+            let err = run_failing(&mut db).expect_err("DB failure must propagate");
+            assert!(
+                matches!(err, MorphEthApiError::Eth(_)),
+                "{fail_addr}: {err:?}"
+            );
+        }
     }
 
     /// `token_amount_to_eth` must floor, not ceil. Inverse of
