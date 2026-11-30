@@ -3,7 +3,7 @@
 //! This module defines the Morph-specific transaction environment with token fee support.
 
 use alloy_consensus::{
-    EthereumTxEnvelope, SignableTransaction, Transaction as AlloyTransaction, TxEip4844,
+    EthereumTxEnvelope, SignableTransaction, Signed, Transaction as AlloyTransaction, TxEip4844,
 };
 use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip2930::AccessList;
@@ -22,6 +22,48 @@ use std::ops::{Deref, DerefMut};
 
 /// Re-export Either for authorization list
 use alloy_consensus::transaction::Either;
+
+/// Encodes a simulated transaction with a full-size placeholder signature for L1
+/// data fee sizing, without mutating the transaction itself.
+///
+/// `TryIntoSimTx` attaches `Signature::new(U256::ZERO, U256::ZERO, false)` (3 RLP
+/// bytes instead of 67 bytes) so `returnFullTransactions: true` exposes zero
+/// `r`/`s`/`v` per the Ethereum `eth_simulateV1` spec. Using the same 64-byte
+/// `0xff` + `yParity = 1` placeholder as [`MorphTxEnv::encode_for_l1_fee`] matches
+/// real signed transactions and `eth_estimateGas` while keeping `tx`'s zero
+/// signature intact.
+pub fn encode_simulated_tx_for_l1_fee(tx: &MorphTxEnvelope) -> Bytes {
+    let placeholder_sig = Signature::new(U256::MAX, U256::MAX, true);
+    let envelope = match tx {
+        MorphTxEnvelope::Legacy(s) => MorphTxEnvelope::Legacy(Signed::new_unchecked(
+            s.tx().clone(),
+            placeholder_sig,
+            B256::ZERO,
+        )),
+        MorphTxEnvelope::Eip2930(s) => MorphTxEnvelope::Eip2930(Signed::new_unchecked(
+            s.tx().clone(),
+            placeholder_sig,
+            B256::ZERO,
+        )),
+        MorphTxEnvelope::Eip1559(s) => MorphTxEnvelope::Eip1559(Signed::new_unchecked(
+            s.tx().clone(),
+            placeholder_sig,
+            B256::ZERO,
+        )),
+        MorphTxEnvelope::Eip7702(s) => MorphTxEnvelope::Eip7702(Signed::new_unchecked(
+            s.tx().clone(),
+            placeholder_sig,
+            B256::ZERO,
+        )),
+        MorphTxEnvelope::Morph(s) => MorphTxEnvelope::Morph(Signed::new_unchecked(
+            s.tx().clone(),
+            placeholder_sig,
+            B256::ZERO,
+        )),
+        MorphTxEnvelope::L1Msg(_) => return tx.encoded_2718().into(),
+    };
+    envelope.encoded_2718().into()
+}
 
 /// Morph transaction environment with token fee support.
 ///
@@ -1084,5 +1126,175 @@ mod tests {
             }
             other => panic!("expected a recovered authorization, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn encode_simulated_tx_for_l1_fee_uses_full_placeholder_sig_without_mutating_tx() {
+        use alloy_consensus::{TxEip1559, TxEip2930, TxEip7702, TxLegacy};
+        use alloy_eips::{
+            eip2718::Decodable2718,
+            eip7702::{Authorization, SignedAuthorization},
+        };
+        use alloy_primitives::{Sealed, address};
+        use morph_primitives::TxL1Msg;
+
+        let chain_id = 2818u64;
+        let signer = address!("0000000000000000000000000000000000000001");
+        let to = address!("0000000000000000000000000000000000000002");
+        let input = Bytes::from(vec![0xab; 64]);
+        let zero_sig = Signature::new(U256::ZERO, U256::ZERO, false);
+        let placeholder_sig = Signature::new(U256::MAX, U256::MAX, true);
+        let auth: SignedAuthorization = Authorization {
+            chain_id: U256::from(chain_id),
+            address: address!("0000000000000000000000000000000000000042"),
+            nonce: 1,
+        }
+        .into_signed(Signature::new(U256::from(1u64), U256::from(2u64), true));
+        let sig_of = |env: &MorphTxEnvelope| match env {
+            MorphTxEnvelope::Legacy(s) => Some(*s.signature()),
+            MorphTxEnvelope::Eip2930(s) => Some(*s.signature()),
+            MorphTxEnvelope::Eip1559(s) => Some(*s.signature()),
+            MorphTxEnvelope::Eip7702(s) => Some(*s.signature()),
+            MorphTxEnvelope::Morph(s) => Some(*s.signature()),
+            MorphTxEnvelope::L1Msg(_) => None,
+        };
+
+        let cases = [
+            (
+                "legacy",
+                MorphTxEnvelope::Legacy(Signed::new_unchecked(
+                    TxLegacy {
+                        chain_id: Some(chain_id),
+                        gas_price: 2_000_000_000,
+                        gas_limit: 50_000,
+                        to: TxKind::Call(to),
+                        input: input.clone(),
+                        ..Default::default()
+                    },
+                    zero_sig,
+                    B256::ZERO,
+                )),
+                false,
+            ),
+            (
+                "eip2930",
+                MorphTxEnvelope::Eip2930(Signed::new_unchecked(
+                    TxEip2930 {
+                        chain_id,
+                        gas_price: 2_000_000_000,
+                        gas_limit: 50_000,
+                        to: TxKind::Call(to),
+                        input: input.clone(),
+                        ..Default::default()
+                    },
+                    zero_sig,
+                    B256::ZERO,
+                )),
+                false,
+            ),
+            (
+                "eip1559",
+                MorphTxEnvelope::Eip1559(Signed::new_unchecked(
+                    TxEip1559 {
+                        chain_id,
+                        gas_limit: 50_000,
+                        max_fee_per_gas: 2_000_000_000,
+                        max_priority_fee_per_gas: 1_000_000_000,
+                        to: TxKind::Call(to),
+                        input: input.clone(),
+                        ..Default::default()
+                    },
+                    zero_sig,
+                    B256::ZERO,
+                )),
+                true,
+            ),
+            (
+                "eip7702",
+                MorphTxEnvelope::Eip7702(Signed::new_unchecked(
+                    TxEip7702 {
+                        chain_id,
+                        gas_limit: 80_000,
+                        max_fee_per_gas: 2_000_000_000,
+                        max_priority_fee_per_gas: 1_000_000_000,
+                        to,
+                        authorization_list: vec![auth.clone()],
+                        input: input.clone(),
+                        ..Default::default()
+                    },
+                    zero_sig,
+                    B256::ZERO,
+                )),
+                false,
+            ),
+            (
+                "morph_v1",
+                MorphTxEnvelope::Morph(Signed::new_unchecked(
+                    TxMorph {
+                        chain_id,
+                        gas_limit: 50_000,
+                        max_fee_per_gas: 2_000_000_000,
+                        max_priority_fee_per_gas: 1_000_000_000,
+                        to: TxKind::Call(to),
+                        input: input.clone(),
+                        fee_token_id: 1,
+                        fee_limit: U256::from(10_000u64),
+                        version: MORPH_TX_VERSION_1,
+                        ..Default::default()
+                    },
+                    zero_sig,
+                    B256::ZERO,
+                )),
+                true,
+            ),
+            (
+                "morph_v2",
+                MorphTxEnvelope::Morph(Signed::new_unchecked(
+                    TxMorph {
+                        chain_id,
+                        gas_limit: 80_000,
+                        max_fee_per_gas: 2_000_000_000,
+                        max_priority_fee_per_gas: 1_000_000_000,
+                        to: TxKind::Call(to),
+                        input: input.clone(),
+                        fee_token_id: 1,
+                        version: MORPH_TX_VERSION_2,
+                        authorization_list: vec![auth],
+                        ..Default::default()
+                    },
+                    zero_sig,
+                    B256::ZERO,
+                )),
+                false,
+            ),
+        ];
+
+        for (label, tx, compare_tx_env) in cases {
+            let sized = encode_simulated_tx_for_l1_fee(&tx);
+            assert_eq!(sized.len(), tx.encoded_2718().len() + 64, "{label}");
+            let decoded = MorphTxEnvelope::decode_2718(&mut sized.as_ref()).unwrap();
+            assert_eq!(sig_of(&decoded), Some(placeholder_sig), "{label}");
+            assert_eq!(sig_of(&tx), Some(zero_sig), "{label}");
+            if compare_tx_env {
+                let env_encoded =
+                    MorphTxEnv::from_recovered_tx(&tx, signer).encode_for_l1_fee(chain_id);
+                assert_eq!(sized, env_encoded, "{label}");
+            }
+        }
+
+        let l1_msg = MorphTxEnvelope::L1Msg(Sealed::new_unchecked(
+            TxL1Msg {
+                queue_index: 1,
+                gas_limit: 50_000,
+                to,
+                input,
+                ..Default::default()
+            },
+            B256::ZERO,
+        ));
+        assert_eq!(
+            encode_simulated_tx_for_l1_fee(&l1_msg),
+            Bytes::from(l1_msg.encoded_2718())
+        );
     }
 }

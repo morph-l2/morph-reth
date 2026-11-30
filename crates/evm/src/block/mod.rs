@@ -24,10 +24,13 @@ use alloy_evm::{
 };
 use alloy_primitives::{Address, U256};
 use morph_primitives::{MorphReceipt, MorphTxEnvelope};
-use morph_revm::{L1_GAS_PRICE_ORACLE_ADDRESS, MorphHaltReason, TokenFeeInfo, evm::MorphContext};
+use morph_revm::{
+    L1_GAS_PRICE_ORACLE_ADDRESS, MorphHaltReason, TokenFeeInfo, encode_simulated_tx_for_l1_fee,
+    evm::MorphContext,
+};
 use reth_primitives_traits::Recovered;
 use reth_revm::{DatabaseCommit, Inspector, context::result::ResultAndState};
-use revm::context::Block;
+use revm::context::{Block, Cfg as _};
 
 /// The result of executing a Morph transaction.
 ///
@@ -208,7 +211,7 @@ where
         &mut self,
         tx: impl ExecutableTx<Self>,
     ) -> Result<Self::Result, BlockExecutionError> {
-        let (tx_env, recovered) = tx.into_parts();
+        let (mut tx_env, recovered) = tx.into_parts();
 
         // Validate gas limit against the geth-compatible block gas pool. Receipt gas cannot be
         // used here: L1 messages report their actual execution cost in receipts but reserve their
@@ -224,6 +227,17 @@ where
                 recovered.tx().gas_limit(),
                 block_available_gas
             )));
+        }
+
+        // Upstream `eth_simulateV1` (`simulate::execute_transactions`) wraps resolved
+        // transactions in an empty `WithEncoded` envelope (`Default::default()`) with a
+        // zero signature on `recovered`. When fee charging is enabled (`validation: true`),
+        // encode a copy with a full-size placeholder signature so Morph's L1 data fee
+        // matches real signed transactions without mutating `recovered`'s zero signature.
+        if !self.evm.cfg_env().is_fee_charge_disabled()
+            && tx_env.rlp_bytes.as_ref().is_none_or(|b| b.is_empty())
+        {
+            tx_env.rlp_bytes = Some(encode_simulated_tx_for_l1_fee(recovered.tx()));
         }
 
         // Clone the consensus tx and signer BEFORE transact (since we can't move out later).
