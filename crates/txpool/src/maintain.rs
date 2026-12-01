@@ -1268,8 +1268,8 @@ mod tests {
                 // L1-unaffordable transaction at once.
                 futures::executor::block_on(maintain_morph_pool_with(
                     pool.clone(),
-                    provider_state(client.clone()),
-                    futures::stream::iter([event.clone()]),
+                    provider_state(client),
+                    futures::stream::iter([event]),
                 ));
                 let all = pool.all_transactions();
                 let pending: Vec<_> = all
@@ -1533,8 +1533,8 @@ mod tests {
 
             futures::executor::block_on(maintain_morph_pool_with(
                 pool.clone(),
-                provider_state(client.clone()),
-                futures::stream::iter([event.clone()]),
+                provider_state(client),
+                futures::stream::iter([event]),
             ));
             let all = pool.all_transactions();
             if l1_fee == 0 {
