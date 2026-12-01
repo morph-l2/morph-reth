@@ -29,9 +29,13 @@ use alloy_consensus::transaction::Either;
 /// `TryIntoSimTx` attaches `Signature::new(U256::ZERO, U256::ZERO, false)` (3 RLP
 /// bytes instead of 67 bytes) so `returnFullTransactions: true` exposes zero
 /// `r`/`s`/`v` per the Ethereum `eth_simulateV1` spec. Using the same 64-byte
-/// `0xff` + `yParity = 1` placeholder as [`MorphTxEnv::encode_for_l1_fee`] matches
-/// real signed transactions and `eth_estimateGas` while keeping `tx`'s zero
-/// signature intact.
+/// `0xff` + `yParity = 1` placeholder as [`MorphTxEnv::encode_for_l1_fee`] sizes the
+/// L1 fee like a real signed transaction while keeping `tx`'s zero signature intact.
+///
+/// The envelope type is kept as simulated, so a legacy or EIP-2930 call is priced as
+/// that type. `eth_estimateGas` instead always sizes an EIP-1559, EIP-7702 or MorphTx
+/// envelope (as geth does once a base fee exists), so for those two types the L1 fees
+/// differ by the few bytes between the encodings.
 pub fn encode_simulated_tx_for_l1_fee(tx: &MorphTxEnvelope) -> Bytes {
     let placeholder_sig = Signature::new(U256::MAX, U256::MAX, true);
     let envelope = match tx {

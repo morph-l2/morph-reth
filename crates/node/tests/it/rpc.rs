@@ -1354,8 +1354,10 @@ fn encode_balance_of(addr: Address) -> String {
 }
 
 /// End-to-end `eth_simulateV1` coverage on a single post-Curie node with non-zero L1 oracle fees:
-/// 1. `validation: false` skips L1 and L2 fees for ETH & call-mode token MorphTxs (including
-///    `traceTransfers: true`), leaves FeeVault/caller balances unchanged, and moves only `value`.
+/// 1. `validation: false` runs calls in an empty envelope with no L1 fee: calls without fee fields
+///    (ETH & call-mode token MorphTxs, including `traceTransfers: true`) leave FeeVault/caller
+///    balances unchanged and move only `value`; an explicit gas price pays the L2 fee only; and,
+///    as upstream, `value` or a gas price the caller cannot cover fails with insufficient funds.
 /// 2. `validation: true` charges full placeholder-signature Curie `commit + blob` L1 + L2 fees
 ///    (for both ETH and token-fee MorphTxs) while keeping zero `r`/`s`/`v`/`yParity` on returned txs.
 /// 3. `validation: true` with legacy `gasPrice` + `feeTokenID` on a zero-ETH caller executes as
@@ -1434,7 +1436,7 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
     };
 
     // -------------------------------------------------------------------------
-    // 1. `validation: false` skips L1/L2 fees for ETH & call-mode token MorphTxs
+    // 1. `validation: false` charges no L1 fee for ETH & call-mode token MorphTxs
     // -------------------------------------------------------------------------
     {
         let reader_addr = Address::random();
@@ -1452,22 +1454,22 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
                 "calls": [
                     // 0: omitted `from`
                     { "to": recipient, "input": calldata },
-                    // 1: zero-balance caller with non-zero gasPrice
-                    { "from": unfunded_caller, "to": recipient, "gasPrice": "0x3b9aca00", "input": calldata },
+                    // 1: zero-balance caller; the empty envelope carries no L1 fee
+                    { "from": unfunded_caller, "to": recipient, "input": calldata },
                     // 2: funded caller, value = 0
-                    { "from": funded, "to": recipient, "maxFeePerGas": "0x77359400", "maxPriorityFeePerGas": "0x3b9aca00", "input": calldata },
+                    { "from": funded, "to": recipient, "input": calldata },
                     // 3-4: check funded caller & FeeVault ETH balances unchanged
                     { "to": reader_addr, "input": encode_address_word(funded) },
                     { "to": reader_addr, "input": encode_address_word(FEE_VAULT) },
                     // 5: funded caller, value = 1 ETH transfer
-                    { "from": funded, "to": value_recipient, "value": format!("{transfer_value:#x}"), "maxFeePerGas": "0x77359400", "maxPriorityFeePerGas": "0x3b9aca00" },
+                    { "from": funded, "to": value_recipient, "value": format!("{transfer_value:#x}") },
                     // 6-8: check funded, recipient, and FeeVault balances
                     { "to": reader_addr, "input": encode_address_word(funded) },
                     { "to": reader_addr, "input": encode_address_word(value_recipient) },
                     { "to": reader_addr, "input": encode_address_word(FEE_VAULT) },
                     // 9-10: unfunded & funded call-mode token-fee MorphTxs
                     { "from": unfunded_caller, "to": recipient, "feeTokenID": format!("{TEST_TOKEN_ID:#x}"), "feeLimit": "0x0", "input": calldata },
-                    { "from": funded, "to": recipient, "maxFeePerGas": "0x77359400", "maxPriorityFeePerGas": "0x3b9aca00", "feeTokenID": format!("{TEST_TOKEN_ID:#x}"), "feeLimit": "0xde0b6b3a7640000", "input": calldata },
+                    { "from": funded, "to": recipient, "feeTokenID": format!("{TEST_TOKEN_ID:#x}"), "feeLimit": "0xde0b6b3a7640000", "input": calldata },
                     // 11-12: check funded & FeeVault token balances unchanged
                     { "to": TEST_TOKEN, "input": encode_balance_of(funded) },
                     { "to": TEST_TOKEN, "input": encode_balance_of(FEE_VAULT) },
@@ -1545,8 +1547,6 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
                                 "from": funded,
                                 "to": value_recipient,
                                 "value": format!("{transfer_value:#x}"),
-                                "maxFeePerGas": "0x77359400",
-                                "maxPriorityFeePerGas": "0x3b9aca00",
                             }],
                         }],
                         "traceTransfers": true,
@@ -1559,6 +1559,77 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
         let trace_call = &trace_blocks[0]["calls"][0];
         assert_eq!(trace_call["status"].as_str(), Some("0x1"));
         assert_eq!(trace_call["logs"].as_array().unwrap().len(), 1);
+
+        // An explicit gas price still pays the L2 fee (upstream keeps fee charging on with
+        // `validation: false`), but the empty envelope adds no L1 fee: the caller loses and the
+        // FeeVault gains exactly `gasUsed * gasPrice`.
+        let gas_price = 1_000_000_000u128;
+        let charged: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "stateOverrides": {
+                                reader_addr.to_string(): { "code": BALANCE_READER_CODE },
+                            },
+                            "calls": [
+                                { "from": funded, "to": recipient, "gasPrice": format!("{gas_price:#x}"), "input": calldata },
+                                { "to": reader_addr, "input": encode_address_word(funded) },
+                                { "to": reader_addr, "input": encode_address_word(FEE_VAULT) },
+                            ],
+                        }],
+                        "validation": false,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let calls = charged[0]["calls"].as_array().expect("calls array");
+        for (idx, call) in calls.iter().enumerate() {
+            assert_eq!(call["status"].as_str(), Some("0x1"), "call {idx}: {call}");
+        }
+        let gas_used = u64::from_str_radix(
+            calls[0]["gasUsed"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )?;
+        let l2_fee = U256::from(gas_used) * U256::from(gas_price);
+        assert_eq!(
+            decode_u256_word(calls[1]["returnData"].as_str().unwrap()),
+            initial_funded_balance - l2_fee
+        );
+        assert_eq!(
+            decode_u256_word(calls[2]["returnData"].as_str().unwrap()),
+            initial_vault_balance + l2_fee
+        );
+
+        // As upstream, a `value` or gas price the caller cannot cover fails the request.
+        for underfunded in [
+            serde_json::json!({ "from": unfunded_caller, "to": recipient, "value": "0x3e8" }),
+            serde_json::json!({ "from": unfunded_caller, "to": recipient, "gasPrice": format!("{gas_price:#x}"), "input": calldata }),
+        ] {
+            let err = client
+                .request::<Value, _>(
+                    "eth_simulateV1",
+                    (
+                        serde_json::json!({
+                            "blockStateCalls": [{ "calls": [underfunded] }],
+                            "validation": false,
+                        }),
+                        "latest",
+                    ),
+                )
+                .await
+                .expect_err("an unaffordable value or gas price must fail");
+            let err_str = err.to_string();
+            assert!(
+                err_str.contains("insufficient funds") || err_str.contains("-38014"),
+                "unexpected error: {err_str}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1813,6 +1884,32 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
         assert_eq!(txs[0]["yParity"].as_str(), Some("0x0"));
         assert!(has_transfer_log(&calls[0]));
         assert!(decode_u256_word(calls[1]["returnData"].as_str().unwrap()) < initial_token_balance);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. `eth_fillTransaction` keeps geth's `toTransaction` rule: legacy `gasPrice` builds a
+    //    legacy transaction even with `feeTokenID`, so the simulate-only normalization above
+    //    must not reach it.
+    // -------------------------------------------------------------------------
+    {
+        let filled: Value = client
+            .request(
+                "eth_fillTransaction",
+                (serde_json::json!({
+                    "from": funded,
+                    "to": Address::random(),
+                    "gas": "0x5208",
+                    "gasPrice": "0x77359400",
+                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                }),),
+            )
+            .await?;
+        let tx = &filled["tx"];
+        assert!(
+            matches!(tx["type"].as_str(), Some("0x0") | None),
+            "legacy gasPrice must fill a legacy transaction: {filled}"
+        );
+        assert!(tx.get("feeTokenID").is_none_or(Value::is_null), "{filled}");
     }
 
     Ok(())

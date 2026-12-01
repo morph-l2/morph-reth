@@ -6,15 +6,16 @@
 //!   `eth_createAccessList` are detected via `cfg_env.disable_block_gas_limit = true` and fall
 //!   through to the upstream allowance without the L1-fee extension, except
 //!   that fee-token callers are left uncapped for the handler.
-//! - [`EthCall::simulate_v1`] is overridden so `eth_simulateV1` disables fee
-//!   charging (including Morph's non-zero L1 data fee) when `validation: false`,
-//!   delegating per-block transaction execution to upstream
-//!   [`simulate::execute_transactions`] (while [`morph_evm::MorphBlockExecutor`]
-//!   re-encodes empty simulated envelopes with a full-size placeholder signature
-//!   when `validation: true`).
+//! - [`EthCall::simulate_v1`] is overridden so `eth_simulateV1` prices Morph's
+//!   L1 data fee like upstream does for L2s: `validation: false` calls run in an
+//!   empty envelope that carries no L1 fee, while [`morph_evm::MorphBlockExecutor`]
+//!   encodes `validation: true` calls with a full-size placeholder signature so
+//!   they pay the L1 fee of a real transaction. Calls that combine Morph fields
+//!   with legacy `gasPrice` are normalized first, and per-block execution is
+//!   delegated to upstream [`simulate::execute_transactions`].
 
-use crate::MorphEthApiError;
-use crate::eth::{MorphEthApi, MorphNodeCore};
+use crate::eth::{MorphEthApi, MorphNodeCore, transaction::normalize_simulate_call};
+use crate::{MorphEthApiError, MorphTransactionRequest};
 use alloy_consensus::BlockHeader;
 use alloy_evm::{
     call::{CallError, caller_gas_allowance as upstream_caller_gas_allowance},
@@ -39,7 +40,7 @@ use reth_provider::ChainSpecProvider;
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::{RpcConvert, RpcTxReq};
 use reth_rpc_eth_api::{
-    EthApiTypes, RpcBlock, RpcNodeCore,
+    EthApiTypes, RpcBlock, RpcNodeCore, RpcTypes,
     helpers::{
         Call, EthCall, LoadBlock, LoadPendingBlock, SpawnBlocking, call::SimulatedBlocksResult,
         estimate::EstimateCall,
@@ -65,6 +66,7 @@ where
     N::Provider: ChainSpecProvider<ChainSpec = MorphChainSpec>,
     Rpc:
         reth_rpc_convert::RpcConvert<Primitives = N::Primitives, Error = EthApiError, Evm = N::Evm>,
+    Rpc::Network: RpcTypes<TransactionRequest = MorphTransactionRequest>,
     MorphEthApiError: reth_rpc_eth_types::error::FromEvmError<N::Evm>,
 {
     async fn simulate_v1(
@@ -130,6 +132,11 @@ where
                     state_overrides,
                     calls,
                 } = block;
+                let calls = calls
+                    .into_iter()
+                    .map(normalize_simulate_call)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(Self::Error::from_eth_err)?;
 
                 let attributes = this
                     .pending_env_builder()
@@ -146,13 +153,14 @@ where
                 evm_env.cfg_env.disable_eip3607 = true;
                 evm_env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
 
+                // Fee charging stays on in both modes, as upstream: `validation: false` keeps the
+                // balance check for `value` and charges an explicit gas price. Its calls run in
+                // the empty envelope upstream uses to mean "no L1 cost", which the Morph handler
+                // prices at zero L1 data fee; `validation: true` calls get a placeholder-signature
+                // encoding from `MorphBlockExecutor` and pay the L1 fee of a real transaction.
                 if !validation {
                     evm_env.cfg_env.disable_nonce_check = true;
                     evm_env.cfg_env.disable_base_fee = true;
-                    // Morph's post-Curie L1 commit fee is non-zero even for empty RLP bytes.
-                    // Disabling fee charging matches `eth_call` semantics so `validation: false`
-                    // does not reject zero-balance / omitted-`from` callers or charge L1/L2 fees.
-                    evm_env.cfg_env.disable_fee_charge = true;
                     evm_env.block_env.inner_mut().basefee = 0;
                 }
 

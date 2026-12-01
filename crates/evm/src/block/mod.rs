@@ -7,6 +7,7 @@
 
 mod factory;
 mod receipt;
+mod simulate;
 
 pub(crate) use factory::MorphBlockExecutorFactory;
 pub(crate) use receipt::{
@@ -30,7 +31,7 @@ use morph_revm::{
 };
 use reth_primitives_traits::Recovered;
 use reth_revm::{DatabaseCommit, Inspector, context::result::ResultAndState};
-use revm::context::{Block, Cfg as _};
+use revm::context::Block;
 
 /// The result of executing a Morph transaction.
 ///
@@ -229,14 +230,7 @@ where
             )));
         }
 
-        // Upstream `eth_simulateV1` (`simulate::execute_transactions`) wraps resolved
-        // transactions in an empty `WithEncoded` envelope (`Default::default()`) with a
-        // zero signature on `recovered`. When fee charging is enabled (`validation: true`),
-        // encode a copy with a full-size placeholder signature so Morph's L1 data fee
-        // matches real signed transactions without mutating `recovered`'s zero signature.
-        if !self.evm.cfg_env().is_fee_charge_disabled()
-            && tx_env.rlp_bytes.as_ref().is_none_or(|b| b.is_empty())
-        {
+        if simulate::needs_simulated_l1_encoding(self.evm.cfg_env(), tx_env.rlp_bytes.as_ref()) {
             tx_env.rlp_bytes = Some(encode_simulated_tx_for_l1_fee(recovered.tx()));
         }
 

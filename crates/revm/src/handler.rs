@@ -453,7 +453,7 @@ where
         evm: &mut MorphEvm<DB, I>,
     ) -> Result<(), EVMError<DB::Error, MorphInvalidTransaction>> {
         let is_fee_charge_disabled = evm.ctx_ref().cfg().is_fee_charge_disabled();
-        let l1_data_fee = if is_fee_charge_disabled {
+        let l1_data_fee = if is_fee_charge_disabled || is_unencoded_rpc_simulation(evm) {
             U256::ZERO
         } else {
             let hardfork = *evm.ctx_ref().cfg().spec();
@@ -689,8 +689,13 @@ where
 
         // Get RLP-encoded transaction bytes for L1 fee calculation
         // Fetch L1 block info per-tx (same rationale as validate_and_deduct_eth_fee).
-        let l1_block_info = L1BlockInfo::try_fetch(evm.ctx_mut().journal_mut().db_mut(), hardfork)?;
-        let l1_data_fee = l1_block_info.calculate_tx_l1_cost(rlp_bytes.as_ref(), hardfork);
+        let l1_data_fee = if is_unencoded_rpc_simulation(evm) {
+            U256::ZERO
+        } else {
+            let l1_block_info =
+                L1BlockInfo::try_fetch(evm.ctx_mut().journal_mut().db_mut(), hardfork)?;
+            l1_block_info.calculate_tx_l1_cost(rlp_bytes.as_ref(), hardfork)
+        };
 
         // Calculate L2 gas fee using effective_gas_price (= min(gasTipCap + baseFee, gasFeeCap)),
         // matching go-ethereum's buyAltTokenGas() which uses st.gasPrice (effective gas price).
@@ -819,6 +824,31 @@ where
 
         Ok(())
     }
+}
+
+/// Whether the transaction is an RPC simulation of an unsigned call that carries no encoding.
+///
+/// Upstream `eth_simulateV1` executes each call in an empty `WithEncoded` envelope and treats
+/// that as carrying no L1 cost on an L2 (`simulate::execute_transactions`). Morph's post-Curie
+/// formula still charges a commit fee for zero bytes, so such calls are priced at zero L1 fee
+/// here. `MorphBlockExecutor` gives `validation: true` simulations a placeholder-signature
+/// encoding, so only `validation: false` simulations reach the handler unencoded.
+///
+/// EIP-3607 is never disabled during consensus execution, where every transaction carries its
+/// signed encoding, so a missing encoding there is still priced by the formula instead of
+/// silently becoming free.
+#[inline]
+fn is_unencoded_rpc_simulation<DB, I>(evm: &MorphEvm<DB, I>) -> bool
+where
+    DB: alloy_evm::Database,
+{
+    evm.ctx_ref().cfg().is_eip3607_disabled()
+        && evm
+            .ctx_ref()
+            .tx()
+            .rlp_bytes
+            .as_ref()
+            .is_none_or(|bytes| bytes.is_empty())
 }
 
 /// Execute `f` within a journal checkpoint. Commits on `Ok`, reverts on `Err`.
