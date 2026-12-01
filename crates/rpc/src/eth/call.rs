@@ -1,25 +1,32 @@
-//! Morph `eth_call` / `eth_estimateGas` overrides.
+//! Morph `eth_call` / `eth_estimateGas` / `eth_simulateV1` overrides.
 //!
-//! [`Call::caller_gas_allowance`] is overridden so `eth_estimateGas` caps
-//! gas by `balance − value − l1_fee` (ETH path) or a token-denominated limit
-//! (MorphTx `fee_token_id > 0`, see `token_gas_allowance`). `eth_call` and
-//! `eth_createAccessList` are detected via `cfg_env.disable_block_gas_limit = true` and fall
-//! through to the upstream allowance without the L1-fee extension, except
-//! that fee-token callers are left uncapped for the handler.
+//! - [`Call::caller_gas_allowance`] is overridden so `eth_estimateGas` caps
+//!   gas by `balance − value − l1_fee` (ETH path) or a token-denominated limit
+//!   (MorphTx `fee_token_id > 0`, see `token_gas_allowance`). `eth_call` and
+//!   `eth_createAccessList` are detected via `cfg_env.disable_block_gas_limit = true` and fall
+//!   through to the upstream allowance without the L1-fee extension, except
+//!   that fee-token callers are left uncapped for the handler.
+//! - [`EthCall::simulate_v1`] normalizes calls that combine Morph fields with
+//!   legacy `gasPrice` and delegates execution to the inner upstream
+//!   [`EthCall::simulate_v1`]; Morph L1 fee pricing is handled in
+//!   [`morph_evm::MorphBlockExecutor`] (`validation: true` placeholder encoding)
+//!   and `morph_revm` (`validation: false` empty envelope priced at zero L1 fee).
 
-use crate::MorphEthApiError;
-use crate::eth::{MorphEthApi, MorphNodeCore};
+use crate::eth::{MorphEthApi, MorphNodeCore, transaction::normalize_simulate_call};
+use crate::{MorphEthApiError, MorphTransactionRequest};
 use alloy_evm::call::{CallError, caller_gas_allowance as upstream_caller_gas_allowance};
 use alloy_primitives::U256;
+use alloy_rpc_types_eth::{BlockId, simulate::SimulatePayload};
 use morph_chainspec::{MorphChainSpec, MorphHardforks};
 use morph_revm::{L1BlockInfo, MorphTxExt, TokenFeeInfo};
 use reth_evm::{EvmEnvFor, TxEnvFor};
 use reth_provider::ChainSpecProvider;
+use reth_rpc_convert::{RpcConvert, RpcTxReq};
 use reth_rpc_eth_api::{
-    EthApiTypes, RpcNodeCore,
-    helpers::{Call, EthCall, estimate::EstimateCall},
+    EthApiTypes, RpcNodeCore, RpcTypes,
+    helpers::{Call, EthCall, call::SimulatedBlocksResult, estimate::EstimateCall},
 };
-use reth_rpc_eth_types::EthApiError;
+use reth_rpc_eth_types::{EthApiError, error::FromEthApiError, simulate::EthSimulateError};
 use revm::{Database, context::Transaction as RevmTransaction};
 
 impl<N, Rpc> EthCall for MorphEthApi<N, Rpc>
@@ -28,8 +35,29 @@ where
     N::Provider: ChainSpecProvider<ChainSpec = MorphChainSpec>,
     Rpc:
         reth_rpc_convert::RpcConvert<Primitives = N::Primitives, Error = EthApiError, Evm = N::Evm>,
+    Rpc::Network: RpcTypes<TransactionRequest = MorphTransactionRequest>,
     MorphEthApiError: reth_rpc_eth_types::error::FromEvmError<N::Evm>,
 {
+    async fn simulate_v1(
+        &self,
+        mut payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
+        block: Option<BlockId>,
+    ) -> SimulatedBlocksResult<Self::NetworkTypes, Self::Error> {
+        if payload.block_state_calls.len() > self.max_simulate_blocks() as usize {
+            return Err(EthApiError::other(EthSimulateError::TooManyBlocks).into());
+        }
+        for sim_block in &mut payload.block_state_calls {
+            sim_block.calls = std::mem::take(&mut sim_block.calls)
+                .into_iter()
+                .map(normalize_simulate_call)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Self::Error::from_eth_err)?;
+        }
+        self.eth_api()
+            .simulate_v1(payload, block)
+            .await
+            .map_err(Into::into)
+    }
 }
 
 impl<N, Rpc> EstimateCall for MorphEthApi<N, Rpc>

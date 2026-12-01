@@ -7,6 +7,7 @@
 
 mod factory;
 mod receipt;
+mod simulate;
 
 pub(crate) use factory::MorphBlockExecutorFactory;
 pub(crate) use receipt::{
@@ -24,7 +25,10 @@ use alloy_evm::{
 };
 use alloy_primitives::{Address, U256};
 use morph_primitives::{MorphReceipt, MorphTxEnvelope};
-use morph_revm::{L1_GAS_PRICE_ORACLE_ADDRESS, MorphHaltReason, TokenFeeInfo, evm::MorphContext};
+use morph_revm::{
+    L1_GAS_PRICE_ORACLE_ADDRESS, MorphHaltReason, TokenFeeInfo, encode_simulated_tx_for_l1_fee,
+    evm::MorphContext,
+};
 use reth_primitives_traits::Recovered;
 use reth_revm::{DatabaseCommit, Inspector, context::result::ResultAndState};
 use revm::context::Block;
@@ -208,7 +212,7 @@ where
         &mut self,
         tx: impl ExecutableTx<Self>,
     ) -> Result<Self::Result, BlockExecutionError> {
-        let (tx_env, recovered) = tx.into_parts();
+        let (mut tx_env, recovered) = tx.into_parts();
 
         // Validate gas limit against the geth-compatible block gas pool. Receipt gas cannot be
         // used here: L1 messages report their actual execution cost in receipts but reserve their
@@ -224,6 +228,10 @@ where
                 recovered.tx().gas_limit(),
                 block_available_gas
             )));
+        }
+
+        if simulate::needs_simulated_l1_encoding(self.evm.cfg_env(), tx_env.rlp_bytes.as_ref()) {
+            tx_env.rlp_bytes = Some(encode_simulated_tx_for_l1_fee(recovered.tx()));
         }
 
         // Clone the consensus tx and signer BEFORE transact (since we can't move out later).

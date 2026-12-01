@@ -185,9 +185,13 @@ reth-trie-sparse = { git = "https://github.com/morph-l2/reth", tag = "v2.5.2-mor
 reth-revm = { git = "https://github.com/morph-l2/reth", tag = "v2.5.2-morph.1", default-features = false, features = [
   "optional-checks",
 ] }
+# `optional_no_base_fee` keeps `CfgEnv::disable_base_fee` and
+# `is_base_fee_check_disabled()` available to standalone `morph-revm` builds; the
+# node build already enables it through `reth-engine-tree`.
 revm = { version = "42.0.1", features = [
   "optional_fee_charge",
   "optional_eip7623",
+  "optional_no_base_fee",
 ], default-features = false }
 
 alloy = { version = "2.3.0", default-features = false }
