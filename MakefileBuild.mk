@@ -30,6 +30,8 @@ define cargo_build_and_upload
 	cargo build --bin $(BINARY) --profile "$(PROFILE)" --locked --target-dir "$(CARGO_TARGET_DIR)"
 	cp "$(CARGO_TARGET_DIR)/$(PROFILE)/$(BINARY)" "$(DIST_DIR)/"
 	tar -czvf $(TARBALL) $(DIST_DIR)
+	# Print checksums so a locally rebuilt artifact can be compared against this one.
+	sha256sum "$(DIST_DIR)/$(BINARY)" $(TARBALL)
 	aws s3 cp $(TARBALL) $(1)
 endef
 
@@ -47,3 +49,17 @@ build-bk-prod-morph-prod-testnet-to-morph-reth-hoodi:
 
 build-bk-test-morph-test-qanet-to-morph-reth-qanet:
 	$(call cargo_build_and_upload,s3://morph-7637-morph-technical-department-qanet-data/morph-setup/morph-reth.tar.gz)
+
+# ─── Checksums ───────────────────────────────────────────────────────────────
+
+# Recompute the SHA-256 of a built artifact locally for comparison:
+#   make -f MakefileBuild.mk sha256
+#   make -f MakefileBuild.mk sha256 FILE=morph-reth.tar.gz
+# The binary is the reproducible artifact; the tarball also embeds gzip
+# metadata, so compare binaries when checking that two builds match.
+FILE ?= $(DIST_DIR)/$(BINARY)
+
+.PHONY: sha256
+sha256:
+	@test -f "$(FILE)" || { echo "error: $(FILE) not found; run a build target first" >&2; exit 1; }
+	sha256sum "$(FILE)"
