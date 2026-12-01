@@ -31,7 +31,10 @@ define cargo_build_and_upload
 	cp "$(CARGO_TARGET_DIR)/$(PROFILE)/$(BINARY)" "$(DIST_DIR)/"
 	tar -czvf $(TARBALL) $(DIST_DIR)
 	# Print checksums so a locally rebuilt artifact can be compared against this one.
-	sha256sum "$(DIST_DIR)/$(BINARY)" $(TARBALL)
+	# Emit to stderr: the build container's log only captures stderr (where cargo
+	# writes its progress), so plain stdout never reaches the build log.
+	@echo "sha256 $(DIST_DIR)/$(BINARY): $$(sha256sum "$(DIST_DIR)/$(BINARY)" | cut -d' ' -f1)" >&2
+	@echo "sha256 $(TARBALL): $$(sha256sum "$(TARBALL)" | cut -d' ' -f1)" >&2
 	aws s3 cp $(TARBALL) $(1)
 endef
 
