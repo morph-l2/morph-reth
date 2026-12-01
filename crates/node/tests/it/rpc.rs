@@ -1310,3 +1310,607 @@ async fn native_get_proof_and_get_multi_proof_succeed_on_latest() -> eyre::Resul
 
     Ok(())
 }
+
+/// Decodes a 32-byte hex string (with `0x` prefix) returned by EVM calls into a [`U256`].
+fn decode_u256_word(hex: &str) -> U256 {
+    let bytes =
+        alloy_primitives::hex::decode(hex.trim_start_matches("0x")).expect("valid hex return data");
+    assert_eq!(bytes.len(), 32, "expected 32-byte ABI word, got {hex}");
+    U256::from_be_slice(&bytes)
+}
+
+/// Decodes two concatenated 32-byte hex words returned by the 2-address balance reader.
+fn decode_two_u256_words(hex: &str) -> (U256, U256) {
+    let bytes =
+        alloy_primitives::hex::decode(hex.trim_start_matches("0x")).expect("valid hex return data");
+    assert_eq!(bytes.len(), 64, "expected 64-byte ABI output, got {hex}");
+    (
+        U256::from_be_slice(&bytes[..32]),
+        U256::from_be_slice(&bytes[32..]),
+    )
+}
+
+/// ABI-encodes a single address as a 32-byte calldata word.
+fn encode_address_word(addr: Address) -> String {
+    let mut buf = [0u8; 32];
+    buf[12..].copy_from_slice(addr.as_slice());
+    format!("0x{}", alloy_primitives::hex::encode(buf))
+}
+
+/// ABI-encodes two addresses as 64 bytes of calldata.
+fn encode_two_address_words(a: Address, b: Address) -> String {
+    let mut buf = [0u8; 64];
+    buf[12..32].copy_from_slice(a.as_slice());
+    buf[44..64].copy_from_slice(b.as_slice());
+    format!("0x{}", alloy_primitives::hex::encode(buf))
+}
+
+/// ABI-encodes ERC-20 `balanceOf(address)`.
+fn encode_balance_of(addr: Address) -> String {
+    let mut buf = [0u8; 36];
+    buf[..4].copy_from_slice(&[0x70, 0xa0, 0x82, 0x31]);
+    buf[16..].copy_from_slice(addr.as_slice());
+    format!("0x{}", alloy_primitives::hex::encode(buf))
+}
+
+/// End-to-end `eth_simulateV1` coverage on a single post-Curie node with non-zero L1 oracle fees:
+/// 1. `validation: false` runs calls in an empty envelope with no L1 fee: calls without fee fields
+///    (ETH & call-mode token MorphTxs, including `traceTransfers: true`) leave FeeVault/caller
+///    balances unchanged and move only `value`; an explicit gas price pays the L2 fee only; and,
+///    as upstream, `value` or a gas price the caller cannot cover fails with insufficient funds.
+/// 2. `validation: true` charges full placeholder-signature Curie `commit + blob` L1 + L2 fees
+///    (for both ETH and token-fee MorphTxs) while keeping zero `r`/`s`/`v`/`yParity` on returned txs.
+/// 3. `validation: true` with legacy `gasPrice` + `feeTokenID` on a zero-ETH caller executes as
+///    a `0x7f` token-fee MorphTx rather than degrading to Legacy ETH.
+#[tokio::test(flavor = "multi_thread")]
+async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    const L1_ORACLE: Address =
+        alloy_primitives::address!("530000000000000000000000000000000000000f");
+    const FEE_VAULT: Address =
+        alloy_primitives::address!("530000000000000000000000000000000000000a");
+    const TEST_TOKEN: Address =
+        alloy_primitives::address!("5300000000000000000000000000000000000022");
+    const L1_BASE_FEE: u64 = 10_000_000_000; // 10 gwei
+    const L1_BLOB_BASE_FEE: u64 = 10_000_000_000; // 10 gwei
+    // Matches `tests/assets/test-genesis.json` slots 7 & 8.
+    const COMMIT_SCALAR: u128 = 0x35ba5d7b55;
+    const BLOB_SCALAR: u128 = 0x18e38a4c;
+    const L1_FEE_PRECISION: u128 = 1_000_000_000;
+    const TRANSFER_TOPIC: &str =
+        "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+    // Return `BALANCE(calldataload(0))` (32 bytes) / `(BALANCE(0), BALANCE(32))` (64 bytes).
+    const BALANCE_READER_CODE: &str = "0x6000353160005260206000f3";
+    const DUAL_BALANCE_READER_CODE: &str = "0x600035316000526020353160205260406000f3";
+
+    let (mut nodes, wallet) = TestNodeBuilder::new()
+        .with_account_storage(L1_ORACLE, U256::from(1u64), U256::from(L1_BASE_FEE))
+        .with_account_storage(L1_ORACLE, U256::from(6u64), U256::from(L1_BLOB_BASE_FEE))
+        .build()
+        .await?;
+    let mut node = nodes.pop().unwrap();
+    let chain_id = wallet.chain_id;
+    let funded = wallet.inner.address();
+    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let latest_state = node.inner.provider.latest()?;
+    let funded_account = latest_state
+        .basic_account(&funded)?
+        .expect("funded wallet exists");
+    let initial_funded_balance = funded_account.balance;
+    let initial_funded_nonce = funded_account.nonce;
+    let initial_vault_balance = latest_state
+        .basic_account(&FEE_VAULT)?
+        .map(|a| a.balance)
+        .unwrap_or_default();
+
+    let initial_token_hex: String = client
+        .request(
+            "eth_call",
+            (
+                serde_json::json!({ "to": TEST_TOKEN, "input": encode_balance_of(funded) }),
+                "latest",
+            ),
+        )
+        .await?;
+    let initial_token_balance = decode_u256_word(&initial_token_hex);
+    assert!(initial_token_balance > U256::ZERO);
+
+    let has_transfer_log = |call: &Value| {
+        call["logs"]
+            .as_array()
+            .expect("logs array")
+            .iter()
+            .any(|log| {
+                log["topics"]
+                    .as_array()
+                    .and_then(|t| t.first())
+                    .and_then(Value::as_str)
+                    == Some(TRANSFER_TOPIC)
+            })
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. `validation: false` charges no L1 fee for ETH & call-mode token MorphTxs
+    // -------------------------------------------------------------------------
+    {
+        let reader_addr = Address::random();
+        let unfunded_caller = Address::random();
+        let recipient = Address::random();
+        let value_recipient = Address::random();
+        let transfer_value = U256::from(1_000_000_000_000_000_000u128);
+        let calldata = format!("0x{}", alloy_primitives::hex::encode(vec![0xaa; 128]));
+
+        let payload = serde_json::json!({
+            "blockStateCalls": [{
+                "stateOverrides": {
+                    reader_addr.to_string(): { "code": BALANCE_READER_CODE },
+                },
+                "calls": [
+                    // 0: omitted `from`
+                    { "to": recipient, "input": calldata },
+                    // 1: zero-balance caller; the empty envelope carries no L1 fee
+                    { "from": unfunded_caller, "to": recipient, "input": calldata },
+                    // 2: funded caller, value = 0
+                    { "from": funded, "to": recipient, "input": calldata },
+                    // 3-4: check funded caller & FeeVault ETH balances unchanged
+                    { "to": reader_addr, "input": encode_address_word(funded) },
+                    { "to": reader_addr, "input": encode_address_word(FEE_VAULT) },
+                    // 5: funded caller, value = 1 ETH transfer
+                    { "from": funded, "to": value_recipient, "value": format!("{transfer_value:#x}") },
+                    // 6-8: check funded, recipient, and FeeVault balances
+                    { "to": reader_addr, "input": encode_address_word(funded) },
+                    { "to": reader_addr, "input": encode_address_word(value_recipient) },
+                    { "to": reader_addr, "input": encode_address_word(FEE_VAULT) },
+                    // 9-10: unfunded & funded call-mode token-fee MorphTxs
+                    { "from": unfunded_caller, "to": recipient, "feeTokenID": format!("{TEST_TOKEN_ID:#x}"), "feeLimit": "0x0", "input": calldata },
+                    { "from": funded, "to": recipient, "feeTokenID": format!("{TEST_TOKEN_ID:#x}"), "feeLimit": "0xde0b6b3a7640000", "input": calldata },
+                    // 11-12: check funded & FeeVault token balances unchanged
+                    { "to": TEST_TOKEN, "input": encode_balance_of(funded) },
+                    { "to": TEST_TOKEN, "input": encode_balance_of(FEE_VAULT) },
+                ],
+            }],
+            "validation": false,
+            "returnFullTransactions": true,
+        });
+
+        let blocks: Value = client
+            .request("eth_simulateV1", (payload, "latest"))
+            .await?;
+        let block = &blocks[0];
+        let calls = block["calls"].as_array().expect("calls array");
+        assert_eq!(calls.len(), 13);
+        for (idx, call) in calls.iter().enumerate() {
+            assert_eq!(call["status"].as_str(), Some("0x1"), "call {idx}: {call}");
+        }
+
+        assert_eq!(
+            decode_u256_word(calls[3]["returnData"].as_str().unwrap()),
+            initial_funded_balance
+        );
+        assert_eq!(
+            decode_u256_word(calls[4]["returnData"].as_str().unwrap()),
+            initial_vault_balance
+        );
+        assert_eq!(
+            decode_u256_word(calls[6]["returnData"].as_str().unwrap()),
+            initial_funded_balance - transfer_value
+        );
+        assert_eq!(
+            decode_u256_word(calls[7]["returnData"].as_str().unwrap()),
+            transfer_value
+        );
+        assert_eq!(
+            decode_u256_word(calls[8]["returnData"].as_str().unwrap()),
+            initial_vault_balance
+        );
+        assert!(calls[9]["logs"].as_array().unwrap().is_empty());
+        assert!(calls[10]["logs"].as_array().unwrap().is_empty());
+        assert_eq!(
+            decode_u256_word(calls[11]["returnData"].as_str().unwrap()),
+            initial_token_balance
+        );
+        assert_eq!(
+            decode_u256_word(calls[12]["returnData"].as_str().unwrap()),
+            U256::ZERO
+        );
+
+        let txs = block["transactions"]
+            .as_array()
+            .expect("transactions array");
+        assert_eq!(
+            txs[2]["nonce"].as_str(),
+            Some(format!("{initial_funded_nonce:#x}").as_str())
+        );
+        assert_eq!(
+            txs[5]["nonce"].as_str(),
+            Some(format!("{:#x}", initial_funded_nonce + 1).as_str())
+        );
+        assert_eq!(
+            txs[10]["nonce"].as_str(),
+            Some(format!("{:#x}", initial_funded_nonce + 2).as_str())
+        );
+
+        // `traceTransfers: true` with `validation: false` records only the value transfer log.
+        let trace_blocks: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "calls": [{
+                                "from": funded,
+                                "to": value_recipient,
+                                "value": format!("{transfer_value:#x}"),
+                            }],
+                        }],
+                        "traceTransfers": true,
+                        "validation": false,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let trace_call = &trace_blocks[0]["calls"][0];
+        assert_eq!(trace_call["status"].as_str(), Some("0x1"));
+        assert_eq!(trace_call["logs"].as_array().unwrap().len(), 1);
+
+        // An explicit gas price still pays the L2 fee (upstream keeps fee charging on with
+        // `validation: false`), but the empty envelope adds no L1 fee: the caller loses and the
+        // FeeVault gains exactly `gasUsed * gasPrice`.
+        let gas_price = 1_000_000_000u128;
+        let charged: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "stateOverrides": {
+                                reader_addr.to_string(): { "code": BALANCE_READER_CODE },
+                            },
+                            "calls": [
+                                { "from": funded, "to": recipient, "gasPrice": format!("{gas_price:#x}"), "input": calldata },
+                                { "to": reader_addr, "input": encode_address_word(funded) },
+                                { "to": reader_addr, "input": encode_address_word(FEE_VAULT) },
+                            ],
+                        }],
+                        "validation": false,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let calls = charged[0]["calls"].as_array().expect("calls array");
+        for (idx, call) in calls.iter().enumerate() {
+            assert_eq!(call["status"].as_str(), Some("0x1"), "call {idx}: {call}");
+        }
+        let gas_used = u64::from_str_radix(
+            calls[0]["gasUsed"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )?;
+        let l2_fee = U256::from(gas_used) * U256::from(gas_price);
+        assert_eq!(
+            decode_u256_word(calls[1]["returnData"].as_str().unwrap()),
+            initial_funded_balance - l2_fee
+        );
+        assert_eq!(
+            decode_u256_word(calls[2]["returnData"].as_str().unwrap()),
+            initial_vault_balance + l2_fee
+        );
+
+        // As upstream, a `value` or gas price the caller cannot cover fails the request.
+        for underfunded in [
+            serde_json::json!({ "from": unfunded_caller, "to": recipient, "value": "0x3e8" }),
+            serde_json::json!({ "from": unfunded_caller, "to": recipient, "gasPrice": format!("{gas_price:#x}"), "input": calldata }),
+        ] {
+            let err = client
+                .request::<Value, _>(
+                    "eth_simulateV1",
+                    (
+                        serde_json::json!({
+                            "blockStateCalls": [{ "calls": [underfunded] }],
+                            "validation": false,
+                        }),
+                        "latest",
+                    ),
+                )
+                .await
+                .expect_err("an unaffordable value or gas price must fail");
+            let err_str = err.to_string();
+            assert!(
+                err_str.contains("insufficient funds") || err_str.contains("-38014"),
+                "unexpected error: {err_str}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. `validation: true` charges full placeholder-sig Curie L1 + L2 fees
+    // -------------------------------------------------------------------------
+    {
+        let sender = Address::random();
+        let recipient = Address::random();
+        let reader_addr = Address::random();
+        let calldata = Bytes::from(vec![0xab; 1024]);
+        let gas_limit = 50_000u64;
+        let max_fee_per_gas = 2_000_000_000u128;
+        let max_priority_fee_per_gas = 1_000_000_000u128;
+
+        let zero_sig = alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false);
+        let placeholder_sig = alloy_primitives::Signature::new(U256::MAX, U256::MAX, true);
+        let tx_inner = alloy_consensus::TxEip1559 {
+            chain_id,
+            nonce: 0,
+            gas_limit,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            to: TxKind::Call(recipient),
+            value: U256::ZERO,
+            access_list: Default::default(),
+            input: calldata.clone(),
+        };
+        let zero_sig_len = MorphTxEnvelope::Eip1559(tx_inner.clone().into_signed(zero_sig))
+            .encoded_2718()
+            .len() as u128;
+        let encoded_len = MorphTxEnvelope::Eip1559(tx_inner.into_signed(placeholder_sig))
+            .encoded_2718()
+            .len() as u128;
+        assert_eq!(encoded_len, zero_sig_len + 64);
+
+        let commit_only_l1_fee =
+            U256::from((COMMIT_SCALAR * u128::from(L1_BASE_FEE)) / L1_FEE_PRECISION);
+        let zero_sig_l1_fee = U256::from(
+            (COMMIT_SCALAR * u128::from(L1_BASE_FEE)
+                + BLOB_SCALAR * zero_sig_len * u128::from(L1_BLOB_BASE_FEE))
+                / L1_FEE_PRECISION,
+        );
+        let full_l1_fee = U256::from(
+            (COMMIT_SCALAR * u128::from(L1_BASE_FEE)
+                + BLOB_SCALAR * encoded_len * u128::from(L1_BLOB_BASE_FEE))
+                / L1_FEE_PRECISION,
+        );
+        let l2_max_fee = U256::from(gas_limit) * U256::from(max_fee_per_gas);
+        let tx_call = serde_json::json!({
+            "from": sender,
+            "to": recipient,
+            "gas": format!("{gas_limit:#x}"),
+            "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+            "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+            "input": calldata.to_string(),
+        });
+
+        // Balance omitting the 64B placeholder signature L1 fee must fail.
+        let err = client
+            .request::<Value, _>(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "stateOverrides": {
+                                sender.to_string(): { "balance": format!("{:#x}", l2_max_fee + zero_sig_l1_fee) },
+                            },
+                            "calls": [tx_call],
+                        }],
+                        "validation": true,
+                    }),
+                    "latest",
+                ),
+            )
+            .await
+            .expect_err("balance omitting 64B placeholder signature L1 fee must fail");
+        let err_str = err.to_string();
+        assert!(err_str.contains("insufficient funds") || err_str.contains("-38014"));
+
+        // Exact `l2_max_fee + full_l1_fee` succeeds, debits exact fees, and keeps zero r/s/v.
+        let exact_budget = l2_max_fee + full_l1_fee;
+        let blocks: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "stateOverrides": {
+                                sender.to_string(): { "balance": format!("{exact_budget:#x}") },
+                                reader_addr.to_string(): { "code": DUAL_BALANCE_READER_CODE },
+                            },
+                            "calls": [
+                                tx_call,
+                                {
+                                    "from": funded,
+                                    "to": reader_addr,
+                                    "gas": "0x186a0",
+                                    "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+                                    "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+                                    "input": encode_two_address_words(sender, FEE_VAULT),
+                                },
+                            ],
+                        }],
+                        "validation": true,
+                        "returnFullTransactions": true,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let block = &blocks[0];
+        let calls = block["calls"].as_array().unwrap();
+        assert_eq!(calls[0]["status"].as_str(), Some("0x1"));
+        assert_eq!(calls[1]["status"].as_str(), Some("0x1"));
+
+        let txs = block["transactions"].as_array().unwrap();
+        assert_eq!(txs[0]["r"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["s"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["v"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["yParity"].as_str(), Some("0x0"));
+
+        let block_base_fee = u128::from_str_radix(
+            block["baseFeePerGas"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )?;
+        let gas_used = u64::from_str_radix(
+            calls[0]["gasUsed"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )?;
+        let effective_gas_price = max_fee_per_gas.min(block_base_fee + max_priority_fee_per_gas);
+        let expected_total_fee =
+            U256::from(gas_used) * U256::from(effective_gas_price) + full_l1_fee;
+
+        let (sender_after, vault_after) =
+            decode_two_u256_words(calls[1]["returnData"].as_str().unwrap());
+        assert_eq!(sender_after, exact_budget - expected_total_fee);
+        assert_eq!(vault_after, initial_vault_balance + expected_total_fee);
+
+        // Token-fee MorphTx under `validation: true`: tight `feeLimit` fails, generous succeeds.
+        let token_tight_limit = U256::from(gas_limit) * U256::from(effective_gas_price)
+            + commit_only_l1_fee
+            + (full_l1_fee - commit_only_l1_fee) / U256::from(2u64);
+        client
+            .request::<Value, _>(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "calls": [{
+                                "from": funded,
+                                "to": recipient,
+                                "gas": format!("{gas_limit:#x}"),
+                                "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+                                "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+                                "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                                "feeLimit": format!("{token_tight_limit:#x}"),
+                                "input": calldata.to_string(),
+                            }],
+                        }],
+                        "validation": true,
+                    }),
+                    "latest",
+                ),
+            )
+            .await
+            .expect_err("token-fee MorphTx must fail when feeLimit omits Curie blob L1 fee");
+
+        let morph_blocks: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "calls": [{
+                                "from": funded,
+                                "to": recipient,
+                                "gas": format!("{gas_limit:#x}"),
+                                "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+                                "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+                                "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                                "feeLimit": format!("{:#x}", l2_max_fee + full_l1_fee * U256::from(2u64)),
+                                "input": calldata.to_string(),
+                            }],
+                        }],
+                        "validation": true,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let morph_call = &morph_blocks[0]["calls"][0];
+        assert_eq!(morph_call["status"].as_str(), Some("0x1"));
+        assert!(has_transfer_log(morph_call));
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. `validation: true` with legacy `gasPrice` + `feeTokenID` executes MorphTx
+    // -------------------------------------------------------------------------
+    {
+        let recipient = Address::random();
+        let calldata = Bytes::from(vec![0xcd; 128]);
+        let blocks: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "stateOverrides": { funded.to_string(): { "balance": "0x0" } },
+                            "calls": [
+                                {
+                                    "from": funded,
+                                    "to": recipient,
+                                    "gas": "0xc350",
+                                    "gasPrice": "0x77359400",
+                                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                                    "input": calldata.to_string(),
+                                },
+                                {
+                                    "from": funded,
+                                    "to": TEST_TOKEN,
+                                    "gas": "0x186a0",
+                                    "gasPrice": "0x77359400",
+                                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                                    "input": encode_balance_of(funded),
+                                },
+                            ],
+                        }],
+                        "validation": true,
+                        "returnFullTransactions": true,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let block = &blocks[0];
+        let calls = block["calls"].as_array().unwrap();
+        assert_eq!(calls[0]["status"].as_str(), Some("0x1"));
+        assert_eq!(calls[1]["status"].as_str(), Some("0x1"));
+
+        let txs = block["transactions"].as_array().unwrap();
+        assert_eq!(txs[0]["type"].as_str(), Some("0x7f"));
+        assert_eq!(txs[0]["feeTokenID"].as_str(), Some("0x1"));
+        assert_eq!(txs[0]["r"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["s"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["v"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["yParity"].as_str(), Some("0x0"));
+        assert!(has_transfer_log(&calls[0]));
+        assert!(decode_u256_word(calls[1]["returnData"].as_str().unwrap()) < initial_token_balance);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. `eth_fillTransaction` keeps geth's `toTransaction` rule: legacy `gasPrice` builds a
+    //    legacy transaction even with `feeTokenID`, so the simulate-only normalization above
+    //    must not reach it.
+    // -------------------------------------------------------------------------
+    {
+        let filled: Value = client
+            .request(
+                "eth_fillTransaction",
+                (serde_json::json!({
+                    "from": funded,
+                    "to": Address::random(),
+                    "gas": "0x5208",
+                    "gasPrice": "0x77359400",
+                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                }),),
+            )
+            .await?;
+        let tx = &filled["tx"];
+        assert!(
+            matches!(tx["type"].as_str(), Some("0x0") | None),
+            "legacy gasPrice must fill a legacy transaction: {filled}"
+        );
+        assert!(tx.get("feeTokenID").is_none_or(Value::is_null), "{filled}");
+    }
+
+    Ok(())
+}
