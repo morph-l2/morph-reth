@@ -1630,6 +1630,35 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
                 "unexpected error: {err_str}"
             );
         }
+
+        // `validation: false` disables the base-fee check, so a non-zero `baseFeePerGas` block
+        // override must not reject a zero-fee MorphTx either.
+        let override_blocks: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "blockOverrides": { "baseFeePerGas": "0x3b9aca00" },
+                            "calls": [{
+                                "from": unfunded_caller,
+                                "to": recipient,
+                                "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                                "feeLimit": "0x0",
+                                "input": calldata,
+                            }],
+                        }],
+                        "validation": false,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        assert_eq!(
+            override_blocks[0]["calls"][0]["status"].as_str(),
+            Some("0x1"),
+            "baseFeePerGas override must not reject zero-fee MorphTx under validation:false: {override_blocks}"
+        );
     }
 
     // -------------------------------------------------------------------------

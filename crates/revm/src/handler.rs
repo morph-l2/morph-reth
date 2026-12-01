@@ -236,9 +236,8 @@ where
     ) -> Result<(), Self::Error> {
         // Mirror upstream `revm_handler::post_execution::reward_beneficiary`:
         // when fee charging is disabled (e.g. `eth_call`, `eth_estimateGas`,
-        // `eth_simulateV1` with `validation: false`, `debug_traceCall`), the
-        // caller was never charged for gas or L1 data fees so no reward may be
-        // credited to the beneficiary / FeeVault.
+        // `debug_traceCall`), the caller was never charged for gas or L1 data
+        // fees so no reward may be credited to the beneficiary / FeeVault.
         if evm.ctx_ref().cfg().is_fee_charge_disabled() {
             return Ok(());
         }
@@ -290,7 +289,8 @@ where
         // does not enforce EIP-1559 fee-cap rules. Those rules are independent
         // of which asset ultimately pays the fee, matching Morph geth's preCheck.
         if evm.ctx_ref().tx().is_morph_tx() && !evm.ctx_ref().cfg().is_fee_charge_disabled() {
-            let base_fee = Some(evm.ctx_ref().block().basefee() as u128);
+            let base_fee = (!evm.ctx_ref().cfg().is_base_fee_check_disabled())
+                .then_some(evm.ctx_ref().block().basefee() as u128);
             validation::validate_priority_fee_tx(
                 evm.ctx_ref().tx().max_fee_per_gas(),
                 evm.ctx_ref()
@@ -1725,6 +1725,48 @@ mod tests {
             err,
             EVMError::Transaction(MorphInvalidTransaction::EthInvalidTransaction(
                 InvalidTransaction::GasPriceLessThanBasefee
+            ))
+        ));
+    }
+
+    #[test]
+    fn validate_env_skips_morph_tx_base_fee_check_when_disabled() {
+        let mut evm = MorphEvm::new(
+            MorphContext::new(CacheDB::new(EmptyDB::default()), MorphHardfork::default()),
+            NoOpInspector,
+        );
+        evm.cfg.disable_base_fee = true;
+        evm.block = MorphBlockEnv {
+            inner: BlockEnv {
+                basefee: 100,
+                ..Default::default()
+            },
+        };
+        evm.tx = MorphTxEnv {
+            inner: TxEnv {
+                tx_type: MORPH_TX_TYPE_ID,
+                gas_limit: 21_000,
+                gas_price: 0,
+                gas_priority_fee: Some(0),
+                kind: TxKind::Call(Address::ZERO),
+                ..Default::default()
+            },
+            fee_token_id: Some(1),
+            ..Default::default()
+        };
+
+        <MorphEvmHandler<_, _> as Handler>::validate_env(&MorphEvmHandler::default(), &mut evm)
+            .expect("disable_base_fee must exempt MorphTx from basefee floor");
+
+        // Priority fee > max fee is still rejected when disable_priority_fee_check is false.
+        evm.tx.inner.gas_priority_fee = Some(1);
+        let err =
+            <MorphEvmHandler<_, _> as Handler>::validate_env(&MorphEvmHandler::default(), &mut evm)
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            EVMError::Transaction(MorphInvalidTransaction::EthInvalidTransaction(
+                InvalidTransaction::PriorityFeeGreaterThanMaxFee
             ))
         ));
     }

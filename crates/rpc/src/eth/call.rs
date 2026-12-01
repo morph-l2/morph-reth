@@ -6,59 +6,28 @@
 //!   `eth_createAccessList` are detected via `cfg_env.disable_block_gas_limit = true` and fall
 //!   through to the upstream allowance without the L1-fee extension, except
 //!   that fee-token callers are left uncapped for the handler.
-//! - [`EthCall::simulate_v1`] is overridden so `eth_simulateV1` prices Morph's
-//!   L1 data fee like upstream does for L2s: `validation: false` calls run in an
-//!   empty envelope that carries no L1 fee, while [`morph_evm::MorphBlockExecutor`]
-//!   encodes `validation: true` calls with a full-size placeholder signature so
-//!   they pay the L1 fee of a real transaction. Calls that combine Morph fields
-//!   with legacy `gasPrice` are normalized first, and per-block execution is
-//!   delegated to upstream [`simulate::execute_transactions`].
+//! - [`EthCall::simulate_v1`] normalizes calls that combine Morph fields with
+//!   legacy `gasPrice` and delegates execution to the inner upstream
+//!   [`EthCall::simulate_v1`]; Morph L1 fee pricing is handled in
+//!   [`morph_evm::MorphBlockExecutor`] (`validation: true` placeholder encoding)
+//!   and `morph_revm` (`validation: false` empty envelope priced at zero L1 fee).
 
 use crate::eth::{MorphEthApi, MorphNodeCore, transaction::normalize_simulate_call};
 use crate::{MorphEthApiError, MorphTransactionRequest};
-use alloy_consensus::BlockHeader;
-use alloy_evm::{
-    call::{CallError, caller_gas_allowance as upstream_caller_gas_allowance},
-    overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
-};
-use alloy_primitives::{B256, U256};
-use alloy_rpc_types_eth::{
-    BlockId,
-    simulate::{SimBlock, SimulatePayload, SimulatedBlock},
-    state::StateOverride,
-};
+use alloy_evm::call::{CallError, caller_gas_allowance as upstream_caller_gas_allowance};
+use alloy_primitives::U256;
+use alloy_rpc_types_eth::{BlockId, simulate::SimulatePayload};
 use morph_chainspec::{MorphChainSpec, MorphHardforks};
 use morph_revm::{L1BlockInfo, MorphTxExt, TokenFeeInfo};
-use reth_chainspec::EthChainSpec;
-use reth_errors::RethError;
-use reth_evm::{
-    ConfigureEvm, Evm, EvmEnvFor, TxEnvFor,
-    env::BlockEnvironment,
-    execute::{BlockBuilder, BlockBuilderOutcome, BlockExecutor},
-};
+use reth_evm::{EvmEnvFor, TxEnvFor};
 use reth_provider::ChainSpecProvider;
-use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::{RpcConvert, RpcTxReq};
 use reth_rpc_eth_api::{
-    EthApiTypes, RpcBlock, RpcNodeCore, RpcTypes,
-    helpers::{
-        Call, EthCall, LoadBlock, LoadPendingBlock, SpawnBlocking, call::SimulatedBlocksResult,
-        estimate::EstimateCall,
-    },
+    EthApiTypes, RpcNodeCore, RpcTypes,
+    helpers::{Call, EthCall, call::SimulatedBlocksResult, estimate::EstimateCall},
 };
-use reth_rpc_eth_types::{
-    EthApiError,
-    error::{AsEthApiError, FromEthApiError},
-    simulate::{self, EthSimulateError},
-};
-use reth_storage_api::StateProvider;
-use revm::{
-    Database,
-    context::{Block, Transaction as RevmTransaction},
-    context_interface::result::ExecutionResult,
-};
-use revm_inspectors::transfer::TransferInspector;
-use std::collections::BTreeMap;
+use reth_rpc_eth_types::{EthApiError, error::FromEthApiError, simulate::EthSimulateError};
+use revm::{Database, context::Transaction as RevmTransaction};
 
 impl<N, Rpc> EthCall for MorphEthApi<N, Rpc>
 where
@@ -71,225 +40,24 @@ where
 {
     async fn simulate_v1(
         &self,
-        payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
+        mut payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
         block: Option<BlockId>,
     ) -> SimulatedBlocksResult<Self::NetworkTypes, Self::Error> {
         if payload.block_state_calls.len() > self.max_simulate_blocks() as usize {
             return Err(EthApiError::other(EthSimulateError::TooManyBlocks).into());
         }
-
-        let block = block.unwrap_or_default();
-
-        let SimulatePayload {
-            block_state_calls,
-            trace_transfers,
-            validation,
-            return_full_transactions,
-        } = payload;
-
-        if block_state_calls.is_empty() {
-            return Err(EthApiError::InvalidParams(String::from("calls are empty.")).into());
+        for sim_block in &mut payload.block_state_calls {
+            sim_block.calls = std::mem::take(&mut sim_block.calls)
+                .into_iter()
+                .map(normalize_simulate_call)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Self::Error::from_eth_err)?;
         }
-
-        let _permit = self
-            .acquire_owned_blocking_io()
+        self.eth_api()
+            .simulate_v1(payload, block)
             .await
-            .map_err(|_| EthApiError::InternalEthError)?;
-
-        let base_block = self
-            .recovered_block(block)
-            .await?
-            .ok_or_else(|| EthApiError::other(EthSimulateError::BlockNotFound { block }))?;
-        let parent = base_block.sealed_header().clone();
-        let max_simulate_blocks = self.max_simulate_blocks();
-
-        self.spawn_with_state_at_block(block, move |this, db| {
-            let state_provider = db.database.0.0;
-            let mut db = State::builder()
-                .with_database(StateProviderDatabase::new(&state_provider))
-                .with_bundle_update()
-                .build();
-            let mut parent = parent;
-
-            let chain_id = this.provider().chain_spec().chain_id();
-
-            let block_state_calls = simulate::sanitize_chain(
-                block_state_calls,
-                &parent,
-                chain_id,
-                max_simulate_blocks,
-            )?;
-
-            let mut blocks: Vec<SimulatedBlock<RpcBlock<Self::NetworkTypes>>> =
-                Vec::with_capacity(block_state_calls.len());
-
-            let call_gas_limit = this.call_gas_limit();
-            let mut remaining_call_gas_limit = (call_gas_limit > 0).then_some(call_gas_limit);
-
-            for block in block_state_calls {
-                let SimBlock {
-                    block_overrides,
-                    state_overrides,
-                    calls,
-                } = block;
-                let calls = calls
-                    .into_iter()
-                    .map(normalize_simulate_call)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(Self::Error::from_eth_err)?;
-
-                let attributes = this
-                    .pending_env_builder()
-                    .pending_env_attributes(&parent, block_overrides.as_ref())
-                    .map_err(Self::Error::from_eth_err)?;
-
-                let mut evm_env = this
-                    .evm_config()
-                    .next_evm_env(&parent, &attributes)
-                    .map_err(RethError::other)
-                    .map_err(Self::Error::from_eth_err)?;
-
-                // Always disable EIP-3607 and relax `tx_gas_limit_cap` for simulated blocks.
-                evm_env.cfg_env.disable_eip3607 = true;
-                evm_env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
-
-                // Fee charging stays on in both modes, as upstream: `validation: false` keeps the
-                // balance check for `value` and charges an explicit gas price. Its calls run in
-                // the empty envelope upstream uses to mean "no L1 cost", which the Morph handler
-                // prices at zero L1 data fee; `validation: true` calls get a placeholder-signature
-                // encoding from `MorphBlockExecutor` and pay the L1 fee of a real transaction.
-                if !validation {
-                    evm_env.cfg_env.disable_nonce_check = true;
-                    evm_env.cfg_env.disable_base_fee = true;
-                    evm_env.block_env.inner_mut().basefee = 0;
-                }
-
-                // Spec default MixDigest is zero-initialized unless overridden below.
-                evm_env.block_env.inner_mut().prevrandao = Some(B256::ZERO);
-
-                if let Some(block_overrides) = block_overrides {
-                    if let Some(gas_limit_override) = block_overrides.gas_limit
-                        && gas_limit_override > evm_env.block_env.gas_limit()
-                        && gas_limit_override > this.call_gas_limit()
-                    {
-                        return Err(EthApiError::other(EthSimulateError::GasLimitReached).into());
-                    }
-                    apply_block_overrides(block_overrides, &mut db, evm_env.block_env.inner_mut());
-                }
-                if let Some(ref state_overrides) = state_overrides {
-                    apply_state_overrides(state_overrides.clone(), &mut db)
-                        .map_err(Self::Error::from_eth_err)?;
-                }
-
-                let chain_id = evm_env.cfg_env.chain_id;
-                let ctx = this
-                    .evm_config()
-                    .context_for_next_block(&parent, attributes)
-                    .map_err(RethError::other)
-                    .map_err(Self::Error::from_eth_err)?;
-
-                let compute_state_root = this.compute_state_root_for_eth_simulate();
-                let (result, results) = if trace_transfers {
-                    let inspector = TransferInspector::new(false).with_logs(true);
-                    let evm = this
-                        .evm_config()
-                        .evm_with_env_and_inspector(&mut db, evm_env, inspector);
-                    execute_simulated_block(
-                        this.evm_config().create_block_builder(evm, &parent, ctx),
-                        &state_provider,
-                        state_overrides.as_ref(),
-                        calls,
-                        &mut remaining_call_gas_limit,
-                        chain_id,
-                        compute_state_root,
-                        this.converter(),
-                    )?
-                } else {
-                    let evm = this.evm_config().evm_with_env(&mut db, evm_env);
-                    execute_simulated_block(
-                        this.evm_config().create_block_builder(evm, &parent, ctx),
-                        &state_provider,
-                        state_overrides.as_ref(),
-                        calls,
-                        &mut remaining_call_gas_limit,
-                        chain_id,
-                        compute_state_root,
-                        this.converter(),
-                    )?
-                };
-
-                let simulated_header = result.block.clone_sealed_header();
-                db.override_block_hashes(BTreeMap::from([(
-                    simulated_header.number(),
-                    simulated_header.hash(),
-                )]));
-                parent = simulated_header;
-
-                let block = simulate::build_simulated_block::<Self::Error, _>(
-                    result.block,
-                    results,
-                    return_full_transactions.into(),
-                    this.converter(),
-                )?;
-
-                blocks.push(block);
-            }
-
-            Ok(blocks)
-        })
-        .await
+            .map_err(Into::into)
     }
-}
-
-/// Applies precompile overrides and delegates block transaction execution to upstream
-/// [`simulate::execute_transactions`], mapping simulate errors uniformly across both
-/// `trace_transfers` and non-tracing EVM builders.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_simulated_block<S, T>(
-    mut builder: S,
-    state_provider: impl StateProvider,
-    state_overrides: Option<&StateOverride>,
-    calls: Vec<RpcTxReq<T::Network>>,
-    remaining_call_gas_limit: &mut Option<u64>,
-    chain_id: u64,
-    compute_state_root: bool,
-    converter: &T,
-) -> Result<
-    (
-        BlockBuilderOutcome<S::Primitives>,
-        Vec<ExecutionResult<<<S::Executor as BlockExecutor>::Evm as Evm>::HaltReason>>,
-    ),
-    MorphEthApiError,
->
-where
-    S: BlockBuilder<
-        Executor: BlockExecutor<
-            Evm: Evm<
-                DB: Database<Error: Into<EthApiError>>,
-                Precompiles = alloy_evm::precompiles::PrecompilesMap,
-            >,
-        >,
-    >,
-    T: RpcConvert<Primitives = S::Primitives>,
-{
-    if let Some(state_overrides) = state_overrides {
-        simulate::apply_precompile_overrides(state_overrides, builder.evm_mut().precompiles_mut())
-            .map_err(|e| MorphEthApiError::from_eth_err(EthApiError::other(e)))?;
-    }
-
-    simulate::execute_transactions(
-        builder,
-        state_provider,
-        calls,
-        remaining_call_gas_limit,
-        chain_id,
-        compute_state_root,
-        converter,
-    )
-    .map_err(|e| match e.as_simulate_error() {
-        Some(sim_err) => MorphEthApiError::from_eth_err(EthApiError::other(sim_err)),
-        None => MorphEthApiError::from_eth_err(e),
-    })
 }
 
 impl<N, Rpc> EstimateCall for MorphEthApi<N, Rpc>
