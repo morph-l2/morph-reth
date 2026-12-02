@@ -21,6 +21,7 @@ RUSTFLAGS_ARCH :=
 SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct HEAD)
 
 define cargo_build_and_upload
+	@echo ">>> building $(BINARY) ($(PROFILE))"
 	if [ ! -d $(DIST_DIR) ]; then mkdir -p $(DIST_DIR); fi
 	CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked
 	SRC=$$(ls -d "$${CARGO_HOME:-$$HOME/.cargo}"/registry/src/*/ | head -1); \
@@ -29,13 +30,15 @@ define cargo_build_and_upload
 	RUSTFLAGS="--remap-path-prefix=$$(pwd)=/morph-reth --remap-path-prefix=$${SRC}=/registry $(RUSTFLAGS_ARCH)" \
 	cargo build --bin $(BINARY) --profile "$(PROFILE)" --locked --target-dir "$(CARGO_TARGET_DIR)"
 	cp "$(CARGO_TARGET_DIR)/$(PROFILE)/$(BINARY)" "$(DIST_DIR)/"
+	@echo ">>> built $(DIST_DIR)/$(BINARY)"
 	tar -czvf $(TARBALL) $(DIST_DIR)
+	@echo ">>> packaged $(TARBALL)"
 	# Print checksums so a locally rebuilt artifact can be compared against this one.
-	# Emit to stderr: the build container's log only captures stderr (where cargo
-	# writes its progress), so plain stdout never reaches the build log.
-	@echo "sha256 $(DIST_DIR)/$(BINARY): $$(sha256sum "$(DIST_DIR)/$(BINARY)" | cut -d' ' -f1)" >&2
-	@echo "sha256 $(TARBALL): $$(sha256sum "$(TARBALL)" | cut -d' ' -f1)" >&2
+	# tee to stderr as well: cargo's progress (stderr) always reaches the
+	# release-system log, while its capture of stdout is not reliable.
+	@sha256sum "$(DIST_DIR)/$(BINARY)" "$(TARBALL)" | tee /dev/stderr
 	aws s3 cp $(TARBALL) $(1)
+	@echo ">>> uploaded $(TARBALL)"
 endef
 
 # ─── Mainnet ─────────────────────────────────────────────────────────────────
