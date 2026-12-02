@@ -31,12 +31,14 @@ define cargo_build_and_upload
 	cargo build --bin $(BINARY) --profile "$(PROFILE)" --locked --target-dir "$(CARGO_TARGET_DIR)"
 	cp "$(CARGO_TARGET_DIR)/$(PROFILE)/$(BINARY)" "$(DIST_DIR)/"
 	@echo ">>> built $(DIST_DIR)/$(BINARY)"
+	# Also ship the binary checksum inside dist: the build log can drop the tail
+	# when its execution instance is switched or the container is torn down, and
+	# the checksum must travel with the artifact for local comparison anyway
+	# (`sha256sum -c dist/$(BINARY).sha256` after extracting the tarball).
+	sha256sum "$(DIST_DIR)/$(BINARY)" > "$(DIST_DIR)/$(BINARY).sha256"
+	@cat "$(DIST_DIR)/$(BINARY).sha256" | tee /dev/stderr
 	tar -czvf $(TARBALL) $(DIST_DIR)
 	@echo ">>> packaged $(TARBALL)"
-	# Print checksums so a locally rebuilt artifact can be compared against this one.
-	# tee to stderr as well: cargo's progress (stderr) always reaches the
-	# release-system log, while its capture of stdout is not reliable.
-	@sha256sum "$(DIST_DIR)/$(BINARY)" "$(TARBALL)" | tee /dev/stderr
 	aws s3 cp $(TARBALL) $(1)
 	@echo ">>> uploaded $(TARBALL)"
 endef
