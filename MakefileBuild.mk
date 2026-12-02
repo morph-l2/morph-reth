@@ -20,6 +20,18 @@ RUSTFLAGS_ARCH :=
 # Keep build metadata stable across rebuilds of the same commit.
 SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct HEAD)
 
+# The binary's checksum is written into dist/ so it ships inside the tarball
+# (`sha256sum -c dist/morph-reth.sha256` after extracting it), and printed
+# before the slow tar/upload steps so it reaches the release-system log while
+# the build is still running.
+#
+# Print it with a plain echo. `tee /dev/stderr` reopens the log instead of
+# writing to the inherited descriptor: when the log is a regular file that
+# truncates it, and when the build runs as another user than the one that
+# opened it the open fails and make stops before the upload.
+#
+# Comments stay out of the define: every line in it becomes a recipe line,
+# so make would echo them into the build log.
 define cargo_build_and_upload
 	@echo ">>> building $(BINARY) ($(PROFILE))"
 	if [ ! -d $(DIST_DIR) ]; then mkdir -p $(DIST_DIR); fi
@@ -31,12 +43,8 @@ define cargo_build_and_upload
 	cargo build --bin $(BINARY) --profile "$(PROFILE)" --locked --target-dir "$(CARGO_TARGET_DIR)"
 	cp "$(CARGO_TARGET_DIR)/$(PROFILE)/$(BINARY)" "$(DIST_DIR)/"
 	@echo ">>> built $(DIST_DIR)/$(BINARY)"
-	# Also ship the binary checksum inside dist: the build log can drop the tail
-	# when its execution instance is switched or the container is torn down, and
-	# the checksum must travel with the artifact for local comparison anyway
-	# (`sha256sum -c dist/$(BINARY).sha256` after extracting the tarball).
 	sha256sum "$(DIST_DIR)/$(BINARY)" > "$(DIST_DIR)/$(BINARY).sha256"
-	@cat "$(DIST_DIR)/$(BINARY).sha256" | tee /dev/stderr
+	@echo ">>> sha256 $$(cat "$(DIST_DIR)/$(BINARY).sha256")"
 	tar -czvf $(TARBALL) $(DIST_DIR)
 	@echo ">>> packaged $(TARBALL)"
 	aws s3 cp $(TARBALL) $(1)
