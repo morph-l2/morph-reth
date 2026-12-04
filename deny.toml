@@ -15,6 +15,12 @@ ignore = [
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 comes in through elliptic-curve 0.13 (k256/p256/ecdsa via alloy and reth); the fix is only in 0.7.6+, which needs the elliptic-curve 0.14 major upgrade upstream" },
     # https://rustsec.org/advisories/RUSTSEC-2026-0441 pin-utils is unmaintained
     { id = "RUSTSEC-2026-0441", reason = "pulled in only by wasmtimer, a wasm32-only dependency of the alloy provider/transport crates, so it is not built for our targets; no maintained release to move to" },
+    # https://rustsec.org/advisories/RUSTSEC-2026-0542 humantime is unmaintained
+    { id = "RUSTSEC-2026-0542", reason = "pulled in transitively by reth (reth-config/reth-cli-commands via humantime-serde); no patched release exists upstream" },
+    # https://rustsec.org/advisories/RUSTSEC-2026-0543 chrono is unmaintained
+    { id = "RUSTSEC-2026-0543", reason = "pulled in transitively by reth (reth-tracing/reth-node-metrics/reth-node-ethstats); no patched release exists upstream" },
+    # https://rustsec.org/advisories/RUSTSEC-2026-0620 curve25519-dalek AVX-512 backend arithmetic bug
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is pulled via ed25519-dalek 2.2.0 (enr/discv5); the fix (>=5.1.0) requires ed25519-dalek 3.x, which is not released. The bug only affects the AVX-512 backend, while we build on stable without avx512 cfg/target features; x25519 and the serial/simd backends are unaffected" },
 ]
 
 # This section is considered when running `cargo deny check bans`.
@@ -82,6 +88,8 @@ license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
 unknown-registry = "warn"
 unknown-git = "deny"
 allow-git = [
-    "https://github.com/morph-l2/reth",
-    "https://github.com/sigp/discv5",
+    "https://github.com/paradigmxyz/reth",
+    "https://github.com/paradigmxyz/reth-core",
+    # evm2 has no crates.io release; reth v2.11.0 requires this exact URL through a `[patch]`.
+    "https://github.com/DaniPopes/evm2",
 ]

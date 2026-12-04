@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 # Morph
 morph-chainspec.workspace = true
-morph-evm = { workspace = true, features = ["serde-bincode-compat"] }
+morph-evm = { workspace = true, features = ["std", "serde-bincode-compat"] }
 morph-payload-types.workspace = true
 morph-primitives = { workspace = true, features = ["serde-bincode-compat", "reth-codec"] }
 
@@ -23,24 +23,23 @@ reth-basic-payload-builder.workspace = true
 reth-chainspec.workspace = true
 reth-evm = { workspace = true, features = ["std"] }
 reth-execution-cache.workspace = true
-reth-execution-types.workspace = true
+reth-execution-types = { workspace = true, features = ["std"] }
 reth-payload-builder.workspace = true
 reth-payload-primitives.workspace = true
 reth-payload-util.workspace = true
 reth-primitives-traits.workspace = true
-reth-revm = { workspace = true, features = ["std"] }
 reth-storage-api.workspace = true
+reth-tasks.workspace = true
 reth-trie-parallel.workspace = true
 reth-transaction-pool.workspace = true
+
+evm2 = { workspace = true, features = ["std"] }
 
 # Alloy
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
-
-# Revm
-revm.workspace = true
 
 # Metrics
 metrics.workspace = true
@@ -51,6 +50,8 @@ tracing.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+morph-txpool.workspace = true
+reth-trie-common.workspace = true
 
 [features]
 default = []

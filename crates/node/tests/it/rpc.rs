@@ -949,10 +949,10 @@ async fn debug_trace_replay_apis_work_for_standard_jade_block() -> eyre::Result<
 
 /// `eth_estimateGas` rejects a request whose sender cannot cover the L1 data fee.
 ///
-/// Exercises the `MorphEthApi::caller_gas_allowance` override. In reth v2.0.0
-/// the upstream `estimate_gas_with` sets `cfg_env.disable_fee_charge = true`,
-/// so the EVM handler short-circuits and never checks balance — the L1 fee
-/// cap must instead be enforced in the gas-allowance pre-check.
+/// Exercises the `MorphEthApi::caller_gas_allowance` override. The upstream
+/// `estimate_gas_with` removes `EvmFeatures::FEE_CHARGE`, so the EVM handler
+/// short-circuits and never checks balance — the L1 fee cap must instead be
+/// enforced in the gas-allowance pre-check.
 ///
 /// Setup:
 /// - An unfunded random sender (`balance = 0`).
@@ -1307,6 +1307,1820 @@ async fn native_get_proof_and_get_multi_proof_succeed_on_latest() -> eyre::Resul
         sender.to_string().to_lowercase()
     );
     assert!(multi_proof[0]["accountProof"].is_array());
+
+    Ok(())
+}
+
+/// `eth_estimateGas` caps caller gas allowance using `maxFeePerGas` (not `effective_gas_price`).
+///
+/// With Morph's 0.001 Gwei `baseFee`, a request with `maxFeePerGas = 100 Gwei` and
+/// `maxPriorityFeePerGas = 0` has `effective_gas_price = 0.001 Gwei` (100,000x smaller).
+/// A sender holding 0.0001 ETH can only afford <= 1,000 gas at 100 Gwei (< 21,000), so
+/// estimation must reject instead of returning 21,000.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_caps_eip1559_allowance_by_max_fee_per_gas() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let sender = Address::random();
+    let recipient = Address::random();
+    // 0.0001 ETH = 100_000_000_000_000 wei:
+    // - at 100 Gwei maxFeePerGas: affords <= 1,000 gas (< 21,000) -> must fail
+    // - at 1 Gwei maxFeePerGas: affords ~100,000 gas (>= 21,000) -> must succeed
+    let state_overrides = serde_json::json!({
+        sender.to_string(): { "balance": "0x5af3107a4000" }
+    });
+
+    let high_max_fee_req = serde_json::json!({
+        "from": sender,
+        "to": recipient,
+        "value": "0x0",
+        "maxFeePerGas": "0x174876e800",        // 100 Gwei
+        "maxPriorityFeePerGas": "0x0",         // 0 tip -> effective = baseFee (0.001 Gwei)
+    });
+    let err = client
+        .request::<Value, _>(
+            "eth_estimateGas",
+            (high_max_fee_req, "latest", state_overrides.clone()),
+        )
+        .await
+        .expect_err("allowance must use maxFeePerGas, not effective_gas_price")
+        .to_string();
+    assert!(
+        err.contains("gas required exceeds allowance"),
+        "expected gas allowance error, got: {err}"
+    );
+
+    let affordable_req = serde_json::json!({
+        "from": sender,
+        "to": recipient,
+        "value": "0x0",
+        "maxFeePerGas": "0x3b9aca00",          // 1 Gwei
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let gas: U256 = client
+        .request(
+            "eth_estimateGas",
+            (affordable_req, "latest", state_overrides),
+        )
+        .await?;
+    assert_eq!(gas, U256::from(21_000u64));
+
+    Ok(())
+}
+
+/// `eth_estimateGas` must not short-circuit basic transfers to 21,000 gas when either
+/// an explicit `gas` limit or the caller's balance allowance is below 21,000.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_basic_transfer_respects_cap_below_21k() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    let rich_sender = wallet.inner.address();
+    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let recipient = Address::random();
+
+    // 1. Explicit gas < 21_000 must fail instead of returning 21_000.
+    let explicit_low_gas = serde_json::json!({
+        "from": rich_sender,
+        "to": recipient,
+        "value": "0x0",
+        "gas": "0x2710", // 10,000 < 21,000
+    });
+    let err = client
+        .request::<Value, _>("eth_estimateGas", (explicit_low_gas,))
+        .await
+        .expect_err("explicit gas < 21,000 must not short-circuit to 21,000")
+        .to_string();
+    assert!(
+        err.contains("gas required exceeds allowance (10000)"),
+        "expected allowance error for gas 10000, got: {err}"
+    );
+
+    // 2. Balance allowance in (0, 21_000) must also fail instead of returning 21,000.
+    let limited_sender = Address::random();
+    let state_overrides = serde_json::json!({
+        limited_sender.to_string(): { "balance": "0x5af3107a4000" } // 0.0001 ETH
+    });
+    let low_allowance_req = serde_json::json!({
+        "from": limited_sender,
+        "to": recipient,
+        "value": "0x0",
+        "gasPrice": "0x2540be400", // 10 Gwei -> allowance <= 10,000 < 21,000
+    });
+    let err = client
+        .request::<Value, _>(
+            "eth_estimateGas",
+            (low_allowance_req, "latest", state_overrides),
+        )
+        .await
+        .expect_err("balance allowance < 21,000 must not short-circuit to 21,000")
+        .to_string();
+    assert!(
+        err.contains("gas required exceeds allowance"),
+        "expected allowance error, got: {err}"
+    );
+
+    Ok(())
+}
+
+/// EIP-1559 `eth_estimateGas` requests whose execution reverts because balance capping
+/// starves the call of gas must report an out-of-gas error rather than `execution reverted`,
+/// while genuine unconditional reverts still report `execution reverted`.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_eip1559_inner_oog_revert_reports_out_of_gas() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    use super::helpers::init_code_for;
+    use morph_node::test_utils::make_deploy_tx;
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    let chain_id = wallet.chain_id;
+    let rich_sender = wallet.inner.address();
+
+    // Runtime 1: reverts if remaining `GAS < 65,536`, otherwise `STOP`.
+    //   0x00: PUSH3 0x010000 (65536)
+    //   0x04: GAS
+    //   0x05: LT               (remaining < 65536)
+    //   0x06: PUSH1 0x0a
+    //   0x08: JUMPI
+    //   0x09: STOP
+    //   0x0a: JUMPDEST
+    //   0x0b: PUSH0 PUSH0 REVERT
+    const GAS_GATED_REVERT_RUNTIME: &[u8] = &[
+        0x62, 0x01, 0x00, 0x00, 0x5a, 0x10, 0x60, 0x0a, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd,
+    ];
+    // Runtime 2: always reverts (`PUSH0 PUSH0 REVERT`).
+    const ALWAYS_REVERT_RUNTIME: &[u8] = &[0x5f, 0x5f, 0xfd];
+
+    let deploy_gated = make_deploy_tx(
+        chain_id,
+        wallet.inner.clone(),
+        0,
+        init_code_for(GAS_GATED_REVERT_RUNTIME),
+    )?;
+    let deploy_always = make_deploy_tx(
+        chain_id,
+        wallet.inner.clone(),
+        1,
+        init_code_for(ALWAYS_REVERT_RUNTIME),
+    )?;
+    node.rpc.inject_tx(deploy_gated).await?;
+    node.rpc.inject_tx(deploy_always).await?;
+    node.advance_block().await?;
+
+    let gas_gated_contract = Address::create(&rich_sender, 0);
+    let always_revert_contract = Address::create(&rich_sender, 1);
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    // Sender with 0.005 ETH (5e15 wei) at maxFeePerGas = 100 Gwei (1e11 wei) ->
+    // allowance is ~50,000 gas (>= 21,000 intrinsic, < 86,536 required to pass GAS check).
+    let limited_sender = Address::random();
+    let state_overrides = serde_json::json!({
+        limited_sender.to_string(): { "balance": "0x11c37937e08000" } // 0.005 ETH
+    });
+
+    // 1. EIP-1559 request (no legacy `gasPrice`, no explicit `gas`) starved by balance cap
+    //    must retry at `max_gas_limit` and report out-of-gas, NOT `execution reverted`.
+    let starved_req = serde_json::json!({
+        "from": limited_sender,
+        "to": gas_gated_contract,
+        "data": "0x",
+        "maxFeePerGas": "0x174876e800", // 100 Gwei
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let err = client
+        .request::<Value, _>(
+            "eth_estimateGas",
+            (starved_req, "latest", state_overrides.clone()),
+        )
+        .await
+        .expect_err("balance-starved EIP-1559 call must fail")
+        .to_string();
+    assert!(
+        err.contains("out of gas") || err.contains("gas required exceeds"),
+        "expected out-of-gas diagnostic instead of execution reverted, got: {err}"
+    );
+    assert!(
+        !err.contains("execution reverted"),
+        "gas-starved EIP-1559 call must not be misreported as execution reverted: {err}"
+    );
+
+    // 2. Same contract with a well-funded sender succeeds.
+    let funded_req = serde_json::json!({
+        "from": rich_sender,
+        "to": gas_gated_contract,
+        "data": "0x",
+        "maxFeePerGas": "0x174876e800",
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let gas: U256 = client.request("eth_estimateGas", (funded_req,)).await?;
+    assert!(
+        gas >= U256::from(86_536u64),
+        "funded call must estimate enough gas to clear the 65,536 threshold, got {gas}"
+    );
+
+    // 3. Genuine unconditional revert still reports `execution reverted` even when gas-constrained.
+    let always_revert_req = serde_json::json!({
+        "from": limited_sender,
+        "to": always_revert_contract,
+        "data": "0x",
+        "maxFeePerGas": "0x174876e800",
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let err = client
+        .request::<Value, _>(
+            "eth_estimateGas",
+            (always_revert_req, "latest", state_overrides),
+        )
+        .await
+        .expect_err("unconditional revert must fail")
+        .to_string();
+    assert!(
+        err.contains("execution reverted"),
+        "genuine contract revert must still report execution reverted, got: {err}"
+    );
+
+    Ok(())
+}
+
+/// `eth_sendRawTransactionSync` (EIP-7966) returns error code `4` with `data: "0x<txHash>"`
+/// on timeout, and returns the transaction receipt once a block includes the transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn send_raw_transaction_sync_timeout_includes_tx_hash_data_and_returns_receipt()
+-> eyre::Result<()> {
+    use alloy_primitives::TxHash;
+    use jsonrpsee::core::ClientError;
+    use morph_node::test_utils::make_transfer_tx;
+    use reth_transaction_pool::TransactionPool;
+
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    // 1. Submit nonce=0 with a short timeout and no block produced -> EIP-7966 timeout
+    //    with error code 4 and `error.data == "0x<txHash>"`.
+    let raw_tx0 = make_transfer_tx(wallet.chain_id, wallet.inner.clone(), 0).await;
+    let timeout_res: Result<Value, ClientError> = client
+        .request("eth_sendRawTransactionSync", (raw_tx0, 100u64))
+        .await;
+    let err = timeout_res.expect_err("sync submit without a block must time out");
+    let ClientError::Call(err_obj) = err else {
+        panic!("expected JSON-RPC Call error, got: {err:?}");
+    };
+    assert_eq!(
+        err_obj.code(),
+        4,
+        "EIP-7966 timeout must return JSON-RPC error code 4, got: {err_obj:?}"
+    );
+    let data = err_obj
+        .data()
+        .expect("EIP-7966 timeout must include tx hash in error.data");
+    let timed_out_hash: TxHash =
+        serde_json::from_str(data.get()).expect("error.data must be a 32-byte hex tx hash");
+
+    // Advance block to confirm nonce=0 and verify the hash reported in timeout error.data matches.
+    let payload0 = node.advance_block().await?;
+    assert_eq!(payload0.block().body().transactions.len(), 1);
+    let receipt0: Value = client
+        .request("eth_getTransactionReceipt", (timed_out_hash,))
+        .await?;
+    assert_eq!(
+        receipt0["transactionHash"].as_str(),
+        Some(timed_out_hash.to_string().as_str())
+    );
+
+    // 2. Submit nonce=1 via `eth_sendRawTransactionSync` while advancing a block -> returns receipt.
+    let raw_tx1 = make_transfer_tx(wallet.chain_id, wallet.inner.clone(), 1).await;
+    let sync_client = client.clone();
+    let sync_task = tokio::spawn(async move {
+        sync_client
+            .request::<Value, _>("eth_sendRawTransactionSync", (raw_tx1, 10_000u64))
+            .await
+    });
+
+    // Wait briefly until tx1 enters the pool, then seal the block.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while node.inner.pool.pool_size().total == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tx1 did not enter pool in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    node.advance_block().await?;
+
+    let receipt1 = sync_task.await??;
+    assert_eq!(receipt1["status"].as_str(), Some("0x1"));
+
+    Ok(())
+}
+
+/// `eth_maxPriorityFeePerGas` and `eth_gasPrice` must never collapse to zero on
+/// empty blocks, and must scale above the median tip when a block reaches capacity.
+#[tokio::test(flavor = "multi_thread")]
+async fn gas_price_oracle_returns_floor_on_empty_blocks_and_scales_at_capacity() -> eyre::Result<()>
+{
+    use alloy_consensus::TxEip1559;
+    use morph_chainspec::{MORPH_BASE_FEE, MORPH_DEFAULT_PRIORITY_FEE};
+
+    reth_tracing::init_test_tracing();
+
+    // 1. Genesis and consecutive empty blocks must return MORPH_DEFAULT_PRIORITY_FEE,
+    //    not 0x0 (which upstream `GasPriceOracle::suggest_tip_cap` produced).
+    let (mut nodes, _wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let expected_tip = U256::from(MORPH_DEFAULT_PRIORITY_FEE);
+    let expected_gas_price = U256::from(MORPH_BASE_FEE + MORPH_DEFAULT_PRIORITY_FEE);
+
+    let genesis_tip: U256 = client
+        .request("eth_maxPriorityFeePerGas", jsonrpsee::rpc_params![])
+        .await?;
+    let genesis_gas_price: U256 = client
+        .request("eth_gasPrice", jsonrpsee::rpc_params![])
+        .await?;
+    assert_eq!(genesis_tip, expected_tip);
+    assert_eq!(genesis_gas_price, expected_gas_price);
+
+    for _ in 0..3 {
+        let payload = node.advance_block().await?;
+        assert!(payload.block().body().transactions.is_empty());
+    }
+
+    let empty_tip: U256 = client
+        .request("eth_maxPriorityFeePerGas", jsonrpsee::rpc_params![])
+        .await?;
+    let empty_gas_price: U256 = client
+        .request("eth_gasPrice", jsonrpsee::rpc_params![])
+        .await?;
+    assert_eq!(empty_tip, expected_tip);
+    assert_eq!(empty_gas_price, expected_gas_price);
+
+    // 2. When a block reaches capacity (`gas_used + max_tx_gas_used > gas_limit`),
+    //    `eth_maxPriorityFeePerGas` scales up to 110% of the block's median tip.
+    let (mut cap_nodes, cap_wallet) = TestNodeBuilder::new()
+        .with_gas_limit(30_000)
+        .build()
+        .await?;
+    let mut cap_node = cap_nodes.pop().unwrap();
+    let cap_client = cap_node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let high_tip = 10_000_000u128;
+    let tx = TxEip1559 {
+        chain_id: cap_wallet.chain_id,
+        nonce: 0,
+        gas_limit: 21_000,
+        max_fee_per_gas: 20_000_000,
+        max_priority_fee_per_gas: high_tip,
+        to: TxKind::Call(Address::with_last_byte(0x42)),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: Bytes::new(),
+    };
+    let sig = cap_wallet
+        .inner
+        .sign_hash_sync(&tx.signature_hash())
+        .map_err(|e| eyre::eyre!("{e}"))?;
+    let raw: Bytes = MorphTxEnvelope::Eip1559(tx.into_signed(sig))
+        .encoded_2718()
+        .into();
+
+    cap_node.rpc.inject_tx(raw).await?;
+    let payload = cap_node.advance_block().await?;
+    assert_eq!(payload.block().body().transactions.len(), 1);
+    assert_eq!(payload.block().header().gas_used(), 21_000);
+
+    let congested_tip: U256 = cap_client
+        .request("eth_maxPriorityFeePerGas", jsonrpsee::rpc_params![])
+        .await?;
+    let congested_gas_price: U256 = cap_client
+        .request("eth_gasPrice", jsonrpsee::rpc_params![])
+        .await?;
+    let expected_congested_tip = U256::from(high_tip + high_tip / 10);
+    assert_eq!(congested_tip, expected_congested_tip);
+    assert_eq!(
+        congested_gas_price,
+        expected_congested_tip + U256::from(MORPH_BASE_FEE)
+    );
+
+    cap_node.advance_block().await?;
+    let recovered_tip: U256 = cap_client
+        .request("eth_maxPriorityFeePerGas", jsonrpsee::rpc_params![])
+        .await?;
+    assert_eq!(recovered_tip, expected_tip);
+
+    Ok(())
+}
+
+/// `eth_estimateGas` from a zero-balance account with `maxPriorityFeePerGas: 0x0`
+/// and omitted `maxFeePerGas` must treat the request as zero-priced and succeed.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_zero_balance_zero_tip_without_max_fee_succeeds() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    let (mut nodes, _wallet) = TestNodeBuilder::new().build().await?;
+    let node = nodes.pop().unwrap();
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let zero_balance_sender = Address::random();
+    let req = serde_json::json!({
+        "from": zero_balance_sender,
+        "to": Address::with_last_byte(0x42),
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let gas: U256 = client.request("eth_estimateGas", (req,)).await?;
+    assert_eq!(gas, U256::from(21_000u64));
+
+    Ok(())
+}
+
+/// Decodes a 32-byte hex string (with `0x` prefix) returned by EVM calls into a [`U256`].
+fn decode_u256_word(hex: &str) -> U256 {
+    let bytes =
+        alloy_primitives::hex::decode(hex.trim_start_matches("0x")).expect("valid hex return data");
+    assert_eq!(bytes.len(), 32, "expected 32-byte ABI word, got {hex}");
+    U256::from_be_slice(&bytes)
+}
+
+/// Decodes two concatenated 32-byte hex words returned by the 2-address balance reader.
+fn decode_two_u256_words(hex: &str) -> (U256, U256) {
+    let bytes =
+        alloy_primitives::hex::decode(hex.trim_start_matches("0x")).expect("valid hex return data");
+    assert_eq!(bytes.len(), 64, "expected 64-byte ABI output, got {hex}");
+    (
+        U256::from_be_slice(&bytes[..32]),
+        U256::from_be_slice(&bytes[32..]),
+    )
+}
+
+/// ABI-encodes a single address as a 32-byte calldata word.
+fn encode_address_word(addr: Address) -> String {
+    let mut buf = [0u8; 32];
+    buf[12..].copy_from_slice(addr.as_slice());
+    format!("0x{}", alloy_primitives::hex::encode(buf))
+}
+
+/// ABI-encodes two addresses as 64 bytes of calldata.
+fn encode_two_address_words(a: Address, b: Address) -> String {
+    let mut buf = [0u8; 64];
+    buf[12..32].copy_from_slice(a.as_slice());
+    buf[44..64].copy_from_slice(b.as_slice());
+    format!("0x{}", alloy_primitives::hex::encode(buf))
+}
+
+/// ABI-encodes ERC-20 `balanceOf(address)`.
+fn encode_balance_of(addr: Address) -> String {
+    let mut buf = [0u8; 36];
+    buf[..4].copy_from_slice(&[0x70, 0xa0, 0x82, 0x31]);
+    buf[16..].copy_from_slice(addr.as_slice());
+    format!("0x{}", alloy_primitives::hex::encode(buf))
+}
+
+/// End-to-end `eth_simulateV1` coverage on a single post-Curie node with non-zero L1 oracle fees:
+/// 1. `validation: false` runs calls in an empty envelope with no L1 fee: calls without fee fields
+///    (ETH & call-mode token MorphTxs, including `traceTransfers: true`) leave FeeVault/caller
+///    balances unchanged and move only `value`; an explicit gas price pays the L2 fee only; and,
+///    as upstream, `value` or a gas price the caller cannot cover fails with insufficient funds.
+/// 2. `validation: true` charges full placeholder-signature Curie `commit + blob` L1 + L2 fees
+///    (for both ETH and token-fee MorphTxs) while keeping zero `r`/`s`/`v`/`yParity` on returned txs.
+/// 3. `validation: true` with legacy `gasPrice` + `feeTokenID` on a zero-ETH caller executes as
+///    a `0x7f` token-fee MorphTx rather than degrading to Legacy ETH.
+#[tokio::test(flavor = "multi_thread")]
+async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    const L1_ORACLE: Address =
+        alloy_primitives::address!("530000000000000000000000000000000000000f");
+    const FEE_VAULT: Address =
+        alloy_primitives::address!("530000000000000000000000000000000000000a");
+    const TEST_TOKEN: Address =
+        alloy_primitives::address!("5300000000000000000000000000000000000022");
+    const L1_BASE_FEE: u64 = 10_000_000_000; // 10 gwei
+    const L1_BLOB_BASE_FEE: u64 = 10_000_000_000; // 10 gwei
+    // Matches `tests/assets/test-genesis.json` slots 7 & 8.
+    const COMMIT_SCALAR: u128 = 0x35ba5d7b55;
+    const BLOB_SCALAR: u128 = 0x18e38a4c;
+    const L1_FEE_PRECISION: u128 = 1_000_000_000;
+    const TRANSFER_TOPIC: &str =
+        "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+    // Return `BALANCE(calldataload(0))` (32 bytes) / `(BALANCE(0), BALANCE(32))` (64 bytes).
+    const BALANCE_READER_CODE: &str = "0x6000353160005260206000f3";
+    const DUAL_BALANCE_READER_CODE: &str = "0x600035316000526020353160205260406000f3";
+
+    let (mut nodes, wallet) = TestNodeBuilder::new()
+        .with_account_storage(L1_ORACLE, U256::from(1u64), U256::from(L1_BASE_FEE))
+        .with_account_storage(L1_ORACLE, U256::from(6u64), U256::from(L1_BLOB_BASE_FEE))
+        .build()
+        .await?;
+    let mut node = nodes.pop().unwrap();
+    let chain_id = wallet.chain_id;
+    let funded = wallet.inner.address();
+    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let latest_state = node.inner.provider.latest()?;
+    let funded_account = latest_state
+        .basic_account(&funded)?
+        .expect("funded wallet exists");
+    let initial_funded_balance = funded_account.balance;
+    let initial_funded_nonce = funded_account.nonce;
+    let initial_vault_balance = latest_state
+        .basic_account(&FEE_VAULT)?
+        .map(|a| a.balance)
+        .unwrap_or_default();
+
+    let initial_token_hex: String = client
+        .request(
+            "eth_call",
+            (
+                serde_json::json!({ "to": TEST_TOKEN, "input": encode_balance_of(funded) }),
+                "latest",
+            ),
+        )
+        .await?;
+    let initial_token_balance = decode_u256_word(&initial_token_hex);
+    assert!(initial_token_balance > U256::ZERO);
+
+    let has_transfer_log = |call: &Value| {
+        call["logs"]
+            .as_array()
+            .expect("logs array")
+            .iter()
+            .any(|log| {
+                log["topics"]
+                    .as_array()
+                    .and_then(|t| t.first())
+                    .and_then(Value::as_str)
+                    == Some(TRANSFER_TOPIC)
+            })
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. `validation: false` charges no L1 fee for ETH & call-mode token MorphTxs
+    // -------------------------------------------------------------------------
+    {
+        let reader_addr = Address::random();
+        let unfunded_caller = Address::random();
+        let recipient = Address::random();
+        let value_recipient = Address::random();
+        let transfer_value = U256::from(1_000_000_000_000_000_000u128);
+        let calldata = format!("0x{}", alloy_primitives::hex::encode(vec![0xaa; 128]));
+
+        let payload = serde_json::json!({
+            "blockStateCalls": [{
+                "stateOverrides": {
+                    reader_addr.to_string(): { "code": BALANCE_READER_CODE },
+                },
+                "calls": [
+                    // 0: omitted `from`
+                    { "to": recipient, "input": calldata },
+                    // 1: zero-balance caller; the empty envelope carries no L1 fee
+                    { "from": unfunded_caller, "to": recipient, "input": calldata },
+                    // 2: funded caller, value = 0
+                    { "from": funded, "to": recipient, "input": calldata },
+                    // 3-4: check funded caller & FeeVault ETH balances unchanged
+                    { "to": reader_addr, "input": encode_address_word(funded) },
+                    { "to": reader_addr, "input": encode_address_word(FEE_VAULT) },
+                    // 5: funded caller, value = 1 ETH transfer
+                    { "from": funded, "to": value_recipient, "value": format!("{transfer_value:#x}") },
+                    // 6-8: check funded, recipient, and FeeVault balances
+                    { "to": reader_addr, "input": encode_address_word(funded) },
+                    { "to": reader_addr, "input": encode_address_word(value_recipient) },
+                    { "to": reader_addr, "input": encode_address_word(FEE_VAULT) },
+                    // 9-10: unfunded & funded call-mode token-fee MorphTxs
+                    { "from": unfunded_caller, "to": recipient, "feeTokenID": format!("{TEST_TOKEN_ID:#x}"), "feeLimit": "0x0", "input": calldata },
+                    { "from": funded, "to": recipient, "feeTokenID": format!("{TEST_TOKEN_ID:#x}"), "feeLimit": "0xde0b6b3a7640000", "input": calldata },
+                    // 11-12: check funded & FeeVault token balances unchanged
+                    { "to": TEST_TOKEN, "input": encode_balance_of(funded) },
+                    { "to": TEST_TOKEN, "input": encode_balance_of(FEE_VAULT) },
+                ],
+            }],
+            "validation": false,
+            "returnFullTransactions": true,
+        });
+
+        let blocks: Value = client
+            .request("eth_simulateV1", (payload, "latest"))
+            .await?;
+        let block = &blocks[0];
+        let calls = block["calls"].as_array().expect("calls array");
+        assert_eq!(calls.len(), 13);
+        for (idx, call) in calls.iter().enumerate() {
+            assert_eq!(call["status"].as_str(), Some("0x1"), "call {idx}: {call}");
+        }
+
+        assert_eq!(
+            decode_u256_word(calls[3]["returnData"].as_str().unwrap()),
+            initial_funded_balance
+        );
+        assert_eq!(
+            decode_u256_word(calls[4]["returnData"].as_str().unwrap()),
+            initial_vault_balance
+        );
+        assert_eq!(
+            decode_u256_word(calls[6]["returnData"].as_str().unwrap()),
+            initial_funded_balance - transfer_value
+        );
+        assert_eq!(
+            decode_u256_word(calls[7]["returnData"].as_str().unwrap()),
+            transfer_value
+        );
+        assert_eq!(
+            decode_u256_word(calls[8]["returnData"].as_str().unwrap()),
+            initial_vault_balance
+        );
+        assert!(calls[9]["logs"].as_array().unwrap().is_empty());
+        assert!(calls[10]["logs"].as_array().unwrap().is_empty());
+        assert_eq!(
+            decode_u256_word(calls[11]["returnData"].as_str().unwrap()),
+            initial_token_balance
+        );
+        assert_eq!(
+            decode_u256_word(calls[12]["returnData"].as_str().unwrap()),
+            U256::ZERO
+        );
+
+        let txs = block["transactions"]
+            .as_array()
+            .expect("transactions array");
+        assert_eq!(
+            txs[2]["nonce"].as_str(),
+            Some(format!("{initial_funded_nonce:#x}").as_str())
+        );
+        assert_eq!(
+            txs[5]["nonce"].as_str(),
+            Some(format!("{:#x}", initial_funded_nonce + 1).as_str())
+        );
+        assert_eq!(
+            txs[10]["nonce"].as_str(),
+            Some(format!("{:#x}", initial_funded_nonce + 2).as_str())
+        );
+
+        // `traceTransfers: true` with `validation: false` records only the value transfer log.
+        let trace_blocks: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "calls": [{
+                                "from": funded,
+                                "to": value_recipient,
+                                "value": format!("{transfer_value:#x}"),
+                            }],
+                        }],
+                        "traceTransfers": true,
+                        "validation": false,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let trace_call = &trace_blocks[0]["calls"][0];
+        assert_eq!(trace_call["status"].as_str(), Some("0x1"));
+        assert_eq!(trace_call["logs"].as_array().unwrap().len(), 1);
+
+        // An explicit gas price still pays the L2 fee (upstream keeps fee charging on with
+        // `validation: false`), but the empty envelope adds no L1 fee: the caller loses and the
+        // FeeVault gains exactly `gasUsed * gasPrice`.
+        let gas_price = 1_000_000_000u128;
+        let charged: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "stateOverrides": {
+                                reader_addr.to_string(): { "code": BALANCE_READER_CODE },
+                            },
+                            "calls": [
+                                { "from": funded, "to": recipient, "gasPrice": format!("{gas_price:#x}"), "input": calldata },
+                                { "to": reader_addr, "input": encode_address_word(funded) },
+                                { "to": reader_addr, "input": encode_address_word(FEE_VAULT) },
+                            ],
+                        }],
+                        "validation": false,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let calls = charged[0]["calls"].as_array().expect("calls array");
+        for (idx, call) in calls.iter().enumerate() {
+            assert_eq!(call["status"].as_str(), Some("0x1"), "call {idx}: {call}");
+        }
+        let gas_used = u64::from_str_radix(
+            calls[0]["gasUsed"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )?;
+        let l2_fee = U256::from(gas_used) * U256::from(gas_price);
+        assert_eq!(
+            decode_u256_word(calls[1]["returnData"].as_str().unwrap()),
+            initial_funded_balance - l2_fee
+        );
+        assert_eq!(
+            decode_u256_word(calls[2]["returnData"].as_str().unwrap()),
+            initial_vault_balance + l2_fee
+        );
+
+        // As upstream, a `value` or gas price the caller cannot cover fails the request.
+        for underfunded in [
+            serde_json::json!({ "from": unfunded_caller, "to": recipient, "value": "0x3e8" }),
+            serde_json::json!({ "from": unfunded_caller, "to": recipient, "gasPrice": format!("{gas_price:#x}"), "input": calldata }),
+        ] {
+            let err = client
+                .request::<Value, _>(
+                    "eth_simulateV1",
+                    (
+                        serde_json::json!({
+                            "blockStateCalls": [{ "calls": [underfunded] }],
+                            "validation": false,
+                        }),
+                        "latest",
+                    ),
+                )
+                .await
+                .expect_err("an unaffordable value or gas price must fail");
+            let err_str = err.to_string();
+            assert!(
+                err_str.contains("insufficient funds") || err_str.contains("-38014"),
+                "unexpected error: {err_str}"
+            );
+        }
+
+        // `validation: false` disables the base-fee check, so a non-zero `baseFeePerGas` block
+        // override must not reject a zero-fee MorphTx either.
+        let override_blocks: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "blockOverrides": { "baseFeePerGas": "0x3b9aca00" },
+                            "calls": [{
+                                "from": unfunded_caller,
+                                "to": recipient,
+                                "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                                "feeLimit": "0x0",
+                                "input": calldata,
+                            }],
+                        }],
+                        "validation": false,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        assert_eq!(
+            override_blocks[0]["calls"][0]["status"].as_str(),
+            Some("0x1"),
+            "baseFeePerGas override must not reject zero-fee MorphTx under validation:false: {override_blocks}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. `validation: true` charges full placeholder-sig Curie L1 + L2 fees
+    // -------------------------------------------------------------------------
+    {
+        let sender = Address::random();
+        let recipient = Address::random();
+        let reader_addr = Address::random();
+        let calldata = Bytes::from(vec![0xab; 1024]);
+        let gas_limit = 50_000u64;
+        let max_fee_per_gas = 2_000_000_000u128;
+        let max_priority_fee_per_gas = 1_000_000_000u128;
+
+        let zero_sig = alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false);
+        let placeholder_sig = alloy_primitives::Signature::new(U256::MAX, U256::MAX, true);
+        let tx_inner = alloy_consensus::TxEip1559 {
+            chain_id,
+            nonce: 0,
+            gas_limit,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            to: TxKind::Call(recipient),
+            value: U256::ZERO,
+            access_list: Default::default(),
+            input: calldata.clone(),
+        };
+        let zero_sig_len = MorphTxEnvelope::Eip1559(tx_inner.clone().into_signed(zero_sig))
+            .encoded_2718()
+            .len() as u128;
+        let encoded_len = MorphTxEnvelope::Eip1559(tx_inner.into_signed(placeholder_sig))
+            .encoded_2718()
+            .len() as u128;
+        assert_eq!(encoded_len, zero_sig_len + 64);
+
+        let commit_only_l1_fee =
+            U256::from((COMMIT_SCALAR * u128::from(L1_BASE_FEE)) / L1_FEE_PRECISION);
+        let zero_sig_l1_fee = U256::from(
+            (COMMIT_SCALAR * u128::from(L1_BASE_FEE)
+                + BLOB_SCALAR * zero_sig_len * u128::from(L1_BLOB_BASE_FEE))
+                / L1_FEE_PRECISION,
+        );
+        let full_l1_fee = U256::from(
+            (COMMIT_SCALAR * u128::from(L1_BASE_FEE)
+                + BLOB_SCALAR * encoded_len * u128::from(L1_BLOB_BASE_FEE))
+                / L1_FEE_PRECISION,
+        );
+        let l2_max_fee = U256::from(gas_limit) * U256::from(max_fee_per_gas);
+        let tx_call = serde_json::json!({
+            "from": sender,
+            "to": recipient,
+            "gas": format!("{gas_limit:#x}"),
+            "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+            "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+            "input": calldata.to_string(),
+        });
+
+        // Balance omitting the 64B placeholder signature L1 fee must fail.
+        let err = client
+            .request::<Value, _>(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "stateOverrides": {
+                                sender.to_string(): { "balance": format!("{:#x}", l2_max_fee + zero_sig_l1_fee) },
+                            },
+                            "calls": [tx_call],
+                        }],
+                        "validation": true,
+                    }),
+                    "latest",
+                ),
+            )
+            .await
+            .expect_err("balance omitting 64B placeholder signature L1 fee must fail");
+        let err_str = err.to_string();
+        assert!(err_str.contains("insufficient funds") || err_str.contains("-38014"));
+
+        // Exact `l2_max_fee + full_l1_fee` succeeds, debits exact fees, and keeps zero r/s/v.
+        let exact_budget = l2_max_fee + full_l1_fee;
+        let blocks: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "stateOverrides": {
+                                sender.to_string(): { "balance": format!("{exact_budget:#x}") },
+                                reader_addr.to_string(): { "code": DUAL_BALANCE_READER_CODE },
+                            },
+                            "calls": [
+                                tx_call,
+                                {
+                                    "from": funded,
+                                    "to": reader_addr,
+                                    "gas": "0x186a0",
+                                    "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+                                    "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+                                    "input": encode_two_address_words(sender, FEE_VAULT),
+                                },
+                            ],
+                        }],
+                        "validation": true,
+                        "returnFullTransactions": true,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let block = &blocks[0];
+        let calls = block["calls"].as_array().unwrap();
+        assert_eq!(calls[0]["status"].as_str(), Some("0x1"));
+        assert_eq!(calls[1]["status"].as_str(), Some("0x1"));
+
+        let txs = block["transactions"].as_array().unwrap();
+        assert_eq!(txs[0]["r"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["s"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["v"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["yParity"].as_str(), Some("0x0"));
+
+        let block_base_fee = u128::from_str_radix(
+            block["baseFeePerGas"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )?;
+        let gas_used = u64::from_str_radix(
+            calls[0]["gasUsed"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )?;
+        let effective_gas_price = max_fee_per_gas.min(block_base_fee + max_priority_fee_per_gas);
+        let expected_total_fee =
+            U256::from(gas_used) * U256::from(effective_gas_price) + full_l1_fee;
+
+        let (sender_after, vault_after) =
+            decode_two_u256_words(calls[1]["returnData"].as_str().unwrap());
+        assert_eq!(sender_after, exact_budget - expected_total_fee);
+        assert_eq!(vault_after, initial_vault_balance + expected_total_fee);
+
+        // Token-fee MorphTx under `validation: true`: tight `feeLimit` fails, generous succeeds.
+        let token_tight_limit = U256::from(gas_limit) * U256::from(effective_gas_price)
+            + commit_only_l1_fee
+            + (full_l1_fee - commit_only_l1_fee) / U256::from(2u64);
+        client
+            .request::<Value, _>(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "calls": [{
+                                "from": funded,
+                                "to": recipient,
+                                "gas": format!("{gas_limit:#x}"),
+                                "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+                                "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+                                "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                                "feeLimit": format!("{token_tight_limit:#x}"),
+                                "input": calldata.to_string(),
+                            }],
+                        }],
+                        "validation": true,
+                    }),
+                    "latest",
+                ),
+            )
+            .await
+            .expect_err("token-fee MorphTx must fail when feeLimit omits Curie blob L1 fee");
+
+        let mut token_fee_request = serde_json::json!({
+            "blockStateCalls": [{
+                "calls": [{
+                    "from": funded,
+                    "to": recipient,
+                    "gas": format!("{gas_limit:#x}"),
+                    "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+                    "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                    "feeLimit": format!("{:#x}", l2_max_fee + full_l1_fee * U256::from(2u64)),
+                    "input": calldata.to_string(),
+                }],
+            }],
+            "validation": true,
+        });
+        let morph_blocks: Value = client
+            .request("eth_simulateV1", (token_fee_request.clone(), "latest"))
+            .await?;
+        let morph_call = &morph_blocks[0]["calls"][0];
+        assert_eq!(morph_call["status"].as_str(), Some("0x1"));
+        assert!(has_transfer_log(morph_call));
+
+        // With `traceTransfers`, upstream replaces the call's logs with the ones its transfer
+        // tracer collected. That tracer must still see the fee token's `Transfer` logs: the call
+        // moves no ETH, so the traced logs are exactly the untraced ones.
+        token_fee_request["traceTransfers"] = Value::Bool(true);
+        let traced_blocks: Value = client
+            .request("eth_simulateV1", (token_fee_request, "latest"))
+            .await?;
+        let traced_call = &traced_blocks[0]["calls"][0];
+        assert_eq!(traced_call["status"].as_str(), Some("0x1"));
+        assert_eq!(
+            traced_call["logs"], morph_call["logs"],
+            "traceTransfers must keep the fee token's Transfer logs"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. `validation: true` with legacy `gasPrice` + `feeTokenID` executes MorphTx
+    // -------------------------------------------------------------------------
+    {
+        let recipient = Address::random();
+        let calldata = Bytes::from(vec![0xcd; 128]);
+        let blocks: Value = client
+            .request(
+                "eth_simulateV1",
+                (
+                    serde_json::json!({
+                        "blockStateCalls": [{
+                            "stateOverrides": { funded.to_string(): { "balance": "0x0" } },
+                            "calls": [
+                                {
+                                    "from": funded,
+                                    "to": recipient,
+                                    "gas": "0xc350",
+                                    "gasPrice": "0x77359400",
+                                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                                    "input": calldata.to_string(),
+                                },
+                                {
+                                    "from": funded,
+                                    "to": TEST_TOKEN,
+                                    "gas": "0x186a0",
+                                    "gasPrice": "0x77359400",
+                                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                                    "input": encode_balance_of(funded),
+                                },
+                            ],
+                        }],
+                        "validation": true,
+                        "returnFullTransactions": true,
+                    }),
+                    "latest",
+                ),
+            )
+            .await?;
+        let block = &blocks[0];
+        let calls = block["calls"].as_array().unwrap();
+        assert_eq!(calls[0]["status"].as_str(), Some("0x1"));
+        assert_eq!(calls[1]["status"].as_str(), Some("0x1"));
+
+        let txs = block["transactions"].as_array().unwrap();
+        assert_eq!(txs[0]["type"].as_str(), Some("0x7f"));
+        assert_eq!(txs[0]["feeTokenID"].as_str(), Some("0x1"));
+        assert_eq!(txs[0]["r"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["s"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["v"].as_str(), Some("0x0"));
+        assert_eq!(txs[0]["yParity"].as_str(), Some("0x0"));
+        assert!(has_transfer_log(&calls[0]));
+        assert!(decode_u256_word(calls[1]["returnData"].as_str().unwrap()) < initial_token_balance);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. `eth_fillTransaction` keeps geth's `toTransaction` rule: legacy `gasPrice` builds a
+    //    legacy transaction even with `feeTokenID`, so the simulate-only normalization above
+    //    must not reach it.
+    // -------------------------------------------------------------------------
+    {
+        let filled: Value = client
+            .request(
+                "eth_fillTransaction",
+                (serde_json::json!({
+                    "from": funded,
+                    "to": Address::random(),
+                    "gas": "0x5208",
+                    "gasPrice": "0x77359400",
+                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                }),),
+            )
+            .await?;
+        let tx = &filled["tx"];
+        assert!(
+            matches!(tx["type"].as_str(), Some("0x0") | None),
+            "legacy gasPrice must fill a legacy transaction: {filled}"
+        );
+        assert!(tx.get("feeTokenID").is_none_or(Value::is_null), "{filled}");
+    }
+
+    Ok(())
+}
+
+/// `eth_call` and `eth_callMany` must respect `--rpc.gascap` even when
+/// `blockOverrides.gasLimit = u64::MAX` is combined with an omitted `gas` field
+/// and a non-zero `gasPrice` (both Morph token-fee and standard ETH callers).
+#[tokio::test(flavor = "multi_thread")]
+async fn eth_call_and_call_many_respect_rpc_gas_cap_under_block_gas_limit_override()
+-> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    // Default `--rpc.gascap` in reth.
+    const DEFAULT_RPC_GAS_CAP: u64 = 50_000_000;
+    // `GAS; PUSH1 0; MSTORE; PUSH1 0x20; PUSH1 0; RETURN` — returns remaining EVM gas.
+    const GAS_PROBE_CODE: &str = "0x5a60005260206000f3";
+    // `JUMPDEST; PUSH1 0; JUMP` — burns all available gas until OutOfGas.
+    const INFINITE_LOOP_CODE: &str = "0x5b600056";
+
+    let decode_gas_seen = |output: &Bytes| -> u64 {
+        assert_eq!(output.len(), 32, "GAS probe must return 32-byte uint256");
+        let val = U256::from_be_slice(output);
+        u64::try_from(val).expect("gas_seen must fit in u64")
+    };
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+
+    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let probe_contract = Address::random();
+    let loop_contract = Address::random();
+    let zero_eth_sender = Address::random();
+    let rich_eth_sender = Address::random();
+    let fee_token_id = format!("{TEST_TOKEN_ID:#x}");
+    let block_override_max_gas = serde_json::json!({
+        "gasLimit": "0xffffffffffffffff",
+    });
+
+    // (a) Token-fee `eth_call` with omitted `gas`, non-zero `gasPrice`, and
+    //     `blockOverrides.gasLimit = u64::MAX`.
+    let token_call = serde_json::json!({
+        "from": zero_eth_sender,
+        "to": probe_contract,
+        "gasPrice": "0x1",
+        "feeTokenID": fee_token_id,
+    });
+    let token_state_overrides = serde_json::json!({
+        probe_contract.to_string(): {
+            "code": GAS_PROBE_CODE,
+        },
+    });
+    let token_out: Bytes = client
+        .request(
+            "eth_call",
+            (
+                token_call.clone(),
+                "latest",
+                token_state_overrides,
+                block_override_max_gas.clone(),
+            ),
+        )
+        .await?;
+    let token_gas_seen = decode_gas_seen(&token_out);
+    assert!(
+        token_gas_seen > 0 && token_gas_seen <= DEFAULT_RPC_GAS_CAP,
+        "token-fee eth_call gas_seen ({token_gas_seen}) must be within (0, {DEFAULT_RPC_GAS_CAP}]"
+    );
+    assert!(
+        token_gas_seen > 49_000_000,
+        "expected gas cap ~{DEFAULT_RPC_GAS_CAP} under max block gas override, got {token_gas_seen}"
+    );
+
+    // (b) ETH-mode `eth_call` with huge state-overridden balance, omitted `gas`,
+    //     non-zero `gasPrice`, and `blockOverrides.gasLimit = u64::MAX`.
+    let eth_call = serde_json::json!({
+        "from": rich_eth_sender,
+        "to": probe_contract,
+        "gasPrice": "0x1",
+    });
+    let combined_state_overrides = serde_json::json!({
+        probe_contract.to_string(): {
+            "code": GAS_PROBE_CODE,
+        },
+        rich_eth_sender.to_string(): {
+            "balance": "0xffffffffffffffffffffffff",
+        },
+    });
+    let eth_out: Bytes = client
+        .request(
+            "eth_call",
+            (
+                eth_call.clone(),
+                "latest",
+                combined_state_overrides.clone(),
+                block_override_max_gas.clone(),
+            ),
+        )
+        .await?;
+    let eth_gas_seen = decode_gas_seen(&eth_out);
+    assert!(
+        eth_gas_seen > 0 && eth_gas_seen <= DEFAULT_RPC_GAS_CAP,
+        "ETH eth_call gas_seen ({eth_gas_seen}) must be within (0, {DEFAULT_RPC_GAS_CAP}]"
+    );
+    assert!(
+        eth_gas_seen > 49_000_000,
+        "expected gas cap ~{DEFAULT_RPC_GAS_CAP} under max block gas override, got {eth_gas_seen}"
+    );
+
+    // (c) `eth_callMany` with `blockOverride.gasLimit = u64::MAX` covering both
+    //     token-fee and ETH calls in a single bundle.
+    let bundles = serde_json::json!([{
+        "transactions": [token_call, eth_call],
+        "blockOverride": block_override_max_gas,
+    }]);
+    let state_context = serde_json::json!({
+        "blockNumber": "latest",
+    });
+    let call_many_res: Value = client
+        .request(
+            "eth_callMany",
+            (bundles, state_context, combined_state_overrides),
+        )
+        .await?;
+    let bundle_results = call_many_res
+        .as_array()
+        .and_then(|bundles| bundles.first())
+        .and_then(Value::as_array)
+        .expect("eth_callMany must return one bundle with two results");
+    assert_eq!(bundle_results.len(), 2);
+    for (idx, item) in bundle_results.iter().enumerate() {
+        assert!(
+            item.get("error").is_none() || item["error"].is_null(),
+            "eth_callMany tx {idx} unexpectedly failed: {item}"
+        );
+        let value_hex = item["value"]
+            .as_str()
+            .unwrap_or_else(|| panic!("eth_callMany tx {idx} missing value: {item}"));
+        let output: Bytes = value_hex.parse()?;
+        let gas_seen = decode_gas_seen(&output);
+        assert!(
+            gas_seen > 0 && gas_seen <= DEFAULT_RPC_GAS_CAP,
+            "eth_callMany tx {idx} gas_seen ({gas_seen}) must be within (0, {DEFAULT_RPC_GAS_CAP}]"
+        );
+        assert!(
+            gas_seen > 49_000_000,
+            "eth_callMany tx {idx} expected gas cap ~{DEFAULT_RPC_GAS_CAP}, got {gas_seen}"
+        );
+    }
+
+    // (d) Infinite-loop bytecode with token-fee `eth_call` + omitted `gas` +
+    //     non-zero `gasPrice` + `blockOverrides.gasLimit = u64::MAX` must hit
+    //     OutOfGas promptly instead of running uncapped.
+    let loop_call = serde_json::json!({
+        "from": zero_eth_sender,
+        "to": loop_contract,
+        "gasPrice": "0x1",
+        "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+    });
+    let loop_state_overrides = serde_json::json!({
+        loop_contract.to_string(): {
+            "code": INFINITE_LOOP_CODE,
+        },
+    });
+    let loop_res: Result<Bytes, _> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        client.request(
+            "eth_call",
+            (
+                loop_call,
+                "latest",
+                loop_state_overrides,
+                block_override_max_gas,
+            ),
+        ),
+    )
+    .await
+    .expect("infinite-loop eth_call must terminate promptly under --rpc.gascap");
+    let err_str = loop_res
+        .expect_err("infinite-loop eth_call must halt with OutOfGas")
+        .to_string()
+        .to_lowercase();
+    assert!(
+        err_str.contains("out of gas"),
+        "expected OutOfGas error, got: {err_str}"
+    );
+
+    Ok(())
+}
+
+/// Builds runtime bytecode that reverts when `GAS < min_gas` and `STOP`s otherwise:
+/// `PUSH8 <min_gas>; GAS; LT; PUSH1 0x0f; JUMPI; STOP; JUMPDEST; PUSH1 0; PUSH1 0; REVERT`.
+fn gas_threshold_contract_code(min_gas: u64) -> String {
+    let mut code = Vec::with_capacity(21);
+    code.push(0x67); // PUSH8
+    code.extend_from_slice(&min_gas.to_be_bytes());
+    code.extend_from_slice(&[
+        0x5a, // GAS
+        0x10, // LT (gas_remaining < min_gas)
+        0x60, 0x0f, // PUSH1 0x0f
+        0x57, // JUMPI
+        0x00, // STOP
+        0x5b, // JUMPDEST (0x0f)
+        0x60, 0x00, // PUSH1 0
+        0x60, 0x00, // PUSH1 0
+        0xfd, // REVERT
+    ]);
+    format!("0x{}", alloy_primitives::hex::encode(code))
+}
+
+/// Builds `stateOverrides` registering an active 1:1 slot-mode fee token (`token_id`)
+/// at `token_addr` in `L2TokenRegistry` and funding `holder` with a large balance at slot `0`.
+fn slot_mode_token_state_overrides(
+    token_id: u16,
+    token_addr: Address,
+    holder: Address,
+) -> (String, Value, String, Value) {
+    const L2_TOKEN_REGISTRY: Address =
+        alloy_primitives::address!("5300000000000000000000000000000000000021");
+
+    let mapping_slot = |base_slot: u64, key: &[u8; 32]| -> U256 {
+        let mut preimage = [0u8; 64];
+        preimage[..32].copy_from_slice(key);
+        preimage[32..].copy_from_slice(&U256::from(base_slot).to_be_bytes::<32>());
+        U256::from_be_bytes(alloy_primitives::keccak256(preimage).0)
+    };
+
+    let mut token_key = [0u8; 32];
+    token_key[30..32].copy_from_slice(&token_id.to_be_bytes());
+    let base = mapping_slot(151, &token_key);
+    let price_slot = mapping_slot(153, &token_key);
+
+    let mut addr_word = [0u8; 32];
+    addr_word[12..32].copy_from_slice(token_addr.as_slice());
+
+    let mut status_word = [0u8; 32];
+    status_word[30] = 18; // decimals
+    status_word[31] = 1; // isActive = true
+
+    let mut holder_key = [0u8; 32];
+    holder_key[12..32].copy_from_slice(holder.as_slice());
+    let holder_balance_slot = mapping_slot(0, &holder_key);
+    let b256_hex = |v: U256| B256::from(v.to_be_bytes::<32>()).to_string();
+
+    let registry_override = serde_json::json!({
+        "stateDiff": {
+            b256_hex(base): B256::from(addr_word).to_string(),
+            // `balanceSlot + 1 = 1` -> slot-mode at storage slot 0.
+            b256_hex(base + U256::from(1u64)): b256_hex(U256::from(1u64)),
+            b256_hex(base + U256::from(2u64)): B256::from(status_word).to_string(),
+            b256_hex(base + U256::from(3u64)): b256_hex(U256::from(1u64)),
+            b256_hex(price_slot): b256_hex(U256::from(1u64)),
+        }
+    });
+    let token_override = serde_json::json!({
+        "stateDiff": {
+            b256_hex(holder_balance_slot): b256_hex(U256::from(u128::MAX)),
+        }
+    });
+
+    (
+        L2_TOKEN_REGISTRY.to_string(),
+        registry_override,
+        token_addr.to_string(),
+        token_override,
+    )
+}
+
+/// Builds the 4 core `eth_estimateGas` caller modes against `target`:
+/// zero-priced, ETH-paid, slot-mode fee token, and call-mode fee token.
+fn estimate_gas_caller_modes(
+    target: Address,
+    zero_eth_slot_sender: Address,
+    rich_eth_sender: Address,
+    call_token_holder: Address,
+    slot_token_id: u16,
+) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "zero-price",
+            serde_json::json!({ "from": zero_eth_slot_sender, "to": target }),
+        ),
+        (
+            "eth-paid",
+            serde_json::json!({ "from": rich_eth_sender, "to": target, "gasPrice": "0x1" }),
+        ),
+        (
+            "slot-token-paid",
+            serde_json::json!({
+                "from": zero_eth_slot_sender,
+                "to": target,
+                "gasPrice": "0x1",
+                "feeTokenID": format!("{slot_token_id:#x}"),
+            }),
+        ),
+        (
+            "call-token-paid",
+            serde_json::json!({
+                "from": call_token_holder,
+                "to": target,
+                "gasPrice": "0x1",
+                "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                "feeLimit": "0xffffffffffffffffffffffff",
+            }),
+        ),
+    ]
+}
+
+/// Launches a single Morph test node with a custom `--rpc.gascap` (`0` = unlimited).
+async fn launch_node_with_rpc_gas_cap(
+    gas_cap: u64,
+) -> eyre::Result<(MorphTestNode, reth_e2e_test_utils::wallet::Wallet)> {
+    let genesis: alloy_genesis::Genesis =
+        serde_json::from_str(include_str!("../assets/test-genesis.json"))?;
+    let chain_spec = std::sync::Arc::new(morph_chainspec::MorphChainSpec::from_genesis(genesis));
+    let (mut nodes, wallet) =
+        reth_e2e_test_utils::E2ETestSetupBuilder::<morph_node::MorphNode>::new_with_attributes_generator(
+            1,
+            chain_spec,
+            morph_node::test_utils::morph_payload_attributes,
+        )
+        .with_node_config_modifier(move |mut config| {
+            config.txpool.minimal_protocol_basefee = morph_chainspec::MORPH_BASE_FEE;
+            config.rpc.rpc_gas_cap = gas_cap;
+            config
+        })
+        .build()
+        .await?;
+    Ok((nodes.pop().unwrap(), wallet))
+}
+
+/// `eth_estimateGas` must:
+/// 1. Honor `blockOverrides.gasLimit` values above the current header's `gas_limit`
+///    (30M) rather than clamping back to `header.gas_limit()` (`[MR-12]`).
+/// 2. Clamp estimation to `--rpc.gascap` (`call_gas_limit`, default 50M) across
+///    zero-priced, explicit `gas`, ETH-paid, slot-mode token, and call-mode token paths (`[MR-10]`).
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_respects_block_gas_limit_override_above_header_and_rpc_gas_cap()
+-> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    const SLOT_TOKEN_ID: u16 = 2;
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    let call_token_holder = wallet.inner.address();
+    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let contract_35m = Address::random();
+    let contract_60m = Address::random();
+    let slot_token_addr = Address::random();
+    let zero_eth_slot_sender = Address::random();
+    let rich_eth_sender = Address::random();
+
+    let (reg_key, reg_val, tok_key, tok_val) =
+        slot_mode_token_state_overrides(SLOT_TOKEN_ID, slot_token_addr, zero_eth_slot_sender);
+
+    let mut overrides_map = serde_json::Map::new();
+    overrides_map.insert(
+        contract_35m.to_string(),
+        serde_json::json!({ "code": gas_threshold_contract_code(35_000_000) }),
+    );
+    overrides_map.insert(
+        contract_60m.to_string(),
+        serde_json::json!({ "code": gas_threshold_contract_code(60_000_000) }),
+    );
+    overrides_map.insert(
+        rich_eth_sender.to_string(),
+        serde_json::json!({ "balance": "0xffffffffffffffffffffffff" }),
+    );
+    overrides_map.insert(reg_key, reg_val);
+    overrides_map.insert(tok_key, tok_val);
+    let state_overrides = Value::Object(overrides_map);
+
+    // 1. Without `blockOverrides.gasLimit`, the 30M header ceiling rejects a 35M contract.
+    client
+        .request::<U256, _>(
+            "eth_estimateGas",
+            (
+                serde_json::json!({ "from": zero_eth_slot_sender, "to": contract_35m }),
+                "latest",
+                state_overrides.clone(),
+            ),
+        )
+        .await
+        .expect_err("35M requirement must fail under 30M header gas limit without override");
+
+    // 2. `[MR-12]`: `blockOverrides.gasLimit = 45M` (> 30M header, < 50M `--rpc.gascap`) succeeds
+    //    across all caller modes on `"latest"` and `"pending"`, while 20M tightens the ceiling.
+    let block_override_45m = serde_json::json!({
+        "gasLimit": format!("{:#x}", 45_000_000u64),
+    });
+    for (label, req) in estimate_gas_caller_modes(
+        contract_35m,
+        zero_eth_slot_sender,
+        rich_eth_sender,
+        call_token_holder,
+        SLOT_TOKEN_ID,
+    ) {
+        let est: U256 = client
+            .request(
+                "eth_estimateGas",
+                (
+                    req,
+                    "latest",
+                    state_overrides.clone(),
+                    block_override_45m.clone(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: expected 45M blockOverride to succeed, got {e}"));
+        let est_u64 = u64::try_from(est)?;
+        assert!(
+            est_u64 > 35_000_000 && est_u64 <= 45_000_000,
+            "{label}: expected estimate in (35M, 45M], got {est_u64}"
+        );
+    }
+
+    let pending_est: U256 = client
+        .request(
+            "eth_estimateGas",
+            (
+                serde_json::json!({ "from": zero_eth_slot_sender, "to": contract_35m }),
+                "pending",
+                state_overrides.clone(),
+                block_override_45m,
+            ),
+        )
+        .await?;
+    let pending_est_u64 = u64::try_from(pending_est)?;
+    assert!(
+        pending_est_u64 > 35_000_000 && pending_est_u64 <= 45_000_000,
+        "pending block estimate expected in (35M, 45M], got {pending_est_u64}"
+    );
+
+    client
+        .request::<U256, _>(
+            "eth_estimateGas",
+            (
+                serde_json::json!({ "from": zero_eth_slot_sender, "to": contract_35m }),
+                "latest",
+                state_overrides.clone(),
+                serde_json::json!({ "gasLimit": format!("{:#x}", 20_000_000u64) }),
+            ),
+        )
+        .await
+        .expect_err("lower 20M blockOverrides.gasLimit must still reject 35M requirement");
+
+    // 3. `[MR-10]`: With `blockOverrides.gasLimit = u64::MAX`, `--rpc.gascap` (50M) still
+    //    clamps all paths, so a 60M contract fails across every mode (including explicit `gas`
+    //    and call-mode token without `feeLimit`).
+    let block_override_max = serde_json::json!({ "gasLimit": "0xffffffffffffffff" });
+    let mut capped_60m_requests = estimate_gas_caller_modes(
+        contract_60m,
+        zero_eth_slot_sender,
+        rich_eth_sender,
+        call_token_holder,
+        SLOT_TOKEN_ID,
+    );
+    capped_60m_requests.push((
+        "explicit-gas-80m",
+        serde_json::json!({
+            "from": zero_eth_slot_sender,
+            "to": contract_60m,
+            "gas": format!("{:#x}", 80_000_000u64),
+        }),
+    ));
+    capped_60m_requests.push((
+        "call-token-without-fee-limit",
+        serde_json::json!({
+            "from": call_token_holder,
+            "to": contract_60m,
+            "gasPrice": "0x1",
+            "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+        }),
+    ));
+    for (label, req) in capped_60m_requests {
+        let err = client
+            .request::<U256, _>(
+                "eth_estimateGas",
+                (
+                    req,
+                    "latest",
+                    state_overrides.clone(),
+                    block_override_max.clone(),
+                ),
+            )
+            .await
+            .expect_err(&format!(
+                "{label}: 60M requirement must be rejected by 50M --rpc.gascap"
+            ));
+        let err_str = err.to_string().to_lowercase();
+        assert!(
+            err_str.contains("execution reverted") || err_str.contains("gas required exceeds"),
+            "{label}: unexpected error: {err_str}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Custom `--rpc.gascap` configurations in `eth_estimateGas`:
+/// - `--rpc.gascap = 500_000` (< 30M header) clamps all caller modes and diagnostic retries.
+/// - `--rpc.gascap = 10_000` (< 21,000 `MIN_TRANSACTION_GAS`) rejects basic transfers.
+/// - `--rpc.gascap = 0` disables the RPC gas cap (`0` = unlimited).
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_custom_rpc_gas_cap_clamps_below_header_and_zero_disables_cap()
+-> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    const SLOT_TOKEN_ID: u16 = 2;
+    const INFINITE_LOOP_CODE: &str = "0x5b600056";
+
+    // (a) `--rpc.gascap = 500_000` (< 30M header gas limit, without any blockOverrides).
+    {
+        let (mut node, wallet) = launch_node_with_rpc_gas_cap(500_000).await?;
+        let call_token_holder = wallet.inner.address();
+        advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+        let client = node
+            .rpc_client()
+            .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+        let ok_contract = Address::random();
+        let loop_contract = Address::random();
+        let retry_loop_contract = Address::random();
+        let slot_token_addr = Address::random();
+        let zero_eth_slot_sender = Address::random();
+        let rich_eth_sender = Address::random();
+
+        // Reverts when `GAS < 200_000` (triggering `map_out_of_gas_err` when `gas = 100_000`),
+        // and enters an infinite loop when `GAS >= 200_000` so the diagnostic retry would hang if
+        // `max_gas_limit` were left at `blockOverrides.gasLimit = u64::MAX` instead of 500k.
+        let mut retry_loop_bytes = Vec::with_capacity(24);
+        retry_loop_bytes.push(0x67); // PUSH8
+        retry_loop_bytes.extend_from_slice(&200_000u64.to_be_bytes());
+        retry_loop_bytes.extend_from_slice(&[
+            0x5a, 0x10, 0x60, 0x12, 0x57, // GAS < 200k -> jump to revert (0x12)
+            0x5b, 0x60, 0x0e, 0x56, // 0x0e: infinite loop
+            0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd, // 0x12: revert
+        ]);
+
+        let (reg_key, reg_val, tok_key, tok_val) =
+            slot_mode_token_state_overrides(SLOT_TOKEN_ID, slot_token_addr, zero_eth_slot_sender);
+
+        let mut overrides_map = serde_json::Map::new();
+        overrides_map.insert(
+            ok_contract.to_string(),
+            serde_json::json!({ "code": gas_threshold_contract_code(300_000) }),
+        );
+        overrides_map.insert(
+            loop_contract.to_string(),
+            serde_json::json!({ "code": INFINITE_LOOP_CODE }),
+        );
+        overrides_map.insert(
+            retry_loop_contract.to_string(),
+            serde_json::json!({ "code": format!("0x{}", alloy_primitives::hex::encode(retry_loop_bytes)) }),
+        );
+        overrides_map.insert(
+            rich_eth_sender.to_string(),
+            serde_json::json!({ "balance": "0xffffffffffffffffffffffff" }),
+        );
+        overrides_map.insert(reg_key, reg_val);
+        overrides_map.insert(tok_key, tok_val);
+        let state_overrides = Value::Object(overrides_map);
+
+        let est: U256 = client
+            .request(
+                "eth_estimateGas",
+                (
+                    serde_json::json!({ "from": zero_eth_slot_sender, "to": ok_contract }),
+                    "latest",
+                    state_overrides.clone(),
+                ),
+            )
+            .await?;
+        let est_u64 = u64::try_from(est)?;
+        assert!(
+            est_u64 > 300_000 && est_u64 <= 500_000,
+            "expected estimate in (300k, 500k], got {est_u64}"
+        );
+
+        let retry_res: Result<U256, _> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.request(
+                "eth_estimateGas",
+                (
+                    serde_json::json!({
+                        "from": zero_eth_slot_sender,
+                        "to": retry_loop_contract,
+                        "gas": format!("{:#x}", 100_000u64),
+                    }),
+                    "latest",
+                    state_overrides.clone(),
+                    serde_json::json!({ "gasLimit": "0xffffffffffffffff" }),
+                ),
+            ),
+        )
+        .await
+        .expect("diagnostic retry must terminate promptly under --rpc.gascap = 500k");
+        let retry_err = retry_res
+            .expect_err("diagnostic retry loop must fail with OutOfGas")
+            .to_string()
+            .to_lowercase();
+        assert!(
+            retry_err.contains("out of gas") || retry_err.contains("100000"),
+            "expected OutOfGas error for diagnostic retry, got: {retry_err}"
+        );
+
+        for (label, req) in estimate_gas_caller_modes(
+            loop_contract,
+            zero_eth_slot_sender,
+            rich_eth_sender,
+            call_token_holder,
+            SLOT_TOKEN_ID,
+        ) {
+            let err_str = client
+                .request::<U256, _>("eth_estimateGas", (req, "latest", state_overrides.clone()))
+                .await
+                .expect_err(&format!("{label}: infinite loop must fail at 500k cap"))
+                .to_string();
+            assert!(
+                err_str.contains("500000"),
+                "{label}: expected OutOfGas at exact 500,000 gas cap, got: {err_str}"
+            );
+        }
+    }
+
+    // (b) `--rpc.gascap = 10_000` (< 21,000) must not short-circuit basic transfers to 21,000.
+    {
+        let (mut node, wallet) = launch_node_with_rpc_gas_cap(10_000).await?;
+        let sender = wallet.inner.address();
+        advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+        let client = node
+            .rpc_client()
+            .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+        let err_str = client
+            .request::<U256, _>(
+                "eth_estimateGas",
+                (serde_json::json!({
+                    "from": sender,
+                    "to": Address::random(),
+                    "value": "0x0",
+                }),),
+            )
+            .await
+            .expect_err("basic transfer must fail when --rpc.gascap < 21,000")
+            .to_string();
+        assert!(
+            err_str.contains("gas required exceeds allowance (10000)"),
+            "expected allowance error for 10,000 gas cap, got: {err_str}"
+        );
+    }
+
+    // (c) `rpc_gas_cap = 0` disables the RPC gas cap across all caller modes.
+    {
+        let (mut node, wallet) = launch_node_with_rpc_gas_cap(0).await?;
+        let call_token_holder = wallet.inner.address();
+        advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+        let client = node
+            .rpc_client()
+            .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+        let contract_60m = Address::random();
+        let slot_token_addr = Address::random();
+        let zero_eth_slot_sender = Address::random();
+        let rich_eth_sender = Address::random();
+
+        let (reg_key, reg_val, tok_key, tok_val) =
+            slot_mode_token_state_overrides(SLOT_TOKEN_ID, slot_token_addr, zero_eth_slot_sender);
+
+        let mut overrides_map = serde_json::Map::new();
+        overrides_map.insert(
+            contract_60m.to_string(),
+            serde_json::json!({ "code": gas_threshold_contract_code(60_000_000) }),
+        );
+        overrides_map.insert(
+            rich_eth_sender.to_string(),
+            serde_json::json!({ "balance": "0xffffffffffffffffffffffff" }),
+        );
+        overrides_map.insert(reg_key, reg_val);
+        overrides_map.insert(tok_key, tok_val);
+        let state_overrides = Value::Object(overrides_map);
+        let block_override_100m = serde_json::json!({
+            "gasLimit": format!("{:#x}", 100_000_000u64),
+        });
+
+        for (label, req) in estimate_gas_caller_modes(
+            contract_60m,
+            zero_eth_slot_sender,
+            rich_eth_sender,
+            call_token_holder,
+            SLOT_TOKEN_ID,
+        ) {
+            let est: U256 = client
+                .request(
+                    "eth_estimateGas",
+                    (
+                        req,
+                        "latest",
+                        state_overrides.clone(),
+                        block_override_100m.clone(),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label}: --rpc.gascap=0 must be uncapped, got {e}"));
+            let est_u64 = u64::try_from(est)?;
+            assert!(
+                est_u64 > 60_000_000 && est_u64 <= 100_000_000,
+                "{label}: expected estimate in (60M, 100M], got {est_u64}"
+            );
+        }
+    }
 
     Ok(())
 }

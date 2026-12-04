@@ -7,7 +7,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use alloy_consensus::{SignableTransaction, TxEip1559, constants::KECCAK_EMPTY};
+use alloy_consensus::{SignableTransaction, TxEip1559};
 use alloy_eips::{Encodable2718, NumHash, eip1898::BlockWithParent};
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
@@ -20,7 +20,8 @@ use morph_chainspec::MorphChainSpec;
 use morph_node::{
     MorphAddOns, MorphNode,
     test_utils::{
-        MorphTestNode, MorphTxBuilder, make_deploy_tx, morph_payload_attributes, wallet_at_index,
+        MorphTestNode, MorphTxBuilder, TEST_TOKEN_ID, make_deploy_tx, morph_payload_attributes,
+        wallet_at_index,
     },
 };
 use morph_payload_types::ExecutableL2Data;
@@ -474,11 +475,11 @@ fn assert_outside_window(error: &str, requested: u64) {
         "expected window error for block {requested}, got: {error}"
     );
     // The window conditions are client conditions, so they must not arrive as internal server
-    // errors. `MorphEthApiError::STATE_NOT_AVAILABLE_CODE`, kept as a literal here because the test
-    // asserts the wire contract rather than the constant.
+    // errors. They use the pruned-history code, kept as a literal here because the test asserts
+    // the wire contract rather than the constant.
     assert!(
-        error.contains("-32005"),
-        "expected error code -32005 for block {requested}, got: {error}"
+        error.contains("4444"),
+        "expected error code 4444 for block {requested}, got: {error}"
     );
 }
 
@@ -782,10 +783,8 @@ async fn proof_history_multi_proof_uses_one_historical_state() -> eyre::Result<(
 /// is `None` **and** `storage_root` is the empty root. A response that invented either field, or
 /// an implementation that returned an existing neighbour's leaf, would fail verification here.
 ///
-/// `KECCAK_EMPTY` / `EMPTY_ROOT_HASH` are asserted because they are the values the absent account
-/// *would* hash to, which is what keeps the response self-consistent: a verifier can recompute the
-/// leaf that must be missing. Zero hashes would carry no such meaning, and only signal absence
-/// out-of-band.
+/// `codeHash` and `storageHash` are zero, as for the default `eth_getProof`: the account has no leaf
+/// in the trie, which is what separates it from an existing account with empty code and storage.
 #[tokio::test(flavor = "multi_thread")]
 async fn proof_history_proves_absent_accounts() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -805,8 +804,8 @@ async fn proof_history_proves_absent_accounts() -> eyre::Result<()> {
     verify_against_state_root(&single, block_1.header.state_root)?;
     assert_eq!(single.nonce, 0);
     assert_eq!(single.balance, U256::ZERO);
-    assert_eq!(single.code_hash, KECCAK_EMPTY);
-    assert_eq!(single.storage_hash, EMPTY_ROOT_HASH);
+    assert_eq!(single.code_hash, B256::ZERO);
+    assert_eq!(single.storage_hash, B256::ZERO);
     // A slot on a missing account still gets an entry, proving zero rather than omitting it.
     assert_eq!(storage_entry(&single, absent_slot), U256::ZERO);
 
@@ -1482,6 +1481,49 @@ async fn proof_history_execution_witness_is_bounded_by_the_proof_window() -> eyr
     assert!(
         future.contains("not found") || future.contains("outside the historical proof window"),
         "expected a not-found or window error for a future block, got: {future}"
+    );
+
+    Ok(())
+}
+
+/// A token-fee MorphTx prices its fee from the fee token's `L2TokenRegistry` entry, which the
+/// handler reads outside the EVM. The witness must still carry the registry account and the
+/// slots read from it, or a stateless re-execution of the block cannot charge the fee.
+#[tokio::test(flavor = "multi_thread")]
+async fn execution_witness_covers_the_token_registry_of_a_token_fee_morph_tx() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut env = setup(LaunchOpts::default()).await?;
+    let client = rpc_client(&env.node)?;
+
+    let nonce = sender_nonce(&env.node)?;
+    let raw_tx = MorphTxBuilder::new(CHAIN_ID, signer(0), nonce)
+        .with_v0_token_fee(TEST_TOKEN_ID)
+        .build_signed()?;
+    let block_hash = include_tx(&mut env.node, raw_tx).await?;
+    wait_for_proof_tip(&client, 1).await?;
+
+    let witness = execution_witness_by_hash(&client, block_hash).await?;
+
+    let registry = alloy_primitives::address!("5300000000000000000000000000000000000021");
+    assert!(
+        witness
+            .keys
+            .contains(&Bytes::copy_from_slice(registry.as_slice())),
+        "witness must carry the token registry account"
+    );
+
+    // `tokenRegistry[TEST_TOKEN_ID]` starts at keccak256(token_id ‖ 151) and holds the token
+    // address; the handler reads it first.
+    let mut preimage = [0u8; 64];
+    preimage[30..32].copy_from_slice(&TEST_TOKEN_ID.to_be_bytes());
+    preimage[32..].copy_from_slice(&U256::from(151).to_be_bytes::<32>());
+    let token_info_slot = alloy_primitives::keccak256(preimage);
+    assert!(
+        witness
+            .keys
+            .contains(&Bytes::copy_from_slice(token_info_slot.as_slice())),
+        "witness must carry the registry slots the fee was priced from"
     );
 
     Ok(())

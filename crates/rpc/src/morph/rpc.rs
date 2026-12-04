@@ -41,9 +41,11 @@ pub trait MorphRpc {
     /// non-recoverable index error makes the runtime unavailable. A repair in
     /// progress is reported as `"reference index is behind"`.
     ///
-    /// Marked `blocking` because the handler runs synchronous MDBX reads.
-    #[method(name = "getTransactionHashesByReference", blocking)]
-    fn get_transaction_hashes_by_reference(
+    /// Runs asynchronously: each MDBX/provider read executes on Tokio's
+    /// blocking pool, while the bounded steady-state catch-up wait sleeps
+    /// asynchronously between polls without holding a blocking thread.
+    #[method(name = "getTransactionHashesByReference")]
+    async fn get_transaction_hashes_by_reference(
         &self,
         args: ReferenceQueryArgs,
     ) -> RpcResult<Vec<ReferenceTransactionResult>>;
