@@ -45,11 +45,16 @@ rayon.workspace = true
 default = []
 serde-bincode-compat = [
     "morph-primitives/serde-bincode-compat",
+    "reth-execution-types/serde-bincode-compat",
 ]
-# Engine-API payload execution (the `engine` module) requires `reth-evm/std`
-# (`ConfigureEngineEvm`) and `morph-payload-types`; both transitively pull in
-# `reth-primitives-traits/quanta`, which does not compile for SP1's zkvm
-# target. Kept off by default so zkvm guest builds stay quanta-free; node
-# compositions enable it (see `morph-node`).
-engine = ["dep:morph-payload-types", "reth-evm/std"]
-rpc = ["dep:reth-rpc-eth-api", "morph-primitives/reth-codec"]
+# Host-only `ConfigureEvm` methods (`BlockAssembler`, `block_executor_factory`) and
+# `reth-ethereum-primitives/std` pull in `reth-primitives-traits/quanta`, which does
+# not compile for SP1's zkvm target. Kept off by default so zkvm guest builds stay
+# quanta-free; host crates enable `std`, `engine`, or `rpc`.
+std = [
+    "reth-evm/std",
+    "reth-evm-ethereum/std",
+    "reth-execution-types/std",
+]
+engine = ["std", "dep:morph-payload-types"]
+rpc = ["std", "dep:reth-rpc-eth-api", "morph-primitives/reth-codec"]

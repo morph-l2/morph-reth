@@ -27,7 +27,8 @@ use reth_node_builder::{
     },
 };
 use reth_provider::{
-    BlockWriter, CanonChainTracker, ChainSpecProvider, DBProvider, DatabaseProviderFactory,
+    BlockIdReader, BlockWriter, CanonChainTracker, ChainSpecProvider, DBProvider,
+    DatabaseProviderFactory,
 };
 use reth_prune_types::PruneMode;
 use reth_rpc_builder::{Identity, RethRpcModule};
@@ -148,6 +149,7 @@ where
         let beacon_engine_handle = ctx.beacon_engine_handle.clone();
         let task_executor = ctx.node.task_executor().clone();
         let block_tag_tracker = std::sync::Arc::new(morph_engine_api::BlockTagTracker::default());
+        block_tag_tracker.record_finalized_hash(provider.finalized_block_hash()?);
 
         // The reference index backfills directly from canonical block bodies. Read the
         // effective modes from the provider so both CLI arguments and reth.toml are covered.

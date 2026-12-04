@@ -277,14 +277,61 @@ impl TestNodeBuilder {
             .get_mut("alloc")
             .and_then(serde_json::Value::as_object_mut)
             .expect("test genesis alloc must be an object");
-        let address = address.to_string().to_ascii_lowercase();
+        let address_lower = address.to_string().to_ascii_lowercase();
+        let key = alloc
+            .keys()
+            .find(|existing| existing.eq_ignore_ascii_case(&address_lower))
+            .cloned()
+            .unwrap_or(address_lower);
         let entry = alloc
-            .entry(address)
+            .entry(key)
             .or_insert_with(|| serde_json::json!({ "balance": "0x0" }));
         let entry = entry
             .as_object_mut()
             .expect("test genesis account entry must be an object");
         entry.insert("code".to_string(), serde_json::json!(code.into()));
+        self
+    }
+
+    /// Override a storage slot for an account in the test genesis.
+    pub fn with_account_storage(
+        mut self,
+        address: Address,
+        slot: impl Into<B256>,
+        value: impl Into<B256>,
+    ) -> Self {
+        let slot: B256 = slot.into();
+        let value: B256 = value.into();
+        let alloc = self
+            .genesis_json
+            .get_mut("alloc")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("test genesis alloc must be an object");
+        let address_lower = address.to_string().to_ascii_lowercase();
+        let key = alloc
+            .keys()
+            .find(|existing| existing.eq_ignore_ascii_case(&address_lower))
+            .cloned()
+            .unwrap_or(address_lower);
+        let entry = alloc
+            .entry(key)
+            .or_insert_with(|| serde_json::json!({ "balance": "0x0" }));
+        let entry = entry
+            .as_object_mut()
+            .expect("test genesis account entry must be an object");
+        let storage = entry
+            .entry("storage".to_string())
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .expect("test genesis account storage must be an object");
+        storage.insert(slot.to_string(), serde_json::json!(value.to_string()));
+        self
+    }
+
+    /// Override `config.morph.maxTxPayloadBytesPerBlock` in the test genesis.
+    pub fn with_genesis_max_tx_payload_bytes(mut self, max_bytes: u64) -> Self {
+        self.genesis_json["config"]["morph"]["maxTxPayloadBytesPerBlock"] =
+            serde_json::json!(max_bytes);
         self
     }
 
@@ -319,38 +366,6 @@ impl TestNodeBuilder {
     /// Dial a trusted peer during node startup, before an initial backfill runs.
     pub fn with_trusted_peer(mut self, enode: impl Into<String>) -> Self {
         self.trusted_peer = Some(enode.into());
-        self
-    }
-
-    /// Override an account's storage slot in the test genesis.
-    pub fn with_account_storage(mut self, address: Address, slot: U256, value: U256) -> Self {
-        let alloc = self
-            .genesis_json
-            .get_mut("alloc")
-            .and_then(serde_json::Value::as_object_mut)
-            .expect("test genesis alloc must be an object");
-        let address_lower = address.to_string().to_ascii_lowercase();
-        let key = alloc
-            .keys()
-            .find(|existing| existing.eq_ignore_ascii_case(&address_lower))
-            .cloned()
-            .unwrap_or(address_lower);
-        let entry = alloc
-            .entry(key)
-            .or_insert_with(|| serde_json::json!({ "balance": "0x0" }));
-        let entry = entry
-            .as_object_mut()
-            .expect("test genesis account entry must be an object");
-        let storage = entry
-            .entry("storage")
-            .or_insert_with(|| serde_json::json!({}));
-        let storage = storage
-            .as_object_mut()
-            .expect("test genesis account storage must be an object");
-        storage.insert(
-            format!("{slot:#066x}"),
-            serde_json::json!(format!("{value:#066x}")),
-        );
         self
     }
 

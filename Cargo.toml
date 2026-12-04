@@ -1,5 +1,5 @@
 [workspace.package]
-version = "1.5.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -146,8 +146,8 @@ reth-ethereum-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "
 reth-ethereum-engine-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
 reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
 reth-evm = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
-reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-execution-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-execution-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
 reth-metrics = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
 reth-network = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
 reth-network-peers = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }

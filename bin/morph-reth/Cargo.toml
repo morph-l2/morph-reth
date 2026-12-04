@@ -18,7 +18,7 @@ workspace = true
 # Morph crates
 morph-chainspec = { workspace = true, features = ["cli"] }
 morph-consensus.workspace = true
-morph-evm.workspace = true
+morph-evm = { workspace = true, features = ["std"] }
 morph-node.workspace = true
 morph-proofs.workspace = true
 morph-proofs-exex.workspace = true

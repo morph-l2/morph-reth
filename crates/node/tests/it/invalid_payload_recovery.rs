@@ -277,65 +277,192 @@ async fn tampered_next_l1_msg_index_rejected_when_block_already_seen() -> eyre::
     Ok(())
 }
 
-/// M-H07: A locally built non-empty block that violates consensus (e.g., future timestamp)
-/// must be rejected by `on_inserted_executed_block` so it is NOT pre-inserted into
-/// `tree_state` and cannot subsequently bypass validation via `AlreadySeen`.
+/// Structural consensus violations (such as non-empty `extra_data` or `gas_used > gas_limit`)
+/// must still be rejected even when `is_safe` (`engine_newSafeL2Block`) is set.
 #[tokio::test(flavor = "multi_thread")]
-async fn pre_inserted_consensus_invalid_block_is_rejected_and_not_cached() -> eyre::Result<()> {
+async fn safe_mode_still_rejects_structural_consensus_violations() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
+    use morph_payload_types::MorphPayloadTypes;
+    use reth_node_api::PayloadTypes;
+    use reth_primitives_traits::SealedBlock;
 
-    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
-    let node = nodes.pop().expect("one node requested");
+    let (mut nodes, _wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().expect("one node requested");
 
-    let raw_tx = make_transfer_tx(wallet.chain_id, wallet.inner.clone(), wallet.inner_nonce).await;
-    let tx_hash = node.rpc.inject_tx(raw_tx).await?;
-    wait_until_pooled(&node, tx_hash).await?;
+    let base_payload = build_block_no_submit(&mut node, vec![]).await?;
 
-    let before = canonical_snapshot(&node)?;
-    let future_timestamp = std::time::SystemTime::now()
+    let mut bad_extra = morph_primitives::Block::new(
+        base_payload.block().header().clone(),
+        base_payload.block().body().clone(),
+    );
+    bad_extra.header.inner.extra_data = alloy_primitives::Bytes::from_static(b"invalid");
+    let payload_extra =
+        MorphPayloadTypes::block_to_payload(SealedBlock::seal_slow(bad_extra), None)
+            .with_safe_validation();
+    let status = node
+        .inner
+        .add_ons_handle
+        .beacon_engine_handle
+        .new_payload(payload_extra)
+        .await?;
+    assert!(
+        status.is_invalid(),
+        "non-empty extra_data must be rejected in safe mode: {status:?}"
+    );
+
+    let mut bad_gas = morph_primitives::Block::new(
+        base_payload.block().header().clone(),
+        base_payload.block().body().clone(),
+    );
+    bad_gas.header.inner.gas_used = bad_gas.header.inner.gas_limit + 1;
+    let payload_gas = MorphPayloadTypes::block_to_payload(SealedBlock::seal_slow(bad_gas), None)
+        .with_safe_validation();
+    let status = node
+        .inner
+        .add_ons_handle
+        .beacon_engine_handle
+        .new_payload(payload_gas)
+        .await?;
+    assert!(
+        status.is_invalid(),
+        "gas_used > gas_limit must be rejected in safe mode: {status:?}"
+    );
+
+    Ok(())
+}
+
+/// When a `Safe` payload arrives while its parent is not yet in the engine tree,
+/// `EngineApiTreeHandler` converts it via `convert_payload_to_block`, buffers the
+/// `SealedBlock`, and later validates it via `MorphTreeEngineValidator::validate_block`
+/// once the parent connects (`try_connect_buffered_blocks`). The `Safe` validation
+/// mode must survive buffering (and not be clobbered by `validate_block`), otherwise
+/// valid L1-derived blocks with future timestamps, >1/1024 gas-limit jumps, high base
+/// fees, or oversized DA payloads would be rejected and poison `invalid_headers`.
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_safe_payload_preserves_validation_mode_when_parent_connects() -> eyre::Result<()>
+{
+    reth_tracing::init_test_tracing();
+    use alloy_primitives::Address;
+    use alloy_rpc_types_engine::ForkchoiceState;
+    use jsonrpsee::core::client::ClientT;
+    use morph_node::test_utils::MorphTxBuilder;
+    use morph_payload_types::{MorphPayloadTypes, SafeL2Data};
+    use morph_primitives::MorphHeader;
+    use reth_node_api::PayloadTypes;
+    use reth_primitives_traits::SealedBlock;
+    use reth_provider::BlockReader;
+
+    let (mut producer_nodes, wallet) = TestNodeBuilder::new()
+        .with_genesis_max_tx_payload_bytes(128)
+        .build()
+        .await?;
+    let producer = producer_nodes.pop().unwrap();
+    let prod_client = producer.auth_server_handle().http_client();
+
+    let (mut follower_nodes, _) = TestNodeBuilder::new()
+        .with_genesis_max_tx_payload_bytes(128)
+        .build()
+        .await?;
+    let follower = follower_nodes.pop().unwrap();
+
+    let genesis = canonical_snapshot(&producer)?;
+    assert_eq!(genesis.hash, canonical_snapshot(&follower)?.hash);
+
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
-        + 3600;
+        .as_secs();
 
-    let future_block = assemble_l2_block_v2(
-        &node,
-        AssembleL2BlockV2Params {
-            parent_hash: before.hash,
-            transactions: vec![],
-            timestamp: Some(future_timestamp),
-        },
-    )
-    .await?;
-    assert_eq!(
-        future_block.transactions.len(),
-        1,
-        "precondition: block must be non-empty so InsertExecutedBlock is emitted"
+    // Build Block 1 (normal empty block) on `producer`.
+    let safe_b1 = SafeL2Data {
+        number: 1,
+        gas_limit: 30_000_000,
+        base_fee_per_gas: Some(1_000_000),
+        timestamp: genesis.number + 1,
+        transactions: vec![],
+        parent_hash: Some(genesis.hash),
+    };
+    let h1: MorphHeader = prod_client
+        .request("engine_newSafeL2Block", (safe_b1,))
+        .await?;
+    let b1_hash = h1.hash_slow();
+    let sealed_b1 = SealedBlock::seal_slow(
+        producer
+            .inner
+            .provider
+            .block_by_number(1)?
+            .expect("block 1 in producer"),
     );
 
-    // Give the async engine tree task ample time to process InsertExecutedBlock;
-    // `on_inserted_executed_block` must reject the future-timestamp header.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert_eq!(
-        node.inner.provider.pending_block_num_hash()?,
-        None,
-        "consensus-invalid future block must not be pre-inserted into tree_state"
+    // Build Block 2 on `producer` requiring `Safe` exemptions on every axis:
+    // - future timestamp (`now + 180`),
+    // - 2x gas_limit jump (`60_000_000`, > 1/1024 bound),
+    // - base_fee > MORPH_MAXIMUM_BASE_FEE (`15 Gwei`),
+    // - 256-byte L2 calldata (`> 128`-byte genesis DA payload limit).
+    let oversized_tx = MorphTxBuilder::new(wallet.chain_id, wallet.inner.clone(), 0)
+        .with_v1_eth_fee()
+        .with_to(Address::with_last_byte(0x42))
+        .with_data(vec![0xcd; 256])
+        .with_fees(25_000_000_000, 1_000_000_000)
+        .with_gas_limit(100_000)
+        .build_signed()?;
+    let safe_b2 = SafeL2Data {
+        number: 2,
+        gas_limit: 60_000_000,
+        base_fee_per_gas: Some(15_000_000_000),
+        timestamp: now + 180,
+        transactions: vec![oversized_tx],
+        parent_hash: Some(b1_hash),
+    };
+    let h2: MorphHeader = prod_client
+        .request("engine_newSafeL2Block", (safe_b2,))
+        .await?;
+    let b2_hash = h2.hash_slow();
+    let sealed_b2 = SealedBlock::seal_slow(
+        producer
+            .inner
+            .provider
+            .block_by_number(2)?
+            .expect("block 2 in producer"),
     );
 
-    // Importing it must fail consensus validation rather than hitting AlreadySeen.
-    let err = import_l2_block(&node, future_block)
-        .await
-        .expect_err("future-timestamp block must be rejected on import")
-        .to_string();
+    // 1. Submit Block 2 (`Safe`) to `follower` BEFORE Block 1 so `follower` buffers it via
+    //    `convert_payload_to_block` -> `self.state.buffer` (`Syncing`).
+    let follower_engine = &follower.inner.add_ons_handle.beacon_engine_handle;
+    let b2_safe_payload =
+        MorphPayloadTypes::block_to_payload(sealed_b2, None).with_safe_validation();
+    let b2_buffered_status = follower_engine.new_payload(b2_safe_payload).await?;
     assert!(
-        err.to_lowercase().contains("future"),
-        "expected future-timestamp consensus rejection, got: {err}"
+        b2_buffered_status.is_syncing(),
+        "disconnected Safe block 2 must buffer as Syncing: {b2_buffered_status:?}"
     );
-    assert_eq!(
-        canonical_snapshot(&node)?,
-        before,
-        "canonical state must remain unchanged after rejecting future block"
+
+    // 2. Now submit Block 1 (`Full`) to `follower`: `try_connect_buffered_blocks` immediately
+    //    validates buffered Block 2 through `MorphTreeEngineValidator::validate_block`.
+    let b1_payload = MorphPayloadTypes::block_to_payload(sealed_b1, None);
+    let b1_status = follower_engine.new_payload(b1_payload).await?;
+    assert!(
+        b1_status.is_valid(),
+        "connecting parent block 1 must succeed: {b1_status:?}"
     );
+
+    // 3. Forkchoice update to Block 2 must succeed (`Valid`), proving buffered Block 2
+    //    kept its `Safe` exemptions during `validate_block` and did not poison `invalid_headers`.
+    let fcu = follower_engine
+        .fork_choice_updated(
+            ForkchoiceState {
+                head_block_hash: b2_hash,
+                safe_block_hash: b2_hash,
+                finalized_block_hash: alloy_primitives::B256::ZERO,
+            },
+            None,
+        )
+        .await?;
+    assert!(
+        fcu.is_valid(),
+        "FCU to connected Safe block 2 must be Valid (not LinksToRejectedPayload): {fcu:?}"
+    );
+    assert_eq!(canonical_snapshot(&follower)?.hash, b2_hash);
 
     Ok(())
 }

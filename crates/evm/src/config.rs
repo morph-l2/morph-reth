@@ -1,4 +1,6 @@
-use crate::{MorphBlockAssembler, MorphEvmConfig, MorphEvmError, MorphNextBlockEnvAttributes};
+#[cfg(feature = "std")]
+use crate::MorphBlockAssembler;
+use crate::{MorphEvmConfig, MorphEvmError, MorphNextBlockEnvAttributes};
 use alloy_consensus::BlockHeader;
 use alloy_primitives::{B256, U256};
 use morph_chainspec::hardfork::MorphHardforks;
@@ -16,12 +18,15 @@ impl ConfigureEvm for MorphEvmConfig {
     type Error = MorphEvmError;
     type NextBlockEnvCtx = MorphNextBlockEnvAttributes;
     type BlockExecutorFactory = Self;
+    #[cfg(feature = "std")]
     type BlockAssembler = MorphBlockAssembler;
 
+    #[cfg(feature = "std")]
     fn block_executor_factory(&self) -> &Self::BlockExecutorFactory {
         self
     }
 
+    #[cfg(feature = "std")]
     fn block_assembler(&self) -> &Self::BlockAssembler {
         &self.block_assembler
     }

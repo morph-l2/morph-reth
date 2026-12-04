@@ -767,13 +767,24 @@ where
         // Compute the new L1/EVM validation state outside the write lock, then publish
         // `self.inner` and `self.block_info.head` together under the write lock so a
         // concurrent `current_validation_state` fallback cannot race and downgrade
-        // `self.inner` to an older block.
+        // `self.inner` or `self.block_info.head` to an older block.
         let refreshed = validation_state_for_header(
             self.client(),
             self.inner.evm_config(),
             new_tip_block.header(),
         );
         let mut guard = self.block_info.head.write();
+        if guard
+            .as_ref()
+            .is_some_and(|current| current.number > new_tip_block.number())
+            && self.client().chain_info().is_ok_and(|tip| {
+                !tip.best_hash.is_zero()
+                    && tip.best_hash != new_tip_block.hash()
+                    && tip.best_number > new_tip_block.number()
+            })
+        {
+            return;
+        }
         self.inner.on_new_head_block(new_tip_block);
         match refreshed {
             Ok(state) => *guard = Some(state.head),
@@ -1174,6 +1185,21 @@ mod tests {
             "expected stale validation head to auto-refresh, got {outcome:?}"
         );
         assert_eq!(validator.block_info().number(), 50);
+
+        // A delayed `on_new_head_block` notification for an older superseded block must not
+        // downgrade `block_info` or `self.inner` back below the canonical tip.
+        let stale_block = SealedBlock::seal_slow(morph_primitives::Block::new(
+            head_at(2, 0, 100_000),
+            Default::default(),
+        ));
+        validator.on_new_head_block(&stale_block);
+        assert_eq!(validator.block_info().number(), 50);
+        let tx2 = pooled_morph_tx(2, 0, 200_000, 100, U256::ZERO, U256::ZERO);
+        assert!(
+            validator
+                .validate_one(TransactionOrigin::Local, tx2)
+                .is_valid()
+        );
     }
 
     #[test]

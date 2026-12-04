@@ -557,6 +557,7 @@ impl MdbxProofsStorage {
         &self,
         tx: &(impl DbTxMut + DbTx),
         cutoff_items: Vec<(T::Key, u64)>,
+        is_deleted: impl Fn(&Option<V>) -> bool,
     ) -> MorphProofsStorageResult<u64>
     where
         T: Table<Value = VersionedValue<V>> + DupSort<SubKey = u64>,
@@ -575,10 +576,10 @@ impl MdbxProofsStorage {
             loop {
                 if entry.block_number >= survivor_block {
                     // Reached the survivor version (or newer). Stop deleting for this key.
-                    // If the survivor is a tombstone (None), delete it too — with all older
-                    // history already gone, a tombstone at the new earliest is redundant
+                    // If the survivor marks a deletion, delete it too — with all older
+                    // history already gone, a deletion marker at the new earliest is redundant
                     // (it implies "does not exist").
-                    if entry.block_number == survivor_block && entry.value.0.is_none() {
+                    if entry.block_number == survivor_block && is_deleted(&entry.value.0) {
                         cur.delete_current()?;
                         deleted_count += 1;
                     }
@@ -1125,20 +1126,31 @@ impl MorphProofsStore for MdbxProofsStorage {
             };
 
             // 1. Execute Sparse Deletions and track actual deleted rows
-            let acc_deleted =
-                self.prune_history_preceding::<AccountTrieHistory, _>(tx, plan.acc_survivors)?;
+            let acc_deleted = self.prune_history_preceding::<AccountTrieHistory, _>(
+                tx,
+                plan.acc_survivors,
+                Option::is_none,
+            )?;
 
-            let st_deleted =
-                self.prune_history_preceding::<StorageTrieHistory, _>(tx, plan.storage_survivors)?;
+            let st_deleted = self.prune_history_preceding::<StorageTrieHistory, _>(
+                tx,
+                plan.storage_survivors,
+                Option::is_none,
+            )?;
 
             let ha_deleted = self.prune_history_preceding::<HashedAccountHistory, _>(
                 tx,
                 plan.hashed_acc_survivors,
+                Option::is_none,
             )?;
 
+            // A cleared slot is persisted as `Some(StorageValue(U256::ZERO))`, and every reader
+            // treats zero as absent. Without this, a slot cleared and never rewritten would keep
+            // its zero row forever, growing the store and the cursor scans past it.
             let hs_deleted = self.prune_history_preceding::<HashedStorageHistory, _>(
                 tx,
                 plan.hashed_storage_survivors,
+                |value| value.as_ref().is_none_or(|value| value.0.is_zero()),
             )?;
 
             let counts = WriteCounts {
@@ -4542,5 +4554,63 @@ mod tests {
             .expect("latest exists");
         assert_eq!(latest.1.number(), b3.block.number);
         assert_eq!(*latest.1.hash(), b3.block.hash);
+    }
+
+    #[test]
+    fn prune_reclaims_cleared_storage_slot() {
+        let dir = TempDir::new().unwrap();
+        let store = MdbxProofsStorage::new(dir.path()).expect("env");
+        let b0_hash = B256::repeat_byte(0x00);
+        store.set_earliest_block_number(0, b0_hash).unwrap();
+
+        let addr = B256::repeat_byte(0xAA);
+        let slot = B256::repeat_byte(0x11);
+        let key = HashedStorageKey::new(addr, slot);
+        let b1 = BlockWithParent::new(b0_hash, NumHash::new(1, B256::repeat_byte(0x01)));
+        let b2 = BlockWithParent::new(b1.block.hash, NumHash::new(2, B256::repeat_byte(0x02)));
+
+        // Block 1 sets the slot, block 2 clears it again.
+        for (block, value) in [(b1, U256::from(42)), (b2, U256::ZERO)] {
+            let mut storage = HashedStorage::default();
+            storage.storage.insert(slot, value);
+            let mut post_state = HashedPostState::default();
+            post_state.storages.insert(addr, storage);
+            store
+                .store_trie_updates(
+                    block,
+                    BlockStateDiff {
+                        sorted_trie_updates: TrieUpdatesSorted::default(),
+                        sorted_post_state: post_state.into_sorted(),
+                    },
+                )
+                .unwrap();
+        }
+
+        // Readers treat the stored zero as absent.
+        assert_eq!(
+            store
+                .storage_hashed_cursor(addr, 1)
+                .unwrap()
+                .seek(slot)
+                .unwrap(),
+            Some((slot, U256::from(42)))
+        );
+        assert_eq!(
+            store
+                .storage_hashed_cursor(addr, 2)
+                .unwrap()
+                .seek(slot)
+                .unwrap(),
+            None
+        );
+
+        // Pruning through block 2 must drop the zero survivor too, not keep it forever.
+        store.prune_earliest_state(b2).unwrap();
+        let tx = store.env.tx().unwrap();
+        let mut cursor = tx.new_cursor::<HashedStorageHistory>().unwrap();
+        assert!(
+            cursor.seek_by_key_subkey(key, 0).unwrap().is_none(),
+            "a cleared slot must not survive pruning"
+        );
     }
 }

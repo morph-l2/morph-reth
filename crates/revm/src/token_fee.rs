@@ -106,6 +106,37 @@ impl TokenRegistryEntry {
         read_registry_entry(read, token_id)
     }
 
+    /// Load only the live `(token_address, balance_slot)` routing target for `token_id`
+    /// without checking `is_active` or reloading `price_ratio` / `scale`.
+    ///
+    /// Used during post-execution unused-gas reimbursement (`refundGas` in `morph-geth`):
+    /// if the main transaction frame updated `L2TokenRegistry` (`tokenAddress` or
+    /// `balanceSlot`), reimbursement routes to the live target while keeping the
+    /// deduction-time `price_ratio` and `scale` (returning `Ok(None)` when `tokenAddress == 0`).
+    pub fn load_transfer_target_with<E>(
+        mut read: impl FnMut(Address, U256) -> Result<U256, E>,
+        token_id: u16,
+    ) -> Result<Option<(Address, Option<U256>)>, E> {
+        let mut token_id_bytes = [0u8; 32];
+        token_id_bytes[30..32].copy_from_slice(&token_id.to_be_bytes());
+        let base = compute_mapping_slot(TOKEN_REGISTRY_SLOT, &token_id_bytes);
+
+        let slot_0 = read(L2_TOKEN_REGISTRY_ADDRESS, base)?;
+        let token_address = Address::from_word(slot_0.into());
+        if token_address == Address::default() {
+            return Ok(None);
+        }
+
+        let balance_slot_raw = read(L2_TOKEN_REGISTRY_ADDRESS, base + U256::from(1))?;
+        let balance_slot = if !balance_slot_raw.is_zero() {
+            Some(balance_slot_raw.saturating_sub(U256::from(1)))
+        } else {
+            None
+        };
+
+        Ok(Some((token_address, balance_slot)))
+    }
+
     /// Reject registry entries that cannot produce a valid token-denominated fee.
     pub fn ensure_usable(self, token_id: u16) -> Result<Self, MorphInvalidTransaction> {
         if !self.is_active {

@@ -7,11 +7,12 @@ use jsonrpsee::{
     types::{ErrorCode, ErrorObjectOwned},
 };
 use morph_reference_index::{
-    CanonicalTip, ReferenceIndexError, ReferenceIndexHandle, ReferenceIndexPhase,
-    ReferenceIndexProgress, ReferenceQuery, ReferenceTransactionResult,
+    CanonicalTip, ReferenceIndexError, ReferenceIndexHandle, ReferenceIndexPhase, ReferenceQuery,
+    ReferenceTransactionResult,
 };
 use reth_storage_api::{BlockNumReader, HeaderProvider};
 use std::time::Duration;
+use tokio::time::Instant;
 use tracing;
 
 const TARGET: &str = "morph::reference_index_rpc";
@@ -22,15 +23,34 @@ const TARGET: &str = "morph::reference_index_rpc";
 /// this budget and return real data instead of forcing the client to retry.
 const INDEX_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// Maximum block lag for which the RPC handler waits asynchronously for the
-/// reference index to catch up. When the durable cursor lags further behind the
-/// canonical tip (for example during large historical backfill), the handler
-/// fails fast with `IndexBehind` instead of holding an async waiter open.
+/// Poll cadence while waiting for the index cursor to reach the canonical tip.
+const INDEX_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Maximum block lag for which a handler waits for the reference index to catch
+/// up. A larger lag (a node catching up after downtime, or a deep historical
+/// backfill) will not resolve within `INDEX_WAIT_TIMEOUT`, so the handler fails
+/// fast instead of spending its whole budget on every request.
 const MAX_STEADY_STATE_LAG: u64 = 2;
 
-fn should_fail_fast(progress: ReferenceIndexProgress, canonical_tip_number: u64) -> bool {
+fn next_poll_delay(now: Instant, deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(now);
+    (!remaining.is_zero()).then(|| INDEX_WAIT_POLL_INTERVAL.min(remaining))
+}
+
+/// Whether waiting cannot help.
+///
+/// Waiting only pays off for the steady-state per-block lag: the phase
+/// oscillates `Live <-> Backfill` for the newest block and the cursor catches up
+/// within milliseconds. Rapid-sync `Deferred` (indexing intentionally paused),
+/// the one-time `PreJade` activation boundary, `Repairing`, and any lag beyond
+/// steady state all move on a much coarser timescale.
+fn should_fail_fast(
+    phase: ReferenceIndexPhase,
+    indexed_to: Option<u64>,
+    canonical_tip_number: u64,
+) -> bool {
     if matches!(
-        progress.phase,
+        phase,
         ReferenceIndexPhase::Deferred
             | ReferenceIndexPhase::PreJade
             | ReferenceIndexPhase::Repairing
@@ -38,7 +58,7 @@ fn should_fail_fast(progress: ReferenceIndexProgress, canonical_tip_number: u64)
         return true;
     }
 
-    if let Some(indexed_to) = progress.indexed_to
+    if let Some(indexed_to) = indexed_to
         && canonical_tip_number.saturating_sub(indexed_to) > MAX_STEADY_STATE_LAG
     {
         return true;
@@ -47,10 +67,17 @@ fn should_fail_fast(progress: ReferenceIndexProgress, canonical_tip_number: u64)
     false
 }
 
+/// Outcome of one synchronous query attempt, run on the blocking pool.
 enum QueryAttempt {
+    /// The response is final.
     Ready(Vec<ReferenceTransactionResult>),
+    /// The canonical tip moved while the query was bracketed; try again.
     TipChanged,
-    Behind { tip_number: u64 },
+    /// The index cursor has not reached the canonical tip yet.
+    Behind {
+        tip_number: u64,
+        indexed_to: Option<u64>,
+    },
 }
 
 fn query_once<Provider>(
@@ -80,29 +107,33 @@ where
     // to retry) — before Jade there is nothing to wait for.
     if ctx.reference_index.is_pre_jade(canonical_tip.timestamp) {
         let after = ctx.provider.chain_info()?;
-        if after == before {
-            return Ok(QueryAttempt::Ready(Vec::new()));
-        }
-        // The pre-Jade snapshot changed while it was bracketed. Do not
-        // query the index with the stale tip: rebuild a fresh canonical
-        // snapshot on the next iteration.
-        return Ok(QueryAttempt::TipChanged);
+        return Ok(if after == before {
+            QueryAttempt::Ready(Vec::new())
+        } else {
+            // The pre-Jade snapshot changed while it was bracketed. Do not
+            // query the index with the stale tip: rebuild a fresh canonical
+            // snapshot on the next iteration.
+            QueryAttempt::TipChanged
+        });
     }
 
     match ctx.reference_index.query_at(query, canonical_tip) {
         Ok(result) => {
             let after = ctx.provider.chain_info()?;
-            if after == before {
-                Ok(QueryAttempt::Ready(result))
+            Ok(if after == before {
+                QueryAttempt::Ready(result)
             } else {
                 // The tip advanced while we read; this snapshot no longer
                 // matches a stable head. Retry against the new tip while the
                 // wait budget allows, otherwise report behind.
-                Ok(QueryAttempt::TipChanged)
-            }
+                QueryAttempt::TipChanged
+            })
         }
         Err(ReferenceIndexError::IndexBehind) => Ok(QueryAttempt::Behind {
             tip_number: canonical_tip.number,
+            // Read in the same blocking context as the query; the handler only
+            // needs it to tell a steady-state lag from one worth failing fast.
+            indexed_to: ctx.reference_index.indexed_to()?,
         }),
         Err(other) => Err(other),
     }
@@ -220,22 +251,16 @@ where
 
         // The index runtime is asynchronous (PR #141 decoupled it from block
         // execution), so for a few milliseconds after a new block becomes the
-        // canonical tip the durable cursor still lags it. Run each synchronous
-        // provider + MDBX read on Tokio's blocking pool, and park asynchronously
-        // on the runtime's `watch` progress channel when waiting for steady-state
-        // catch-up — holding zero OS blocking threads and opening zero MDBX read
-        // transactions while waiting.
-        let deadline = tokio::time::Instant::now() + INDEX_WAIT_TIMEOUT;
+        // canonical tip the durable cursor still lags it. Rather than returning
+        // `IndexBehind` immediately — forcing the client into a retry loop —
+        // wait a bounded amount for the runtime to catch up. The read itself is
+        // synchronous MDBX/provider work and runs on the blocking pool; the wait
+        // between attempts is an async sleep, so a pending request holds no
+        // blocking thread. Every wait is bounded by `INDEX_WAIT_TIMEOUT`.
+        let deadline = Instant::now() + INDEX_WAIT_TIMEOUT;
         let mut wait = RpcWaitGuard::new(self);
-        let mut progress_rx = self.ctx.reference_index.subscribe_progress();
-        let mut watch_closed = false;
 
         loop {
-            // Mark the latest published progress as seen BEFORE running the
-            // blocking read attempt so any commit/phase change occurring while
-            // `query_once` executes immediately wakes `progress_rx.changed()`.
-            let _ = *progress_rx.borrow_and_update();
-
             let ctx = self.ctx.clone();
             let attempt = tokio::task::spawn_blocking(move || query_once(&ctx, query))
                 .await
@@ -248,68 +273,23 @@ where
 
             match attempt {
                 QueryAttempt::Ready(results) => return Ok(results),
-                QueryAttempt::TipChanged => {
-                    if tokio::time::Instant::now() >= deadline {
-                        wait.begin_wait();
-                        wait.mark_timed_out();
+                QueryAttempt::TipChanged => {}
+                QueryAttempt::Behind {
+                    tip_number,
+                    indexed_to,
+                } => {
+                    if should_fail_fast(self.ctx.reference_index.phase(), indexed_to, tip_number) {
                         return Err(to_rpc_error(ReferenceIndexError::IndexBehind));
-                    }
-                    wait.begin_wait();
-                    tokio::task::yield_now().await;
-                }
-                QueryAttempt::Behind { tip_number } => {
-                    let progress = self.ctx.reference_index.progress();
-                    if progress.unavailable {
-                        return Err(to_rpc_error(ReferenceIndexError::IndexUnavailable));
-                    }
-                    if should_fail_fast(progress, tip_number) || watch_closed {
-                        return Err(to_rpc_error(ReferenceIndexError::IndexBehind));
-                    }
-
-                    wait.begin_wait();
-                    loop {
-                        match tokio::time::timeout_at(deadline, progress_rx.changed()).await {
-                            Ok(Ok(())) => {
-                                let updated = self.ctx.reference_index.progress();
-                                if updated.unavailable {
-                                    return Err(to_rpc_error(
-                                        ReferenceIndexError::IndexUnavailable,
-                                    ));
-                                }
-                                if matches!(
-                                    updated.phase,
-                                    ReferenceIndexPhase::Deferred | ReferenceIndexPhase::Repairing
-                                ) || updated.indexed_to.is_some_and(|cur| {
-                                    tip_number.saturating_sub(cur) > MAX_STEADY_STATE_LAG
-                                }) {
-                                    return Err(to_rpc_error(ReferenceIndexError::IndexBehind));
-                                }
-                                // Entering `Backfill` notifies before the batch commits; if
-                                // the durable cursor is still strictly below `tip_number`,
-                                // keep waiting for the actual commit instead of opening a
-                                // doomed MDBX read transaction.
-                                if updated.phase == ReferenceIndexPhase::Backfill
-                                    && updated.indexed_to.is_some_and(|cur| cur < tip_number)
-                                {
-                                    continue;
-                                }
-                                break;
-                            }
-                            Ok(Err(_closed)) => {
-                                // Runtime shut down (watch sender dropped): perform one
-                                // final recheck in case a terminal commit or `Unavailable`
-                                // transition happened immediately before shutdown, then exit.
-                                watch_closed = true;
-                                break;
-                            }
-                            Err(_elapsed) => {
-                                wait.mark_timed_out();
-                                return Err(to_rpc_error(ReferenceIndexError::IndexBehind));
-                            }
-                        }
                     }
                 }
             }
+
+            wait.begin_wait();
+            let Some(delay) = next_poll_delay(Instant::now(), deadline) else {
+                wait.mark_timed_out();
+                return Err(to_rpc_error(ReferenceIndexError::IndexBehind));
+            };
+            tokio::time::sleep(delay).await;
         }
     }
 }
@@ -476,11 +456,19 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct ChainInfoGate {
+        call: usize,
+        calls: AtomicUsize,
+        reached: Arc<Barrier>,
+        released: Arc<Barrier>,
+    }
+
     #[derive(Clone, Debug)]
     struct TestProvider {
         chain_info: Arc<Mutex<VecDeque<ChainInfo>>>,
         headers: Arc<BTreeMap<B256, MorphHeader>>,
-        chain_info_calls: Arc<AtomicUsize>,
+        gate: Option<Arc<ChainInfoGate>>,
     }
 
     impl TestProvider {
@@ -491,16 +479,30 @@ mod tests {
             Self {
                 chain_info: Arc::new(Mutex::new(chain_info.into_iter().collect())),
                 headers: Arc::new(headers),
-                chain_info_calls: Arc::new(AtomicUsize::new(0)),
+                gate: None,
             }
         }
 
-        fn chain_info_calls(&self) -> usize {
-            self.chain_info_calls.load(Ordering::Acquire)
+        fn gate_chain_info_call(mut self, call: usize) -> (Self, Arc<Barrier>, Arc<Barrier>) {
+            let reached = Arc::new(Barrier::new(2));
+            let released = Arc::new(Barrier::new(2));
+            self.gate = Some(Arc::new(ChainInfoGate {
+                call,
+                calls: AtomicUsize::new(0),
+                reached: reached.clone(),
+                released: released.clone(),
+            }));
+            (self, reached, released)
         }
 
         fn info(&self) -> ChainInfo {
-            self.chain_info_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(gate) = &self.gate {
+                let call = gate.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if call == gate.call {
+                    gate.reached.wait();
+                    gate.released.wait();
+                }
+            }
             let mut infos = self.chain_info.lock().unwrap();
             if infos.len() > 1 {
                 infos.pop_front().unwrap()
@@ -606,6 +608,7 @@ mod tests {
             block: CanonicalBlock {
                 number: 0,
                 hash,
+                parent_hash: B256::ZERO,
                 timestamp: block_timestamp,
                 transactions: Vec::new(),
             },
@@ -739,7 +742,7 @@ mod tests {
     #[tokio::test]
     async fn rapid_sync_deferred_fails_fast_without_burning_the_wait_budget() {
         // Rapid-sync `Deferred`: a post-Jade query must return `IndexBehind`
-        // promptly rather than waiting out the full `INDEX_WAIT_TIMEOUT`, since
+        // promptly rather than sleeping out the full `INDEX_WAIT_TIMEOUT`, since
         // the runtime will not catch up while indexing is intentionally paused.
         let dir = tempfile::tempdir().unwrap();
         let hash = B256::repeat_byte(0x11);
@@ -747,6 +750,7 @@ mod tests {
             block: CanonicalBlock {
                 number: 0,
                 hash,
+                parent_hash: B256::ZERO,
                 timestamp: 100,
                 transactions: Vec::new(),
             },
@@ -763,90 +767,150 @@ mod tests {
             }],
             BTreeMap::from([(hash, header(0, 100))]),
         );
-        let outcomes = Arc::new(Mutex::new(Vec::new()));
-        let observed = outcomes.clone();
-        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider.clone()))
-            .with_wait_observer(move |timed_out| {
-                observed.lock().unwrap().push(timed_out);
-            });
+        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider));
 
-        let started = std::time::Instant::now();
         let error = handler
             .get_transaction_hashes_by_reference(args())
             .await
             .unwrap_err();
-        drop(runtime);
 
         assert_eq!(error.message(), "reference index is behind");
-        assert!(started.elapsed() < Duration::from_millis(100));
-        assert!(outcomes.lock().unwrap().is_empty());
-        assert_eq!(provider.chain_info_calls(), 1);
+    }
+
+    #[test]
+    fn poll_delay_never_exceeds_the_remaining_budget() {
+        let now = Instant::now();
+
+        assert_eq!(next_poll_delay(now, now), None);
+        assert_eq!(
+            next_poll_delay(now, now + Duration::from_millis(2)),
+            Some(Duration::from_millis(2))
+        );
+        assert_eq!(
+            next_poll_delay(now, now + Duration::from_millis(10)),
+            Some(INDEX_WAIT_POLL_INTERVAL)
+        );
     }
 
     #[test]
     fn should_fail_fast_classifies_phases_and_steady_state_lag() {
-        let progress = |phase, indexed_to| ReferenceIndexProgress {
-            phase,
-            indexed_to,
-            unavailable: phase == ReferenceIndexPhase::Unavailable,
-        };
-
         assert!(should_fail_fast(
-            progress(ReferenceIndexPhase::Deferred, Some(10)),
+            ReferenceIndexPhase::Deferred,
+            Some(10),
             10
         ));
+        assert!(should_fail_fast(ReferenceIndexPhase::PreJade, None, 10));
         assert!(should_fail_fast(
-            progress(ReferenceIndexPhase::PreJade, None),
-            10
-        ));
-        assert!(should_fail_fast(
-            progress(ReferenceIndexPhase::Repairing, Some(10)),
+            ReferenceIndexPhase::Repairing,
+            Some(10),
             10
         ));
 
         // Steady-state lag <= MAX_STEADY_STATE_LAG (2) is allowed to wait.
+        assert!(!should_fail_fast(ReferenceIndexPhase::Live, Some(10), 11));
         assert!(!should_fail_fast(
-            progress(ReferenceIndexPhase::Live, Some(10)),
-            11
-        ));
-        assert!(!should_fail_fast(
-            progress(ReferenceIndexPhase::Backfill, Some(10)),
+            ReferenceIndexPhase::Backfill,
+            Some(10),
             12
         ));
-        assert!(!should_fail_fast(
-            progress(ReferenceIndexPhase::Backfill, None),
-            1
-        ));
+        assert!(!should_fail_fast(ReferenceIndexPhase::Backfill, None, 1));
 
         // Lag > MAX_STEADY_STATE_LAG (2) fails fast.
         assert!(should_fail_fast(
-            progress(ReferenceIndexPhase::Backfill, Some(10)),
-            13
-        ));
-        assert!(should_fail_fast(
-            progress(ReferenceIndexPhase::Live, Some(10)),
+            ReferenceIndexPhase::Backfill,
+            Some(10),
             13
         ));
     }
 
     #[tokio::test]
-    async fn live_lag_wait_eventually_returns_behind_without_polling() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn lag_beyond_steady_state_fails_fast_without_waiting() {
         let indexed_hash = B256::repeat_byte(0x11);
         let head_hash = B256::repeat_byte(0x22);
-        let chain = TestChain {
-            block: CanonicalBlock {
-                number: 0,
-                hash: indexed_hash,
-                timestamp: 100,
-                transactions: Vec::new(),
-            },
-        };
-        let config = ReferenceIndexConfig::new(dir.path(), 2818, B256::ZERO, 0);
-        // Keep `runtime` alive so the watch sender stays open and the wait hits the deadline.
-        let (mut runtime, handle) = ReferenceIndexRuntime::new(config, chain);
-        runtime.synchronize_once(false).unwrap();
+        let (_dir, handle) = synced_handle(0, 100, indexed_hash);
+        // The canonical head is three blocks above the durable cursor: a node
+        // catching up, not the per-block steady-state lag.
+        let provider = TestProvider::new(
+            [ChainInfo {
+                best_hash: head_hash,
+                best_number: 3,
+            }],
+            BTreeMap::from([(head_hash, header(3, 103))]),
+        );
+        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider));
 
+        let started = Instant::now();
+        let error = handler
+            .get_transaction_hashes_by_reference(args())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.message(), "reference index is behind");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "a lag beyond steady state must not burn the wait budget: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn lag_of_two_is_waited_out_until_the_index_catches_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let indexed_hash = B256::repeat_byte(0x11);
+        let mid_hash = B256::repeat_byte(0x22);
+        let head_hash = B256::repeat_byte(0x33);
+        let chain = GrowingTestChain::new(CanonicalBlock {
+            number: 0,
+            hash: indexed_hash,
+            parent_hash: B256::ZERO,
+            timestamp: 100,
+            transactions: Vec::new(),
+        });
+        let config = ReferenceIndexConfig::new(dir.path(), 2818, B256::ZERO, 0);
+        let (mut runtime, handle) = ReferenceIndexRuntime::new(config, chain.clone());
+        runtime.synchronize_once(false).unwrap();
+        chain.push(CanonicalBlock {
+            number: 1,
+            hash: mid_hash,
+            parent_hash: indexed_hash,
+            timestamp: 101,
+            transactions: Vec::new(),
+        });
+        chain.push(CanonicalBlock {
+            number: 2,
+            hash: head_hash,
+            parent_hash: mid_hash,
+            timestamp: 102,
+            transactions: Vec::new(),
+        });
+
+        let provider = TestProvider::new(
+            [ChainInfo {
+                best_hash: head_hash,
+                best_number: 2,
+            }],
+            BTreeMap::from([(head_hash, header(2, 102))]),
+        );
+        let catch_up = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            runtime.synchronize_once(false).unwrap();
+        });
+        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider));
+
+        let result = handler.get_transaction_hashes_by_reference(args()).await;
+        catch_up.join().unwrap();
+
+        assert!(
+            result.is_ok(),
+            "a lag of two is steady state and must be waited out: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_lag_wait_eventually_returns_behind() {
+        let indexed_hash = B256::repeat_byte(0x11);
+        let head_hash = B256::repeat_byte(0x22);
+        let (_dir, handle) = synced_handle(0, 100, indexed_hash);
         let provider = TestProvider::new(
             [ChainInfo {
                 best_hash: head_hash,
@@ -854,23 +918,14 @@ mod tests {
             }],
             BTreeMap::from([(head_hash, header(1, 101))]),
         );
-        let outcomes = Arc::new(Mutex::new(Vec::new()));
-        let observed = outcomes.clone();
-        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider.clone()))
-            .with_wait_observer(move |timed_out| {
-                observed.lock().unwrap().push(timed_out);
-            });
+        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider));
 
         let error = handler
             .get_transaction_hashes_by_reference(args())
             .await
             .unwrap_err();
-        drop(runtime);
 
         assert_eq!(error.message(), "reference index is behind");
-        assert_eq!(*outcomes.lock().unwrap(), [true]);
-        // Only the initial read occurred; no polling reads during the 300ms wait.
-        assert_eq!(provider.chain_info_calls(), 1);
     }
 
     #[tokio::test]
@@ -881,6 +936,7 @@ mod tests {
         let chain = GrowingTestChain::new(CanonicalBlock {
             number: 0,
             hash: indexed_hash,
+            parent_hash: B256::ZERO,
             timestamp: 100,
             transactions: Vec::new(),
         });
@@ -890,6 +946,7 @@ mod tests {
         chain.push(CanonicalBlock {
             number: 1,
             hash: head_hash,
+            parent_hash: indexed_hash,
             timestamp: 101,
             transactions: Vec::new(),
         });
@@ -901,321 +958,21 @@ mod tests {
             }],
             BTreeMap::from([(head_hash, header(1, 101))]),
         );
-        let catch_up = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            tokio::task::spawn_blocking(move || {
-                runtime.synchronize_once(false).unwrap();
-                runtime
-            })
-            .await
-            .unwrap()
-        });
-        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider.clone()));
-
-        let results = handler
-            .get_transaction_hashes_by_reference(args())
-            .await
-            .unwrap();
-        let _runtime = catch_up.await.unwrap();
-
-        assert!(results.is_empty());
-        // Attempt 1 (`before`) + Attempt 2 (`before` + `after`) = 3 calls; zero polling.
-        assert_eq!(provider.chain_info_calls(), 3);
-    }
-
-    #[tokio::test]
-    async fn steady_state_lag_of_two_waits_and_succeeds_without_polling() {
-        let dir = tempfile::tempdir().unwrap();
-        let hash0 = B256::repeat_byte(0x10);
-        let hash1 = B256::repeat_byte(0x11);
-        let hash2 = B256::repeat_byte(0x12);
-        let chain = GrowingTestChain::new(CanonicalBlock {
-            number: 0,
-            hash: hash0,
-            timestamp: 100,
-            transactions: Vec::new(),
-        });
-        let config = ReferenceIndexConfig::new(dir.path(), 2818, B256::ZERO, 0);
-        let (mut runtime, handle) = ReferenceIndexRuntime::new(config, chain.clone());
-        runtime.synchronize_once(false).unwrap();
-        chain.push(CanonicalBlock {
-            number: 1,
-            hash: hash1,
-            timestamp: 101,
-            transactions: Vec::new(),
-        });
-        chain.push(CanonicalBlock {
-            number: 2,
-            hash: hash2,
-            timestamp: 102,
-            transactions: Vec::new(),
-        });
-
-        let provider = TestProvider::new(
-            [ChainInfo {
-                best_hash: hash2,
-                best_number: 2,
-            }],
-            BTreeMap::from([(hash2, header(2, 102))]),
-        );
-        let catch_up = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            tokio::task::spawn_blocking(move || {
-                runtime.synchronize_once(false).unwrap();
-                runtime
-            })
-            .await
-            .unwrap()
-        });
-        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider.clone()));
-
-        let results = handler
-            .get_transaction_hashes_by_reference(args())
-            .await
-            .unwrap();
-        let _runtime = catch_up.await.unwrap();
-
-        assert!(results.is_empty());
-        assert_eq!(provider.chain_info_calls(), 3);
-    }
-
-    #[tokio::test]
-    async fn backfill_lag_above_two_fails_fast_without_waiting() {
-        let dir = tempfile::tempdir().unwrap();
-        let hash0 = B256::repeat_byte(0x10);
-        let hash3 = B256::repeat_byte(0x13);
-        let chain = TestChain {
-            block: CanonicalBlock {
-                number: 0,
-                hash: hash0,
-                timestamp: 100,
-                transactions: Vec::new(),
-            },
-        };
-        let config = ReferenceIndexConfig::new(dir.path(), 2818, B256::ZERO, 0);
-        let (mut runtime, handle) = ReferenceIndexRuntime::new(config, chain);
-        runtime.synchronize_once(false).unwrap();
-
-        let provider = TestProvider::new(
-            [ChainInfo {
-                best_hash: hash3,
-                best_number: 3,
-            }],
-            BTreeMap::from([(hash3, header(3, 103))]),
-        );
-        let outcomes = Arc::new(Mutex::new(Vec::new()));
-        let observed = outcomes.clone();
-        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider.clone()))
-            .with_wait_observer(move |timed_out| {
-                observed.lock().unwrap().push(timed_out);
-            });
-
-        let started = std::time::Instant::now();
-        let error = handler
-            .get_transaction_hashes_by_reference(args())
-            .await
-            .unwrap_err();
-        drop(runtime);
-
-        assert_eq!(error.message(), "reference index is behind");
-        assert!(
-            started.elapsed() < Duration::from_millis(100),
-            "lag > 2 must fail fast without waiting"
-        );
-        assert!(outcomes.lock().unwrap().is_empty());
-        assert_eq!(provider.chain_info_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn repairing_phase_fails_fast_without_waiting() {
-        #[derive(Clone, Debug)]
-        struct PausingReorgChain {
-            blocks: Arc<Mutex<Vec<CanonicalBlock>>>,
-            pause_on_hash_of: Arc<Mutex<Option<u64>>>,
-            entered_repair: Arc<Barrier>,
-            release_repair: Arc<Barrier>,
-        }
-
-        impl CanonicalChain for PausingReorgChain {
-            fn head(&self) -> Result<CanonicalTip, ReferenceIndexError> {
-                let blocks = self.blocks.lock().unwrap();
-                let block = blocks.last().unwrap();
-                Ok(CanonicalTip {
-                    number: block.number,
-                    hash: block.hash,
-                    timestamp: block.timestamp,
-                })
-            }
-
-            fn canonical_hash(&self, number: u64) -> Result<Option<B256>, ReferenceIndexError> {
-                let should_pause = {
-                    let mut target = self.pause_on_hash_of.lock().unwrap();
-                    if *target == Some(number) {
-                        *target = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_pause {
-                    self.entered_repair.wait();
-                    self.release_repair.wait();
-                }
-                Ok(self
-                    .blocks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find_map(|block| (block.number == number).then_some(block.hash)))
-            }
-
-            fn block_timestamp(&self, number: u64) -> Result<Option<u64>, ReferenceIndexError> {
-                Ok(self
-                    .blocks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find_map(|block| (block.number == number).then_some(block.timestamp)))
-            }
-
-            fn finalized_block_number(&self) -> Result<Option<u64>, ReferenceIndexError> {
-                Ok(None)
-            }
-
-            fn canonical_blocks(
-                &self,
-                range: RangeInclusive<u64>,
-            ) -> Result<Vec<CanonicalBlock>, ReferenceIndexError> {
-                Ok(self
-                    .blocks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|block| range.contains(&block.number))
-                    .cloned()
-                    .collect())
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let entered_repair = Arc::new(Barrier::new(2));
-        let release_repair = Arc::new(Barrier::new(2));
-        let reorg_hash = B256::repeat_byte(0x99);
-        let chain = PausingReorgChain {
-            blocks: Arc::new(Mutex::new(vec![
-                CanonicalBlock {
-                    number: 0,
-                    hash: B256::repeat_byte(0x10),
-                    timestamp: 100,
-                    transactions: Vec::new(),
-                },
-                CanonicalBlock {
-                    number: 1,
-                    hash: B256::repeat_byte(0x11),
-                    timestamp: 101,
-                    transactions: Vec::new(),
-                },
-            ])),
-            pause_on_hash_of: Arc::new(Mutex::new(None)),
-            entered_repair: entered_repair.clone(),
-            release_repair: release_repair.clone(),
-        };
-        let config = ReferenceIndexConfig::new(dir.path(), 2818, B256::ZERO, 0);
-        let (mut runtime, handle) = ReferenceIndexRuntime::new(config, chain.clone());
-        runtime.synchronize_once(false).unwrap();
-
-        // Trigger a reorg on block 1 and pause inside `reconcile_cursor` after
-        // `ReferenceIndexPhase::Repairing` has been published.
-        chain.blocks.lock().unwrap()[1].hash = reorg_hash;
-        *chain.pause_on_hash_of.lock().unwrap() = Some(1);
-        let repair_thread = std::thread::spawn(move || {
+        let (provider, second_attempt, catch_up_complete) = provider.gate_chain_info_call(2);
+        let catch_up = std::thread::spawn(move || {
+            second_attempt.wait();
             runtime.synchronize_once(false).unwrap();
-            runtime
+            catch_up_complete.wait();
         });
-        entered_repair.wait();
-        assert_eq!(handle.phase(), ReferenceIndexPhase::Repairing);
+        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider));
 
-        let provider = TestProvider::new(
-            [ChainInfo {
-                best_hash: reorg_hash,
-                best_number: 1,
-            }],
-            BTreeMap::from([(reorg_hash, header(1, 101))]),
-        );
-        let outcomes = Arc::new(Mutex::new(Vec::new()));
-        let observed = outcomes.clone();
-        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider.clone()))
-            .with_wait_observer(move |timed_out| {
-                observed.lock().unwrap().push(timed_out);
-            });
-
-        let started = std::time::Instant::now();
-        let error = handler
+        let results = handler
             .get_transaction_hashes_by_reference(args())
             .await
-            .unwrap_err();
-        release_repair.wait();
-        let _runtime = repair_thread.join().unwrap();
+            .unwrap();
+        catch_up.join().unwrap();
 
-        assert_eq!(error.message(), "reference index is behind");
-        assert!(started.elapsed() < Duration::from_millis(100));
-        assert!(outcomes.lock().unwrap().is_empty());
-        assert_eq!(provider.chain_info_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn watch_sender_drop_wakes_waiter_and_exits_immediately() {
-        let dir = tempfile::tempdir().unwrap();
-        let indexed_hash = B256::repeat_byte(0x11);
-        let head_hash = B256::repeat_byte(0x22);
-        let chain = TestChain {
-            block: CanonicalBlock {
-                number: 0,
-                hash: indexed_hash,
-                timestamp: 100,
-                transactions: Vec::new(),
-            },
-        };
-        let config = ReferenceIndexConfig::new(dir.path(), 2818, B256::ZERO, 0);
-        let (mut runtime, handle) = ReferenceIndexRuntime::new(config, chain);
-        runtime.synchronize_once(false).unwrap();
-
-        let provider = TestProvider::new(
-            [ChainInfo {
-                best_hash: head_hash,
-                best_number: 1,
-            }],
-            BTreeMap::from([(head_hash, header(1, 101))]),
-        );
-        let outcomes = Arc::new(Mutex::new(Vec::new()));
-        let observed = outcomes.clone();
-        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider.clone()))
-            .with_wait_observer(move |timed_out| {
-                observed.lock().unwrap().push(timed_out);
-            });
-
-        // Drop the runtime while the RPC call is awaiting `progress_rx.changed()`.
-        let shutdown = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            drop(runtime);
-        });
-
-        let started = std::time::Instant::now();
-        let error = handler
-            .get_transaction_hashes_by_reference(args())
-            .await
-            .unwrap_err();
-        shutdown.await.unwrap();
-
-        assert_eq!(error.message(), "reference index is behind");
-        assert!(
-            started.elapsed() < Duration::from_millis(180),
-            "dropped watch sender must wake and exit before the 300ms timeout (elapsed {:?})",
-            started.elapsed()
-        );
-        assert_eq!(*outcomes.lock().unwrap(), [false]);
-        // Initial read + one final recheck after sender drop.
-        assert_eq!(provider.chain_info_calls(), 2);
+        assert!(results.is_empty());
     }
 
     #[tokio::test]
@@ -1226,6 +983,7 @@ mod tests {
         let chain = GrowingTestChain::new(CanonicalBlock {
             number: 0,
             hash: indexed_hash,
+            parent_hash: B256::ZERO,
             timestamp: 100,
             transactions: Vec::new(),
         });
@@ -1235,6 +993,7 @@ mod tests {
         chain.push(CanonicalBlock {
             number: 1,
             hash: head_hash,
+            parent_hash: indexed_hash,
             timestamp: 101,
             transactions: Vec::new(),
         });
@@ -1246,25 +1005,19 @@ mod tests {
             }],
             BTreeMap::from([(head_hash, header(1, 101))]),
         );
-        let catch_up = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            tokio::task::spawn_blocking(move || {
-                runtime.synchronize_once(false).unwrap();
-                runtime
-            })
-            .await
-            .unwrap()
+        let catch_up = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            runtime.synchronize_once(false).unwrap();
         });
-        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider.clone()));
+        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider));
 
         let result = handler.get_transaction_hashes_by_reference(args()).await;
-        let _runtime = catch_up.await.unwrap();
+        catch_up.join().unwrap();
 
         assert!(
             result.is_ok(),
             "a live query should wait for a 200ms index catch-up: {result:?}"
         );
-        assert_eq!(provider.chain_info_calls(), 3);
     }
 
     #[tokio::test]
@@ -1275,6 +1028,7 @@ mod tests {
         let chain = GrowingTestChain::new(CanonicalBlock {
             number: 0,
             hash: indexed_hash,
+            parent_hash: B256::ZERO,
             timestamp: 100,
             transactions: Vec::new(),
         });
@@ -1284,6 +1038,7 @@ mod tests {
         chain.push(CanonicalBlock {
             number: 1,
             hash: head_hash,
+            parent_hash: indexed_hash,
             timestamp: 101,
             transactions: Vec::new(),
         });
@@ -1295,34 +1050,30 @@ mod tests {
             }],
             BTreeMap::from([(head_hash, header(1, 101))]),
         );
-        let transition = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            tokio::task::spawn_blocking(move || {
-                runtime.synchronize_once(true).unwrap();
-                runtime
-            })
-            .await
-            .unwrap()
+        let (provider, second_attempt, transition_complete) = provider.gate_chain_info_call(2);
+        let transition = std::thread::spawn(move || {
+            second_attempt.wait();
+            runtime.synchronize_once(true).unwrap();
+            transition_complete.wait();
         });
         let phase = handle.clone();
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let observed_outcomes = outcomes.clone();
-        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider.clone()))
-            .with_wait_observer(move |timed_out| {
+        let handler = MorphRpcHandler::new(MorphRpc::new(handle, provider)).with_wait_observer(
+            move |timed_out| {
                 observed_outcomes.lock().unwrap().push(timed_out);
-            });
+            },
+        );
 
         let error = handler
             .get_transaction_hashes_by_reference(args())
             .await
             .unwrap_err();
-        let _runtime = transition.await.unwrap();
+        transition.join().unwrap();
 
         assert_eq!(error.message(), "reference index is behind");
         assert_eq!(phase.phase(), ReferenceIndexPhase::Deferred);
         assert_eq!(*outcomes.lock().unwrap(), [false]);
-        // Woke on watch transition to `Deferred` and exited without another blocking read.
-        assert_eq!(provider.chain_info_calls(), 1);
     }
 
     #[tokio::test]

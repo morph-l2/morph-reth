@@ -368,23 +368,6 @@ where
             }
         };
 
-        // 2b. Validate `next_l1_message_index` before calling `new_payload`: the field is not
-        //     covered by the block hash, so an `AlreadySeen` hit in the engine tree would
-        //     otherwise return `Valid` without re-running `validate_payload`.
-        if let Err(err) = self.validate_next_l1_message_index(payload.block.as_ref()) {
-            tracing::warn!(
-                target: "morph::engine",
-                block_hash = %data.hash,
-                error = %err,
-                "invalid next_l1_message_index during validate_l2_block"
-            );
-            self.metrics.validate_l2_block_failures_total.increment(1);
-            self.metrics
-                .validate_l2_block_duration_seconds
-                .record(validate_started.elapsed());
-            return Ok(GenericResponse { success: false });
-        }
-
         let status = match self.engine_handle.new_payload(payload).await {
             Ok(status) => status,
             Err(err) => {
@@ -488,7 +471,7 @@ where
         let block_hash = data.hash;
         let block_number = data.number;
         let block_timestamp = data.timestamp;
-        self.import_l2_block_via_engine(data, B256::ZERO)
+        self.import_l2_block_via_engine(data, B256::ZERO, false)
             .await
             .inspect_err(|_| {
                 self.metrics.new_l2_block_failures_total.increment(1);
@@ -556,7 +539,7 @@ where
         //    FCU advances or reorgs the canonical head onto data.hash.
         let block_timestamp = data.timestamp;
         let header = self
-            .import_l2_block_via_engine(data, B256::ZERO)
+            .import_l2_block_via_engine(data, B256::ZERO, false)
             .await
             .inspect_err(|_| {
                 self.metrics.new_l2_block_failures_total.increment(1);
@@ -623,12 +606,11 @@ where
         let block_hash = executable_data.hash;
 
         // 3. Import the block through reth engine tree, marking the imported block safe
-        // in the same FCU. Do not mark it finalized: L1 derivation can still reorg this
-        // block, and finalized is only authoritative when supplied by BlockTagService via
-        // set_block_tags. Return the in-path header (do not rely on immediate DB
-        // visibility after FCU).
+        // in the same FCU. Pass `is_safe = true` to match morph-geth's `NewSafeL2Block`
+        // (`safe = true`), exempting `VerifyHeader` and `ValidateBody` DA byte-limit checks
+        // so follower clock skew or L1 batch parameter updates cannot stall L1 derivation.
         let header = self
-            .import_l2_block_via_engine(executable_data, block_hash)
+            .import_l2_block_via_engine(executable_data, block_hash, true)
             .await
             .inspect_err(|_| {
                 self.metrics.new_safe_l2_block_failures_total.increment(1);
@@ -943,87 +925,22 @@ impl<Provider> RealMorphL2EngineApi<Provider> {
             })
     }
 
-    /// Validates the unhashed `next_l1_message_index` header field against the parent header
-    /// and the block's leading L1 messages before calling `engine_handle.new_payload`.
-    ///
-    /// Because `next_l1_msg_index` is not part of the block hash, reth's `AlreadySeen`
-    /// short-circuit would otherwise return `Valid` for a tampered `next_l1_message_index`
-    /// whenever the block hash is already in `tree_state` (e.g., pre-inserted by
-    /// `assembleL2Block`) or in the DB. Checking it here rejects the tampered request
-    /// without invoking `new_payload` (so `invalid_headers` is never poisoned).
-    fn validate_next_l1_message_index(&self, block: &SealedBlock<Block>) -> EngineApiResult<()>
-    where
-        Provider: HeaderProvider<Header = MorphHeader>,
-    {
-        let Some(parent) = self
-            .provider
-            .sealed_header_by_hash(block.parent_hash())
-            .map_err(|e| MorphEngineApiError::Database(e.to_string()))?
-        else {
-            return Ok(());
-        };
-
-        let mut expected = parent.next_l1_msg_index;
-        let mut first_l1_msg = true;
-        for tx in block.body().transactions() {
-            if !tx.is_l1_msg() {
-                break;
-            }
-            let Some(queue_index) = tx.queue_index() else {
-                // Malformed L1 message is committed by the block hash; let the engine
-                // validator reject and cache it.
-                return Ok(());
-            };
-            if first_l1_msg {
-                first_l1_msg = false;
-                if queue_index < parent.next_l1_msg_index {
-                    // Cross-block L1 replay is committed by the block hash; let the engine
-                    // validator reject and cache it with `L1MessagesNotInOrder`.
-                    return Ok(());
-                }
-            }
-            expected = match queue_index.checked_add(1) {
-                Some(next) => next,
-                None => {
-                    return Err(MorphEngineApiError::ValidationFailed(format!(
-                        "invalid block.NextL1MsgIndex: expected {}, got {}",
-                        u64::MAX,
-                        block.header().next_l1_msg_index
-                    )));
-                }
-            };
-        }
-
-        let actual = block.header().next_l1_msg_index;
-        let is_jade = self
-            .chain_spec
-            .is_jade_active_at_timestamp(block.header().timestamp());
-        let invalid = if is_jade {
-            actual != expected
-        } else {
-            actual < expected
-        };
-        if invalid {
-            return Err(MorphEngineApiError::ValidationFailed(format!(
-                "invalid block.NextL1MsgIndex: expected {expected}, got {actual}"
-            )));
-        }
-
-        Ok(())
-    }
-
     async fn import_l2_block_via_engine(
         &self,
         data: ExecutableL2Data,
         safe_block_hash: B256,
+        is_safe: bool,
     ) -> EngineApiResult<MorphHeader>
     where
         Provider: HeaderProvider<Header = MorphHeader>
             + BlockNumReader
+            + BlockReaderIdExt<Header = MorphHeader>
             + CanonChainTracker<Header = MorphHeader>,
     {
-        let (payload, header) = self.execution_payload_from_executable_data(&data)?;
-        self.validate_next_l1_message_index(payload.block.as_ref())?;
+        let (mut payload, header) = self.execution_payload_from_executable_data(&data)?;
+        if is_safe {
+            payload = payload.with_safe_validation();
+        }
 
         let payload_status = self
             .engine_handle
@@ -1036,17 +953,23 @@ impl<Provider> RealMorphL2EngineApi<Provider> {
         // and this FCU observes any newly recorded L1 finalized hash.
         let _fcu_guard = self.fcu_lock.lock().await;
 
+        let finalized_block_hash = match self.block_tag_tracker.l1_finalized_hash() {
+            Some(hash) => hash,
+            None => self
+                .provider
+                .finalized_block_hash()
+                .map_err(|e| MorphEngineApiError::Database(e.to_string()))?
+                .unwrap_or_default(),
+        };
+
         // FCU safe/finalized must be canonical ancestors. Unsafe imports pass safe zero;
         // new_safe_l2_block passes the imported block itself, never a cached old safe.
-        // Forward only the L1-derived finalized tag; zero is a no-op when it is absent,
-        // and reth still cleans changesets/canonical memory without finalized.
+        // Forward only the L1-derived (or persisted post-restart) finalized tag; zero is a
+        // no-op when it is absent, and reth still cleans changesets/canonical memory without it.
         let forkchoice = alloy_rpc_types_engine::ForkchoiceState {
             head_block_hash: data.hash,
             safe_block_hash,
-            finalized_block_hash: self
-                .block_tag_tracker
-                .l1_finalized_hash()
-                .unwrap_or_default(),
+            finalized_block_hash,
         };
 
         self.provider.on_forkchoice_update_received(&forkchoice);
@@ -1057,6 +980,68 @@ impl<Provider> RealMorphL2EngineApi<Provider> {
             .await
             .map_err(|e| MorphEngineApiError::ExecutionFailed(e.to_string()))?;
         ensure_payload_status_valid(&fcu_result.payload_status, "forkchoiceUpdated")?;
+
+        // [MR-14] Reth's `update_safe_block` treats `safe_block_hash == B256::ZERO` as a no-op,
+        // leaving `CanonicalInMemoryState.safe` untouched. If an unsafe import (`new_l2_block_v2`)
+        // reorgs past an earlier `safe` block so that block is no longer on the canonical chain,
+        // rewind `safe` through FCU to the current canonical `finalized` block (or genesis when no
+        // block has been finalized yet) so `"safe"` RPC queries never serve an orphaned fork.
+        if safe_block_hash.is_zero()
+            && let Some(existing_safe) = self
+                .provider
+                .safe_block_num_hash()
+                .map_err(|e| MorphEngineApiError::Database(e.to_string()))?
+        {
+            let safe_still_canonical = existing_safe.number <= data.number
+                && self
+                    .provider
+                    .block_hash(existing_safe.number)
+                    .map_err(|e| MorphEngineApiError::Database(e.to_string()))?
+                    == Some(existing_safe.hash);
+            if !safe_still_canonical {
+                let fallback_safe_hash =
+                    match self
+                        .provider
+                        .finalized_block_num_hash()
+                        .map_err(|e| MorphEngineApiError::Database(e.to_string()))?
+                    {
+                        Some(finalized)
+                            if finalized.number <= data.number
+                                && self.provider.block_hash(finalized.number).map_err(|e| {
+                                    MorphEngineApiError::Database(e.to_string())
+                                })? == Some(finalized.hash) =>
+                        {
+                            finalized.hash
+                        }
+                        _ => self
+                            .provider
+                            .block_hash(0)
+                            .map_err(|e| MorphEngineApiError::Database(e.to_string()))?
+                            .unwrap_or_default(),
+                    };
+                if !fallback_safe_hash.is_zero() {
+                    let repair_fcu = alloy_rpc_types_engine::ForkchoiceState {
+                        head_block_hash: data.hash,
+                        safe_block_hash: fallback_safe_hash,
+                        finalized_block_hash,
+                    };
+                    self.provider.on_forkchoice_update_received(&repair_fcu);
+                    let repair_res = self
+                        .engine_handle
+                        .fork_choice_updated(repair_fcu, None)
+                        .await
+                        .map_err(|e| MorphEngineApiError::ExecutionFailed(e.to_string()))?;
+                    ensure_payload_status_valid(&repair_res.payload_status, "forkchoiceUpdated")?;
+                    tracing::info!(
+                        target: "morph::engine",
+                        orphaned_safe_number = existing_safe.number,
+                        orphaned_safe_hash = %existing_safe.hash,
+                        fallback_safe_hash = %fallback_safe_hash,
+                        "rewound orphaned safe block tag after canonical reorg"
+                    );
+                }
+            }
+        }
 
         Ok(header)
     }

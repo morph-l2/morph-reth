@@ -1,82 +1,71 @@
 //! Morph `eth_call` / `eth_estimateGas` / `eth_simulateV1` overrides.
 //!
-//! [`Call::caller_gas_allowance`] is overridden so `eth_estimateGas` caps
-//! gas by `balance − value − l1_fee` (ETH path) or the fee token balance
-//! (MorphTx `fee_token_id > 0`). `eth_call` and `eth_createAccessList`
-//! are detected by the block gas limit check being disabled and keep the
-//! plain ETH allowance, without the L1-fee extension.
-//!
-//! [`EstimateCall::estimate_gas_with`] is also overridden to fix three
-//! upstream estimation defects:
-//! 1. Cap balance allowance using `tx_env.gas_price` (`maxFeePerGas` for
-//!    dynamic-fee requests) instead of `effective_gas_price`.
-//! 2. Guard the `is_basic_transfer` 21,000-gas shortcut with
-//!    `highest_gas_limit >= MIN_TRANSACTION_GAS` so sub-21k allowances or
-//!    explicit `gas < 21_000` cannot bypass the cap.
-//! 3. Retry at `max_gas_limit` on revert / gas-too-high whenever
-//!    `highest_gas_limit < max_gas_limit`, covering EIP-1559 and MorphTx
-//!    requests whose legacy `gasPrice` field is absent.
-//!
-//! [`EthCall::simulate_v1`] is overridden so `eth_simulateV1` disables fee
-//! charging (including Morph's non-zero L1 data fee) when `validation: false`
-//! and passes each transaction's real EIP-2718 encoding when `validation: true`
-//! so Curie `commit + blob` (and pre-Curie calldata) L1 fees are accurately
-//! charged and validated.
+//! - [`EthCall::simulate_v1`] normalizes calls that combine Morph fields with
+//!   legacy `gasPrice` and delegates execution to the inner upstream
+//!   [`EthCall::simulate_v1`]; Morph L1 fee pricing is handled in
+//!   [`morph_evm::MorphBlockExecutor`] (`validation: true` placeholder encoding)
+//!   and `morph_revm` (`validation: false` empty envelope priced at zero L1 fee).
+//! - [`EstimateCall::estimate_gas_with`] replaces `MorphEvmConfig::evm_env`'s
+//!   `tx_gas_limit_cap = header.gas_limit()` with `--rpc.gascap` (`0` =
+//!   unlimited) before applying block overrides so `blockOverrides.gasLimit`
+//!   values above `header.gas_limit()` take effect, while fixing three upstream
+//!   estimation defects:
+//!   1. Cap balance allowance using `tx_env.gas_price` (`maxFeePerGas` for
+//!      dynamic-fee requests) instead of `effective_gas_price`.
+//!   2. Guard the `is_basic_transfer` 21,000-gas shortcut with
+//!      `highest_gas_limit >= MIN_TRANSACTION_GAS` so sub-21k allowances or
+//!      explicit `gas < 21_000` cannot bypass the cap.
+//!   3. Retry at `max_gas_limit` on revert / gas-too-high whenever
+//!      `highest_gas_limit < max_gas_limit`, covering EIP-1559 and MorphTx
+//!      requests whose legacy `gasPrice` field is absent.
+//! - [`Call::caller_gas_allowance`] caps `eth_estimateGas` by
+//!   `balance − value − l1_fee` (ETH path) or a token-denominated limit
+//!   (MorphTx `fee_token_id > 0`), clamped to `call_gas_limit()` when non-zero.
+//!   `eth_call` and sibling call/trace RPCs (`!BLOCK_GAS_LIMIT_CHECK`) skip the
+//!   L1-fee extension and likewise clamp to `call_gas_limit()` when non-zero.
 
-use crate::MorphEthApiError;
-use crate::eth::{MorphEthApi, MorphNodeCore};
-use alloy_consensus::BlockHeader;
-use alloy_eips::eip2718::{Encodable2718, WithEncoded};
+use crate::eth::{MorphEthApi, MorphNodeCore, transaction::normalize_simulate_call};
+use crate::{MorphEthApiError, MorphTransactionRequest};
 use alloy_network::TransactionBuilder;
-use alloy_primitives::{Address, B256, TxKind, U256, U512};
-use alloy_rpc_types_eth::{
-    BlockId,
-    simulate::{SimBlock, SimulatePayload, SimulatedBlock},
-    state::EvmOverrides,
-};
+use alloy_primitives::{Address, Bytes, TxKind, U256, U512};
+use alloy_rpc_types_eth::{BlockId, simulate::SimulatePayload, state::EvmOverrides};
 use evm2::{
     EvmFeatures, TxResult,
-    bytecode::Bytecode,
-    evm::{AccountInfo, CacheDB, Db},
-    interpreter::{InstrStop, Word},
+    evm::{CacheDB, Db},
+    interpreter::InstrStop,
     registry::HandlerError,
 };
-use evm2_inspectors::transfer::TransferInspector;
 use morph_chainspec::{MorphChainSpec, MorphHardforks};
-use morph_revm::{L1BlockInfo, MorphEvmEnv, MorphTxExt, TokenFeeInfo};
-use reth_chainspec::{EthChainSpec, EthereumHardforks, MIN_TRANSACTION_GAS};
-use reth_errors::{ProviderError, RethError};
-use reth_evm::{
-    BlockExecutionError, BundleState, ConfigureEvm, Database, Evm, EvmEnv, EvmEnvFor, EvmTypesFor,
-    TransactionEnvMut, TxEnvFor,
-    database::StateProviderDatabase,
-    execute::{
-        BlockBuilder, BlockBuilderOutcome, BlockExecutor, BlockTransactionResult,
-        map_database_error,
-    },
+use morph_revm::{
+    L1BlockInfo, MorphEvmEnv, MorphTxEnv, MorphTxExt, TokenFeeInfo, TokenRegistryEntry,
 };
-use reth_execution_types::BundleSource;
-use reth_primitives_traits::NodePrimitives;
+use reth_chainspec::MIN_TRANSACTION_GAS;
+use reth_errors::ProviderError;
+use reth_evm::{
+    ConfigureEvm, Database, Evm, EvmEnv, EvmEnvFor, EvmTypesFor, TransactionEnvMut, TxEnvFor,
+    database::StateProviderDatabase,
+};
 use reth_provider::ChainSpecProvider;
 use reth_rpc_convert::{RpcConvert, RpcTxReq};
 use reth_rpc_eth_api::{
-    AsEthApiError, EthApiTypes, FromEthApiError, FromEvmError, IntoEthApiError, RpcBlock,
-    RpcNodeCore,
+    AsEthApiError, EthApiTypes, FromEthApiError, FromEvmError, IntoEthApiError, RpcNodeCore,
+    RpcTypes,
     helpers::{
-        Call, EthCall, LoadBlock, LoadPendingBlock, SpawnBlocking,
+        Call, EthCall,
         call::SimulatedBlocksResult,
         estimate::{EstimateCall, update_estimated_gas_range},
     },
 };
 use reth_rpc_eth_types::{
     EthApiError, RpcInvalidTransactionError,
-    cache::db::{apply_block_overrides, apply_state_overrides, apply_state_overrides_with_state},
+    cache::db::{apply_block_overrides, apply_state_overrides},
     error::api::{FromEvmHalt, FromRevert},
-    simulate::{self, EthSimulateError, SimulatedState},
+    simulate::EthSimulateError,
 };
 use reth_rpc_server_types::constants::gas_oracle::{CALL_STIPEND_GAS, ESTIMATE_GAS_ERROR_RATIO};
-use reth_storage_api::{EvmStateProvider, StateProvider, noop::NoopProvider};
+use reth_storage_api::EvmStateProvider;
 use reth_tasks::cancel::is_cancelled;
+use std::borrow::Cow;
 use tracing::trace;
 
 impl<N, Rpc> EthCall for MorphEthApi<N, Rpc>
@@ -85,398 +74,29 @@ where
     N::Provider: ChainSpecProvider<ChainSpec = MorphChainSpec>,
     Rpc:
         reth_rpc_convert::RpcConvert<Primitives = N::Primitives, Error = EthApiError, Evm = N::Evm>,
+    Rpc::Network: RpcTypes<TransactionRequest = MorphTransactionRequest>,
     MorphEthApiError: reth_rpc_eth_types::error::FromEvmError<N::Evm>,
 {
     async fn simulate_v1(
         &self,
-        payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
+        mut payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
         block: Option<BlockId>,
     ) -> SimulatedBlocksResult<Self::NetworkTypes, Self::Error> {
         if payload.block_state_calls.len() > self.max_simulate_blocks() as usize {
             return Err(EthApiError::other(EthSimulateError::TooManyBlocks).into());
         }
-
-        let block = block.unwrap_or_default();
-
-        let SimulatePayload {
-            block_state_calls,
-            trace_transfers,
-            validation,
-            return_full_transactions,
-        } = payload;
-
-        if block_state_calls.is_empty() {
-            return Err(EthApiError::InvalidParams(String::from("calls are empty.")).into());
+        for sim_block in &mut payload.block_state_calls {
+            sim_block.calls = std::mem::take(&mut sim_block.calls)
+                .into_iter()
+                .map(normalize_simulate_call)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Self::Error::from_eth_err)?;
         }
-
-        let permit = self
-            .acquire_owned_blocking_io()
+        self.eth_api()
+            .simulate_v1(payload, block)
             .await
-            .map_err(|_| EthApiError::InternalEthError)?;
-
-        let base_block = self
-            .recovered_block(block)
-            .await?
-            .ok_or_else(|| EthApiError::other(EthSimulateError::BlockNotFound { block }))?;
-        let parent = base_block.sealed_header().clone();
-        let max_simulate_blocks = self.max_simulate_blocks();
-        let state_at = if block.is_pending() {
-            block
-        } else {
-            parent.hash().into()
-        };
-
-        self.spawn_with_state_at_block(state_at, move |this, db| {
-            let _permit = permit;
-            let state_provider = db.db.into_inner().into_inner().0;
-            let mut db = CacheDB::new(Db::new(StateProviderDatabase::new(
-                (&state_provider).into_evm_state_provider(),
-            )));
-            let mut parent = parent;
-            let mut simulation_state = this
-                .compute_state_root_for_eth_simulate()
-                .then(SimulatedState::default);
-
-            let chain_id = this.provider().chain_spec().chain_id();
-
-            let block_state_calls = simulate::sanitize_chain(
-                block_state_calls,
-                &parent,
-                chain_id,
-                max_simulate_blocks,
-            )?;
-
-            let mut blocks: Vec<SimulatedBlock<RpcBlock<Self::NetworkTypes>>> =
-                Vec::with_capacity(block_state_calls.len());
-
-            let call_gas_limit = this.call_gas_limit();
-            let mut remaining_call_gas_limit = (call_gas_limit > 0).then_some(call_gas_limit);
-
-            for block in block_state_calls {
-                let SimBlock {
-                    block_overrides,
-                    state_overrides,
-                    calls,
-                } = block;
-
-                let attributes = this
-                    .pending_env_builder()
-                    .pending_env_attributes(&parent, block_overrides.as_ref())
-                    .map_err(Self::Error::from_eth_err)?;
-
-                let mut evm_env = this
-                    .evm_config()
-                    .next_evm_env(&parent, &attributes)
-                    .map_err(RethError::other)
-                    .map_err(Self::Error::from_eth_err)?;
-
-                // Always disable EIP-3607
-                evm_env.version_mut().features.remove(EvmFeatures::EIP3607);
-
-                if !validation || !evm_env.version().feature(EvmFeatures::EIP8037) {
-                    evm_env.version_mut().tx_gas_limit_cap = u64::MAX;
-                }
-
-                if !validation {
-                    // If not explicitly required, disable nonce check, basefee check, and
-                    // fee charging (including Morph's non-zero L1 data fee and token fees)
-                    // so zero-balance callers succeed and no phantom fees are debited/credited.
-                    evm_env
-                        .version_mut()
-                        .features
-                        .remove(EvmFeatures::NONCE_CHECK);
-                    evm_env
-                        .version_mut()
-                        .features
-                        .remove(EvmFeatures::BASE_FEE_CHECK);
-                    evm_env
-                        .version_mut()
-                        .features
-                        .remove(EvmFeatures::FEE_CHARGE);
-                    evm_env.block_env_mut().basefee = U256::ZERO;
-                }
-
-                evm_env.block_env_mut().prevrandao = U256::ZERO;
-                if !this
-                    .provider()
-                    .chain_spec()
-                    .is_paris_active_at_block(evm_env.block_env().number.to())
-                {
-                    evm_env.block_env_mut().difficulty = parent.difficulty();
-                }
-
-                if let Some(block_overrides) = block_overrides {
-                    if let Some(gas_limit_override) = block_overrides.gas_limit
-                        && gas_limit_override > evm_env.block_env().gas_limit.to::<u64>()
-                        && gas_limit_override > this.call_gas_limit()
-                    {
-                        return Err(EthApiError::other(EthSimulateError::GasLimitReached).into());
-                    }
-                    apply_block_overrides(block_overrides, &mut db, &mut evm_env);
-                }
-                if let Some(ref state_overrides) = state_overrides {
-                    let mut changes = simulation_state.as_ref().map(|_| BundleState::default());
-                    apply_state_overrides_with_state(
-                        state_overrides.clone(),
-                        &mut db,
-                        changes.as_mut(),
-                    )
-                    .map_err(Self::Error::from_eth_err)?;
-                    if let Some(simulation_state) = simulation_state.as_mut()
-                        && let Some(changes) = changes
-                    {
-                        simulation_state
-                            .extend(&state_provider, &changes)
-                            .map_err(Self::Error::from_eth_err)?;
-                    }
-                }
-
-                let chain_id = evm_env.chain_id();
-                let build_bal = this
-                    .provider()
-                    .chain_spec()
-                    .is_amsterdam_active_at_timestamp(evm_env.block_env().timestamp.to::<u64>());
-
-                let ctx = this
-                    .evm_config()
-                    .context_for_next_block(&parent, attributes)
-                    .map_err(RethError::other)
-                    .map_err(Self::Error::from_eth_err)?;
-                let map_err = |e: EthApiError| -> Self::Error {
-                    match e.as_simulate_error() {
-                        Some(sim_err) => Self::Error::from_eth_err(EthApiError::other(sim_err)),
-                        None => Self::Error::from_eth_err(e),
-                    }
-                };
-
-                // EIP-7708 already emits transfer logs: https://eips.ethereum.org/EIPS/eip-7708
-                let trace_transfers =
-                    trace_transfers && !evm_env.version().feature(EvmFeatures::EIP7708);
-                let mut evm = this.evm_config().evm_with_env(&mut db, evm_env.clone());
-                if trace_transfers {
-                    evm.set_inspector(TransferInspector::new(false).with_logs(true));
-                }
-                let mut builder = this
-                    .evm_config()
-                    .create_block_builder(evm, evm_env, &parent, ctx);
-                if build_bal {
-                    builder.executor_mut().enable_block_access_list_builder();
-                }
-
-                if let Some(ref state_overrides) = state_overrides {
-                    simulate::apply_precompile_overrides(state_overrides, builder.evm_mut())
-                        .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
-                }
-
-                let (result, results) = execute_simulated_transactions(
-                    builder,
-                    &*state_provider,
-                    calls,
-                    &mut remaining_call_gas_limit,
-                    chain_id,
-                    validation,
-                    simulation_state.as_mut(),
-                    this.converter(),
-                )
-                .map_err(map_err)?;
-
-                db.commit_source(&BundleSource(&result.execution_state));
-                let simulated_header = result.block.clone_sealed_header();
-                db.insert_block_hash(
-                    &U256::from(simulated_header.number()),
-                    &simulated_header.hash(),
-                );
-                parent = simulated_header;
-
-                let block =
-                    simulate::build_simulated_block::<Self::Error, _, EvmTypesFor<Self::Evm>>(
-                        result.block,
-                        results,
-                        return_full_transactions.into(),
-                        this.converter(),
-                    )?;
-
-                blocks.push(block);
-            }
-
-            Ok(blocks)
-        })
-        .await
+            .map_err(Into::into)
     }
-}
-
-/// Adapter exposing [`Evm::account_info`] as a [`Database`] for [`simulate::resolve_transaction`].
-struct EvmAccountDb<'a, E>(&'a mut E);
-
-impl<E: Evm> Database for EvmAccountDb<'_, E> {
-    type Error = BlockExecutionError;
-
-    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
-        self.0.account_info(address)
-    }
-
-    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
-        self.0
-            .state_db_mut()
-            .get_code_by_hash(code_hash)
-            .map_err(map_database_error)
-    }
-
-    fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
-        self.0
-            .state_db_mut()
-            .get_storage(address, key)
-            .map_err(map_database_error)
-    }
-
-    fn get_block_hash(&mut self, number: &Word) -> Result<B256, Self::Error> {
-        self.0
-            .state_db_mut()
-            .get_block_hash(number)
-            .map_err(map_database_error)
-    }
-}
-
-/// Executes simulated transactions, matching upstream `reth_rpc_eth_types::simulate::execute_transactions`
-/// while preserving each transaction's real EIP-2718 encoding when `validation == true` so Morph charges
-/// full Curie `commit + blob` (or pre-Curie calldata) L1 data fees.
-#[expect(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_simulated_transactions<S, T, EvmTypes>(
-    mut builder: S,
-    state_provider: impl StateProvider,
-    calls: Vec<RpcTxReq<T::Network>>,
-    remaining_call_gas_limit: &mut Option<u64>,
-    chain_id: u64,
-    validation: bool,
-    simulation_state: Option<&mut SimulatedState>,
-    converter: &T,
-) -> Result<(BlockBuilderOutcome<S::Primitives>, Vec<TxResult<EvmTypes>>), EthApiError>
-where
-    S: BlockBuilder<
-            Primitives: NodePrimitives<SignedTx: Encodable2718>,
-            Executor: BlockExecutor<Evm: Evm<EvmTypes = EvmTypes>>,
-        >,
-    T: RpcConvert<Primitives = S::Primitives>,
-    EvmTypes: evm2::EvmTypes,
-{
-    if is_cancelled() {
-        return Err(EthApiError::InternalEthError);
-    }
-    builder.apply_pre_execution_changes()?;
-
-    let mut results = Vec::with_capacity(calls.len());
-    let mut cumulative_tx_gas_used: u64 = 0;
-    let mut block_regular_gas_used: u64 = 0;
-    let mut block_state_gas_used: u64 = 0;
-    let block_gas_limit = builder.evm_env().block_env().gas_limit.to::<u64>();
-    let is_amsterdam = builder.evm_env().version().feature(EvmFeatures::EIP8037);
-    let tx_gas_limit_cap = builder.evm_env().version().tx_gas_limit_cap;
-    for mut call in calls {
-        if is_cancelled() {
-            return Err(EthApiError::InternalEthError);
-        }
-        let block_gas_remaining = if is_amsterdam {
-            let regular_available_gas = block_gas_limit.saturating_sub(block_regular_gas_used);
-            let state_available_gas = block_gas_limit.saturating_sub(block_state_gas_used);
-            if regular_available_gas >= tx_gas_limit_cap {
-                state_available_gas
-            } else {
-                regular_available_gas.min(state_available_gas)
-            }
-        } else {
-            block_gas_limit.saturating_sub(cumulative_tx_gas_used)
-        };
-        let mut default_gas_limit = block_gas_remaining;
-
-        if let Some(gas_limit) = call.as_ref().gas_limit()
-            && gas_limit > block_gas_remaining
-        {
-            return Err(EthApiError::other(EthSimulateError::BlockGasLimitExceeded));
-        }
-
-        if let Some(remaining_call_gas_limit) = *remaining_call_gas_limit {
-            if let Some(gas_limit) = call.as_ref().gas_limit() {
-                if gas_limit > remaining_call_gas_limit {
-                    call.as_mut().set_gas_limit(remaining_call_gas_limit);
-                }
-            } else {
-                default_gas_limit = default_gas_limit.min(remaining_call_gas_limit);
-            }
-        }
-
-        let block_base_fee = builder.evm_env().block_base_fee();
-        let disable_nonce_check = !builder
-            .evm_env()
-            .version()
-            .feature(EvmFeatures::NONCE_CHECK);
-        let mut account_db = EvmAccountDb(builder.evm_mut());
-        let tx = simulate::resolve_transaction(
-            call,
-            default_gas_limit,
-            block_base_fee,
-            chain_id,
-            disable_nonce_check,
-            &mut account_db,
-            converter,
-        )?;
-        // When `validation == true`, pass the real EIP-2718 encoding so Morph's L1
-        // fee calculation charges the full commit + blob (Curie) or calldata
-        // (pre-Curie) fee. When `validation == false`, fee charging is disabled
-        // (`!EvmFeatures::FEE_CHARGE`), so an empty envelope avoids wasted encoding.
-        let encoded = if validation {
-            tx.encoded_2718().into()
-        } else {
-            Default::default()
-        };
-        let tx = WithEncoded::new(encoded, tx);
-
-        let mut tx_regular_gas_used = 0;
-        let gas_output = builder.execute_transaction_with_result_closure(tx, |output| {
-            let output = &output.result().result;
-            tx_regular_gas_used = output.execution_gas_spent();
-            results.push(output.clone())
-        })?;
-
-        // The transfer tracer keeps the transaction's logs, with the synthetic transfer logs
-        // among them, outside the EVM's own logs.
-        // SAFETY: `TransferInspector` has no lifetime parameters.
-        if let Some(logs) = unsafe {
-            builder
-                .evm_mut()
-                .with_inspector(|inspector: &mut TransferInspector| inspector.take_logs())
-        } && let Some(result) = results.last_mut()
-        {
-            result.logs = logs;
-        }
-
-        let gas_used = gas_output.tx_gas_used();
-        if let Some(remaining_call_gas_limit) = remaining_call_gas_limit.as_mut() {
-            if gas_used > *remaining_call_gas_limit {
-                return Err(EthApiError::other(EthSimulateError::GasLimitReached));
-            }
-            *remaining_call_gas_limit -= gas_used;
-        }
-
-        cumulative_tx_gas_used = cumulative_tx_gas_used.saturating_add(gas_used);
-        block_regular_gas_used = block_regular_gas_used.saturating_add(tx_regular_gas_used);
-        block_state_gas_used = block_state_gas_used.saturating_add(gas_output.state_gas_used());
-    }
-
-    let result = if let Some(simulation_state) = simulation_state {
-        builder.finish_with_state_root(&state_provider, |output| {
-            simulation_state
-                .extend(&state_provider, &output.state)
-                .map_err(BlockExecutionError::other)?;
-            state_provider
-                .state_root_with_updates(simulation_state.hashed_state().clone())
-                .map(Some)
-                .map_err(BlockExecutionError::other)
-        })?
-    } else {
-        builder.finish(NoopProvider::default(), None)?
-    };
-
-    Ok((result, results))
 }
 
 impl<N, Rpc> EstimateCall for MorphEthApi<N, Rpc>
@@ -485,6 +105,7 @@ where
     N::Provider: ChainSpecProvider<ChainSpec = MorphChainSpec>,
     Rpc:
         reth_rpc_convert::RpcConvert<Primitives = N::Primitives, Error = EthApiError, Evm = N::Evm>,
+    Rpc::Network: RpcTypes<TransactionRequest = MorphTransactionRequest>,
     MorphEthApiError: reth_rpc_eth_types::error::FromEvmError<N::Evm>,
 {
     fn estimate_gas_with<S>(
@@ -506,6 +127,14 @@ where
             EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP,
         );
 
+        // Morph does not enforce EIP-7825's 2^24 cap; `MorphEvmConfig::evm_env` seeds
+        // `tx_gas_limit_cap = header.gas_limit()` to neutralize Osaka's cap during block
+        // execution. Replacing it with `--rpc.gascap` (`0` = unlimited) before block overrides
+        // lets `blockOverrides.gasLimit` above the header limit take effect while bounding all
+        // estimation paths and diagnostic retries to `call_gas_limit()`.
+        let gas_cap = self.call_gas_limit();
+        evm_env.version_mut().tx_gas_limit_cap = if gas_cap == 0 { u64::MAX } else { gas_cap };
+
         request.as_mut().take_nonce();
 
         let tx_request_gas_limit = request.as_ref().gas_limit();
@@ -522,8 +151,6 @@ where
 
         let block_gas_limit = evm_env.block_env().gas_limit.to::<u64>();
         let mut max_gas_limit = evm_env.version().tx_gas_caps().0.min(block_gas_limit);
-
-        let gas_cap = self.call_gas_limit();
         if gas_cap != 0 {
             max_gas_limit = max_gas_limit.min(gas_cap);
         }
@@ -727,32 +354,35 @@ where
         evm_env: &EvmEnvFor<<Self as RpcNodeCore>::Evm>,
         tx_env: &TxEnvFor<<Self as RpcNodeCore>::Evm>,
     ) -> Result<u64, <Self as EthApiTypes>::Error> {
-        // eth_call / eth_createAccessList: no L1-fee cap. Token-fee callers
-        // can have zero ETH, so defer to the handler instead of the
-        // upstream ETH allowance.
+        // `eth_call` and sibling call/trace RPCs (`eth_callMany`, `eth_createAccessList`,
+        // `debug_traceCall*`, `trace_call*`) reach here via `prepare_call_env`, which disables
+        // `BLOCK_GAS_LIMIT_CHECK`: no L1-fee cap. Token-fee callers can hold zero ETH, so start
+        // from `u64::MAX`, and clamp both modes to `call_gas_limit()` when non-zero.
         if !evm_env
             .version()
             .feature(EvmFeatures::BLOCK_GAS_LIMIT_CHECK)
         {
-            if tx_env.fee_token_id.is_some_and(|id| id > 0) {
-                return Ok(u64::MAX);
-            }
-            let balance = db
-                .get_account(&tx_env.signer())
-                .map_err(|e| MorphEthApiError::Eth(e.into()))?
-                .map(|account| account.balance)
-                .unwrap_or_default();
-            let available = balance
-                .checked_sub(tx_env.value)
-                .ok_or(MorphEthApiError::InsufficientFundsForTransfer)?;
-            return Ok(gas_allowance_from_balance(available, tx_env.gas_price));
+            let allowance = if tx_env.fee_token_id.is_some_and(|id| id > 0) {
+                u64::MAX
+            } else {
+                let balance = db
+                    .get_account(&tx_env.signer())
+                    .map_err(|e| MorphEthApiError::Eth(e.into()))?
+                    .map(|account| account.balance)
+                    .unwrap_or_default();
+                let available = balance
+                    .checked_sub(tx_env.value)
+                    .ok_or(MorphEthApiError::InsufficientFundsForTransfer)?;
+                gas_allowance_from_balance(available, tx_env.gas_price)
+            };
+            return Ok(cap_call_gas_allowance(allowance, self.call_gas_limit()));
         }
 
         // eth_estimateGas path.
         let l1_fee = self.estimate_l1_fee(&mut db, evm_env, tx_env)?;
 
-        if let Some(fee_token_id) = tx_env.fee_token_id.filter(|id| *id > 0) {
-            return self.caller_gas_allowance_with_token(
+        let allowance = if let Some(fee_token_id) = tx_env.fee_token_id.filter(|id| *id > 0) {
+            load_caller_token_gas_allowance(
                 &mut db,
                 evm_env,
                 tx_env.signer(),
@@ -761,29 +391,28 @@ where
                 fee_token_id,
                 tx_env.fee_limit,
                 tx_env.gas_price,
-            );
-        }
+            )?
+        } else {
+            // allowance = (balance − value − l1_fee) / gas_price, done at wei
+            // precision so the remainder is not lost across the two
+            // subtractions.
+            let balance = db
+                .get_account(&tx_env.signer())
+                .map_err(|e| MorphEthApiError::Eth(e.into()))?
+                .map(|acc| acc.balance)
+                .unwrap_or_default();
+            let available = balance
+                .checked_sub(tx_env.value)
+                .ok_or(MorphEthApiError::InsufficientFundsForTransfer)?;
+            // Reject at `l1_fee >= available` so the RPC surfaces the real
+            // reason rather than a downstream "gas required exceeds allowance 0".
+            if l1_fee >= available {
+                return Err(MorphEthApiError::InsufficientFundsForL1Fee);
+            }
+            gas_allowance_from_balance(available - l1_fee, tx_env.gas_price)
+        };
 
-        // allowance = (balance − value − l1_fee) / gas_price, done at wei
-        // precision so the remainder is not lost across the two
-        // subtractions.
-        let balance = db
-            .get_account(&tx_env.signer())
-            .map_err(|e| MorphEthApiError::Eth(e.into()))?
-            .map(|acc| acc.balance)
-            .unwrap_or_default();
-        let available = balance
-            .checked_sub(tx_env.value)
-            .ok_or(MorphEthApiError::InsufficientFundsForTransfer)?;
-        // Reject at `l1_fee >= available` so the RPC surfaces the real
-        // reason rather than a downstream "gas required exceeds allowance 0".
-        if l1_fee >= available {
-            return Err(MorphEthApiError::InsufficientFundsForL1Fee);
-        }
-        Ok(gas_allowance_from_balance(
-            available - l1_fee,
-            tx_env.gas_price,
-        ))
+        Ok(cap_call_gas_allowance(allowance, self.call_gas_limit()))
     }
 }
 
@@ -816,58 +445,114 @@ where
         let chain_spec = self.provider().chain_spec();
         let hardfork = chain_spec.morph_hardfork_at(block_number, timestamp);
 
-        let rlp_bytes = tx_env.rlp_bytes.as_ref().ok_or_else(|| {
-            EthApiError::InvalidParams("missing rlp bytes for l1 fee".to_string())
-        })?;
+        let rlp_bytes = estimate_l1_fee_rlp_bytes(evm_env, tx_env)?;
 
         let l1_info = L1BlockInfo::try_fetch(db, hardfork).map_err(|err| {
             EthApiError::InvalidParams(format!("failed to estimate L1 data fee: {err}"))
         })?;
 
-        Ok(l1_info.calculate_tx_l1_cost(rlp_bytes, hardfork))
+        Ok(l1_info.calculate_tx_l1_cost(&rlp_bytes, hardfork))
+    }
+}
+
+/// Returns the EIP-2718 bytes used to size L1 data fees during `eth_estimateGas`.
+///
+/// `EstimateCall::estimate_gas_with` constructs `tx_env` before clamping its gas limit
+/// to `min(tx_gas_limit_cap, block_gas_limit)`. When an oversized `gas` or `blockOverrides.gasLimit`
+/// exceeds that effective cap, re-encode with the capped gas limit so L1 fee sizing matches
+/// `morph-geth`'s `DoEstimateGas` / `ToMessage(gasCap)`.
+fn estimate_l1_fee_rlp_bytes<'a>(
+    evm_env: &MorphEvmEnv,
+    tx_env: &'a MorphTxEnv,
+) -> Result<Cow<'a, Bytes>, EthApiError> {
+    let effective_cap = evm_env
+        .version()
+        .tx_gas_caps()
+        .0
+        .min(evm_env.block_env().gas_limit.saturating_to::<u64>());
+    if tx_env.gas_limit > effective_cap {
+        let mut capped = tx_env.clone();
+        capped.gas_limit = effective_cap;
+        return Ok(Cow::Owned(capped.encode_for_l1_fee(evm_env.chain_id())));
+    }
+    tx_env
+        .rlp_bytes
+        .as_ref()
+        .map(Cow::Borrowed)
+        .ok_or_else(|| EthApiError::InvalidParams("missing rlp bytes for l1 fee".to_string()))
+}
+
+/// Cap a call or estimation gas ceiling / allowance by the configured RPC gas cap (`--rpc.gascap`),
+/// treating `0` as unlimited.
+fn cap_call_gas_allowance(allowance: u64, gas_cap: u64) -> u64 {
+    if gas_cap == 0 {
+        allowance
+    } else {
+        allowance.min(gas_cap)
+    }
+}
+
+/// Loads token registry metadata, validates token usability and `tx.value` ETH coverage
+/// before executing any call-mode `balanceOf`, resolves `caller`'s token balance, and
+/// computes the caller's gas allowance.
+#[expect(clippy::too_many_arguments)]
+fn load_caller_token_gas_allowance<DB>(
+    db: &mut DB,
+    evm_env: &MorphEvmEnv,
+    caller: Address,
+    value: U256,
+    l1_fee: U256,
+    fee_token_id: u16,
+    fee_limit: Option<U256>,
+    gas_price: u128,
+) -> Result<u64, MorphEthApiError>
+where
+    DB: Database,
+    DB::Error: Into<EthApiError>,
+{
+    let entry = TokenRegistryEntry::load(db, fee_token_id)
+        .map_err(|e| MorphEthApiError::Eth(e.into()))?
+        .ok_or(MorphEthApiError::InvalidFeeToken)?
+        .ensure_usable(fee_token_id)
+        .map_err(|_| MorphEthApiError::InvalidFeeToken)?;
+
+    // ETH only needs to cover `value`; checking before call-mode `balanceOf` avoids
+    // spinning up an EVM when the caller cannot even cover `tx.value`.
+    let eth_balance = db
+        .get_account(&caller)
+        .map_err(|e| MorphEthApiError::Eth(e.into()))?
+        .map(|acc| acc.balance)
+        .unwrap_or_default();
+    if eth_balance < value {
+        return Err(MorphEthApiError::InsufficientFundsForTransfer);
     }
 
-    /// Allowance for MorphTx ERC20 fee-token callers: cap by token
-    /// balance, not by ETH balance.
-    #[allow(clippy::too_many_arguments)]
-    fn caller_gas_allowance_with_token<DB>(
-        &self,
-        db: &mut DB,
-        evm_env: &MorphEvmEnv,
-        caller: Address,
-        value: U256,
-        l1_fee: U256,
-        fee_token_id: u16,
-        fee_limit: Option<U256>,
-        gas_price: u128,
-    ) -> Result<u64, MorphEthApiError>
-    where
-        DB: Database,
-        DB::Error: Into<EthApiError>,
-    {
-        let token_fee_info = load_token_fee_info_for_allowance(db, fee_token_id, caller, evm_env)?;
+    let token_fee_info = match entry.load_for_caller(db, caller, evm_env) {
+        Ok(info) => info,
+        Err(HandlerError::Database(db_err)) => {
+            if let Some(provider_err) = db_err.downcast_ref::<ProviderError>() {
+                return Err(MorphEthApiError::from(provider_err.clone()));
+            }
+            return Err(MorphEthApiError::from(ProviderError::other(db_err)));
+        }
+        Err(HandlerError::Fatal(msg)) => return Err(MorphEthApiError::Internal(msg.to_string())),
+        Err(_) => return Err(MorphEthApiError::InvalidFeeToken),
+    };
 
-        // ETH only needs to cover `value`; gas + L1 fee are paid in tokens.
-        let eth_balance = db
-            .get_account(&caller)
-            .map_err(|e| MorphEthApiError::Eth(e.into()))?
-            .map(|acc| acc.balance)
-            .unwrap_or_default();
-
-        token_gas_allowance(
-            eth_balance,
-            value,
-            &token_fee_info,
-            l1_fee,
-            fee_limit,
-            gas_price,
-        )
-    }
+    token_gas_allowance(
+        eth_balance,
+        value,
+        &token_fee_info,
+        l1_fee,
+        fee_limit,
+        gas_price,
+    )
 }
 
 /// Resolves fee-token metadata and `caller`'s balance (both direct-slot and call-mode `balanceOf`)
 /// for `eth_estimateGas`, preserving database/provider failures instead of masking them as
 /// [`MorphEthApiError::InvalidFeeToken`].
+#[cfg(test)]
 fn load_token_fee_info_for_allowance<DB: Database>(
     db: &mut DB,
     fee_token_id: u16,
@@ -1331,5 +1016,50 @@ mod tests {
             matches!(err, MorphEthApiError::Eth(_)),
             "DB failure must propagate as Eth error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn cap_call_gas_allowance_clamps_nonzero_and_leaves_zero_uncapped() {
+        let gas_cap = 50_000_000u64;
+        assert_eq!(cap_call_gas_allowance(u64::MAX, gas_cap), gas_cap);
+        assert_eq!(cap_call_gas_allowance(100_000_000, gas_cap), gas_cap);
+        assert_eq!(cap_call_gas_allowance(gas_cap, gas_cap), gas_cap);
+        assert_eq!(cap_call_gas_allowance(21_000, gas_cap), 21_000);
+        assert_eq!(cap_call_gas_allowance(0, gas_cap), 0);
+        assert_eq!(cap_call_gas_allowance(u64::MAX, 0), u64::MAX);
+        assert_eq!(cap_call_gas_allowance(100_000_000, 0), 100_000_000);
+    }
+
+    #[test]
+    fn estimate_l1_fee_rlp_caps_oversized_gas_limit() {
+        use morph_chainspec::hardfork::MorphHardfork;
+        use morph_revm::{MorphBlockEnv, morph_evm_env};
+
+        let block_env = MorphBlockEnv {
+            gas_limit: U256::from(u64::MAX),
+            ..Default::default()
+        };
+        let evm_env = morph_evm_env(MorphHardfork::Celadon, 2818, 50_000_000, block_env);
+
+        let mut tx_capped = MorphTxEnv {
+            gas_limit: 50_000_000,
+            ..Default::default()
+        };
+        let expected = tx_capped.encode_for_l1_fee(2818);
+        tx_capped.rlp_bytes = Some(expected.clone());
+
+        let mut tx_oversized = MorphTxEnv {
+            gas_limit: u64::MAX,
+            ..Default::default()
+        };
+        let uncapped = tx_oversized.encode_for_l1_fee(2818);
+        tx_oversized.rlp_bytes = Some(uncapped.clone());
+
+        let sized = estimate_l1_fee_rlp_bytes(&evm_env, &tx_oversized).unwrap();
+        assert_eq!(sized.as_ref(), &expected);
+        assert_eq!(uncapped.len() - sized.len(), 4);
+
+        let borrowed = estimate_l1_fee_rlp_bytes(&evm_env, &tx_capped).unwrap();
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
     }
 }

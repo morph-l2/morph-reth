@@ -138,15 +138,18 @@ impl PoolTransaction for MorphPooledTransaction {
         replacement: &Self,
         price_bumps: &PriceBumpConfig,
     ) -> bool {
-        // Upstream `PriceBumpConfig::is_replacement_underpriced` skips the priority-fee bump
-        // whenever `replacement_max_priority_fee_per_gas == 0`, allowing a dynamic-fee tx
-        // (EIP-1559 / EIP-7702 / MorphTx) with `tip == 0` to replace a `tip > 0` tx by only
-        // inflating `max_fee_per_gas`. On Morph's fixed low base fee, that downgrades the
-        // effective tip to zero, so reject it explicitly while preserving Legacy replacements
-        // (`max_priority_fee_per_gas() == None`) and `0 -> 0` tip replacements.
-        if self.max_priority_fee_per_gas().is_some_and(|tip| tip > 0)
-            && replacement.max_priority_fee_per_gas() == Some(0)
-        {
+        // Enforce the configured price bump uniformly on `priority_fee_or_price()` (`gas_price`
+        // for Legacy/EIP-2930, `max_priority_fee_per_gas` for EIP-1559/EIP-7702/MorphTx),
+        // matching `morph-geth`'s `GasTipCapCmp` rule. Upstream `PriceBumpConfig` skips the
+        // priority-fee check whenever either side reports `max_priority_fee_per_gas == 0`
+        // (including Legacy `None` and dynamic-fee `tip == 0`), which on Morph's low base fee
+        // would let a `tip == 0` or low-tip dynamic-fee tx downgrade the effective fee of a
+        // `tip > 0` or Legacy tx.
+        let price_bump = price_bumps.price_bump(self.ty());
+        let required_tip = U256::from(self.priority_fee_or_price())
+            .saturating_mul(U256::from(100u64) + U256::from(price_bump))
+            .div_ceil(U256::from(100u64));
+        if U256::from(replacement.priority_fee_or_price()) < required_tip {
             return true;
         }
         price_bumps.is_replacement_underpriced(self, replacement)
@@ -611,10 +614,28 @@ mod tests {
         let legacy_bumped = create_legacy_pooled_tx_with_gas_price(11_000_000);
         assert!(!existing.is_replacement_underpriced(&legacy_bumped, &bumps));
 
-        // Legacy -> EIP-1559 with >= 1.1x maxFee preserves upstream reth behavior
+        // Legacy -> EIP-1559 / MorphTx must bump `priority_fee_or_price()` (`gasPrice -> tip`)
+        // as well as `maxFeePerGas`, preventing effective-fee downgrades on Morph's low base fee.
         let legacy = create_legacy_pooled_tx_with_gas_price(10_000_000);
-        let eip1559_from_legacy = create_eip1559_pooled_tx(11_000_000, 2_000_000);
-        assert!(!legacy.is_replacement_underpriced(&eip1559_from_legacy, &bumps));
+        let eip1559_low_tip_from_legacy = create_eip1559_pooled_tx(11_000_000, 2_000_000);
+        let morph_low_tip_from_legacy = create_morph_pooled_tx_with_fees(11_000_000, 2_000_000);
+        assert!(legacy.is_replacement_underpriced(&eip1559_low_tip_from_legacy, &bumps));
+        assert!(legacy.is_replacement_underpriced(&morph_low_tip_from_legacy, &bumps));
+
+        let eip1559_bumped_from_legacy = create_eip1559_pooled_tx(11_000_000, 11_000_000);
+        let morph_bumped_from_legacy = create_morph_pooled_tx_with_fees(11_000_000, 11_000_000);
+        assert!(!legacy.is_replacement_underpriced(&eip1559_bumped_from_legacy, &bumps));
+        assert!(!legacy.is_replacement_underpriced(&morph_bumped_from_legacy, &bumps));
+
+        // Legacy (0 gasPrice) -> EIP-1559 (0 tip, bumped maxFee) is allowed
+        let zero_legacy = create_legacy_pooled_tx_with_gas_price(0);
+        assert!(!zero_legacy.is_replacement_underpriced(&zero_1559_bumped, &bumps));
+
+        // Astronomical tips near `u128::MAX` do not wrap/saturate down below the existing tip.
+        let max_tip = create_morph_pooled_tx_with_fees(u128::MAX, u128::MAX);
+        let lower_tip = create_morph_pooled_tx_with_fees(u128::MAX, u128::MAX / 50);
+        assert!(max_tip.is_replacement_underpriced(&lower_tip, &bumps));
+        assert!(max_tip.is_replacement_underpriced(&max_tip, &bumps));
     }
 
     /// A MorphTx paying gas in an ERC20 token must report an ETH cost of `value` only.

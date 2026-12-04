@@ -5,6 +5,7 @@
 //! - [`MorphReceiptBuilder`]: Receipt construction for transactions
 
 mod receipt;
+mod simulate;
 
 pub(crate) use receipt::{
     DefaultMorphReceiptBuilder, MorphReceiptBuilder, MorphReceiptBuilderCtx, MorphReceiptTxFields,
@@ -18,6 +19,7 @@ use evm2::{AnyError, TxResultWithState, evm::Bal, registry::HandlerError};
 use morph_primitives::{MorphReceipt, MorphTxEnvelope, MorphTxType};
 use morph_revm::{
     L1_GAS_PRICE_ORACLE_ADDRESS, MorphEvmTypes, MorphInvalidTransaction, TokenFeeInfo,
+    encode_simulated_tx_for_l1_fee,
 };
 use reth_evm::{
     BlockExecutionError, BlockExecutionOutput, BlockExecutor, BlockTransactionResult,
@@ -377,8 +379,13 @@ impl<'a> BlockExecutor for MorphBlockExecutor<'a> {
         &mut self,
         transaction: impl ExecutorTx<Self>,
     ) -> Result<Self::TransactionResultWithState, BlockExecutionError> {
-        let (transaction, tx) = transaction.into_parts();
+        let (mut transaction, tx) = transaction.into_parts();
         self.validate_transaction_gas_limit(tx.tx().gas_limit())?;
+
+        if simulate::needs_simulated_l1_encoding(self.evm.version(), transaction.rlp_bytes.as_ref())
+        {
+            transaction.inner_mut().rlp_bytes = Some(encode_simulated_tx_for_l1_fee(tx.tx()));
+        }
 
         let input = TxReceiptInput {
             tx_type: tx.tx().tx_type(),
@@ -536,11 +543,11 @@ mod tests {
         }
     }
 
-    fn legacy_tx(nonce: u64, gas_limit: u64) -> MorphTxEnvelope {
+    fn legacy_tx(tx_seq: u64, gas_limit: u64) -> MorphTxEnvelope {
         MorphTxEnvelope::Legacy(Signed::new_unhashed(
             TxLegacy {
                 chain_id: Some(1337),
-                nonce,
+                nonce: tx_seq,
                 gas_price: 1,
                 gas_limit,
                 to: TxKind::Call(TARGET),

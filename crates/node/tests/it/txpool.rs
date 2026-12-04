@@ -343,7 +343,7 @@ async fn tx_gas_limit_below_eip7623_floor_is_mined() -> eyre::Result<()> {
 fn sign_eip1559_transfer(
     chain_id: u64,
     signer: &alloy_signer_local::PrivateKeySigner,
-    nonce: u64,
+    tx_seq: u64,
     max_fee_per_gas: u128,
     max_priority_fee_per_gas: u128,
 ) -> eyre::Result<Bytes> {
@@ -352,7 +352,7 @@ fn sign_eip1559_transfer(
 
     let tx = TxEip1559 {
         chain_id,
-        nonce,
+        nonce: tx_seq,
         gas_limit: 21_000,
         max_fee_per_gas,
         max_priority_fee_per_gas,
@@ -469,5 +469,73 @@ async fn morph_tx_v1_zero_eth_balance_rejected() -> eyre::Result<()> {
         result.is_err(),
         "MorphTx from zero-balance account must be rejected"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn txpool_replacement_enforces_priority_fee_or_price_bump() -> eyre::Result<()> {
+    use alloy_consensus::{SignableTransaction, TxLegacy};
+    use alloy_signer::SignerSync;
+    use morph_node::test_utils::MorphTxBuilder;
+
+    reth_tracing::init_test_tracing();
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+
+    // 1. Seed nonce 0 with a Legacy tx at gasPrice = 10_000_000 wei.
+    let legacy_tx = TxLegacy {
+        chain_id: Some(wallet.chain_id),
+        nonce: 0,
+        gas_price: 10_000_000,
+        gas_limit: 21_000,
+        to: TxKind::Call(Address::with_last_byte(0x42)),
+        value: U256::from(100),
+        input: Bytes::new(),
+    };
+    let legacy_sig = wallet
+        .inner
+        .sign_hash_sync(&legacy_tx.signature_hash())
+        .map_err(|e| eyre::eyre!("{e}"))?;
+    let legacy_raw: Bytes = MorphTxEnvelope::Legacy(legacy_tx.into_signed(legacy_sig))
+        .encoded_2718()
+        .into();
+    node.rpc.inject_tx(legacy_raw).await?;
+
+    // Replacing Legacy(10M) with EIP-1559(maxFee = 12M, tip = 2M) must be rejected as underpriced
+    // because `priority_fee_or_price()` (2M) < 1.1 * 10M (11M).
+    let low_tip_1559 =
+        sign_eip1559_transfer(wallet.chain_id, &wallet.inner, 0, 12_000_000, 2_000_000)?;
+    let err = node
+        .rpc
+        .inject_tx(low_tip_1559)
+        .await
+        .expect_err("Legacy -> EIP-1559 without >=10% priority fee bump must be rejected");
+    assert!(
+        err.to_string().to_lowercase().contains("underpriced"),
+        "expected replacement transaction underpriced error, got: {err}"
+    );
+
+    // Replacing Legacy(10M) with EIP-1559(maxFee = 12M, tip = 11M) succeeds.
+    let bumped_1559 =
+        sign_eip1559_transfer(wallet.chain_id, &wallet.inner, 0, 12_000_000, 11_000_000)?;
+    node.rpc.inject_tx(bumped_1559).await?;
+
+    // Replacing EIP-1559(maxFee = 12M, tip = 11M) with MorphTx(maxFee = 20M, tip = 0) is rejected.
+    let zero_tip_morph = MorphTxBuilder::new(wallet.chain_id, wallet.inner.clone(), 0)
+        .with_v1_eth_fee()
+        .with_fees(20_000_000, 0)
+        .build_signed()?;
+    let err = node
+        .rpc
+        .inject_tx(zero_tip_morph)
+        .await
+        .expect_err("positive-tip EIP-1559 -> zero-tip MorphTx must be rejected");
+    assert!(
+        err.to_string().to_lowercase().contains("underpriced"),
+        "expected replacement transaction underpriced error, got: {err}"
+    );
+
+    let payload = node.advance_block().await?;
+    assert_eq!(payload.block().body().transactions.len(), 1);
     Ok(())
 }

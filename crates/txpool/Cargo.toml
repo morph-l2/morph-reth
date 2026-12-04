@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 # Morph
 morph-chainspec.workspace = true
-morph-evm.workspace = true
+morph-evm = { workspace = true, features = ["std"] }
 morph-primitives = { workspace = true, features = ["reth-codec"] }
 morph-revm.workspace = true
 
@@ -44,5 +44,5 @@ tracing.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
-reth-evm-ethereum.workspace = true
+reth-evm-ethereum = { workspace = true, features = ["std"] }
 reth-provider = { workspace = true, features = ["test-utils"] }

@@ -2,7 +2,7 @@
 
 use crate::{
     CanonicalChain, DEFAULT_BACKFILL_BATCH_BLOCKS, LIVE_LAG_SLO, ReferenceIndexError,
-    ReferenceIndexHandle, ReferenceIndexPhase, ReferenceIndexProgress,
+    ReferenceIndexHandle, ReferenceIndexPhase,
     backfill::{commit_canonical_batch, resolve_jade_first_block},
     db::ReferenceIndexDb,
     reconcile::rollback_suffix,
@@ -15,12 +15,9 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use tokio::sync::{
-    broadcast::{
-        Receiver,
-        error::{RecvError, TryRecvError},
-    },
-    watch,
+use tokio::sync::broadcast::{
+    Receiver,
+    error::{RecvError, TryRecvError},
 };
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
@@ -137,53 +134,20 @@ pub struct ReferenceIndexRuntime<C> {
     config: ReferenceIndexConfig,
     chain: C,
     handle: ReferenceIndexHandle,
-    progress_tx: watch::Sender<ReferenceIndexProgress>,
 }
 
 impl<C: CanonicalChain> ReferenceIndexRuntime<C> {
     /// Create a single-writer runtime and its cloneable RPC query handle.
     pub fn new(config: ReferenceIndexConfig, chain: C) -> (Self, ReferenceIndexHandle) {
-        let (handle, progress_tx) = ReferenceIndexHandle::new_with_progress(config.jade_timestamp);
+        let handle = ReferenceIndexHandle::new(config.jade_timestamp);
         (
             Self {
                 config,
                 chain,
                 handle: handle.clone(),
-                progress_tx,
             },
             handle,
         )
-    }
-
-    fn publish_progress(&self, phase: ReferenceIndexPhase, indexed_to: Option<u64>) {
-        self.handle.set_phase(phase);
-        let _ = self.progress_tx.send(ReferenceIndexProgress {
-            phase,
-            indexed_to,
-            unavailable: phase == ReferenceIndexPhase::Unavailable,
-        });
-    }
-
-    fn set_phase(&self, phase: ReferenceIndexPhase) {
-        let current = *self.progress_tx.borrow();
-        let changed = current.phase != phase;
-        self.handle.set_phase(phase);
-        if changed {
-            let _ = self.progress_tx.send(ReferenceIndexProgress {
-                phase,
-                indexed_to: current.indexed_to,
-                unavailable: phase == ReferenceIndexPhase::Unavailable,
-            });
-        }
-    }
-
-    fn set_indexed_to(&self, indexed_to: Option<u64>) {
-        let phase = self.handle.phase();
-        let _ = self.progress_tx.send(ReferenceIndexProgress {
-            phase,
-            indexed_to,
-            unavailable: phase == ReferenceIndexPhase::Unavailable,
-        });
     }
 
     fn open_db(&self) -> Result<ReferenceIndexDb, ReferenceIndexError> {
@@ -195,9 +159,7 @@ impl<C: CanonicalChain> ReferenceIndexRuntime<C> {
             self.config.chain_id,
             self.config.genesis_hash,
         )?;
-        let indexed_to = db.indexed_to()?;
         self.handle.install_db(db.clone());
-        self.set_indexed_to(indexed_to);
         Ok(db)
     }
 
@@ -225,7 +187,7 @@ impl<C: CanonicalChain> ReferenceIndexRuntime<C> {
             return Ok(());
         }
 
-        self.set_phase(ReferenceIndexPhase::Repairing);
+        self.handle.set_phase(ReferenceIndexPhase::Repairing);
         self.handle.metrics().reorgs_total.increment(1);
         // A finalized block can never be reorged, so the rewind never needs to
         // go below it — bounding the scan (and the retained `IndexedBlocks`
@@ -256,9 +218,7 @@ impl<C: CanonicalChain> ReferenceIndexRuntime<C> {
 
         let ancestor =
             ancestor.ok_or(ReferenceIndexError::ManualRebuildRequired { jade_first_block })?;
-        rollback_suffix(db, Some(ancestor), DEFAULT_BACKFILL_BATCH_BLOCKS)?;
-        self.set_indexed_to(Some(ancestor));
-        Ok(())
+        rollback_suffix(db, Some(ancestor), DEFAULT_BACKFILL_BATCH_BLOCKS)
     }
 
     /// Perform one synchronous reconciliation/backfill turn.
@@ -271,7 +231,7 @@ impl<C: CanonicalChain> ReferenceIndexRuntime<C> {
             // cursor-vs-tip comparison surface `IndexBehind` — which tells clients
             // to retry — instead of `IndexUnavailable`, which tells them to stop.
             if error.requires_manual_rebuild() {
-                self.set_phase(ReferenceIndexPhase::Unavailable);
+                self.handle.set_phase(ReferenceIndexPhase::Unavailable);
             }
         }
         result
@@ -282,16 +242,16 @@ impl<C: CanonicalChain> ReferenceIndexRuntime<C> {
         let head = self.chain.head()?;
         if head.timestamp < self.config.jade_timestamp {
             self.handle.metrics().lag_blocks.set(0.0);
-            self.set_phase(ReferenceIndexPhase::PreJade);
+            self.handle.set_phase(ReferenceIndexPhase::PreJade);
             return Ok(());
         }
         if defer {
-            let indexed_to = db.indexed_to()?;
+            let indexed_to = db.indexed_to()?.unwrap_or_default();
             self.handle
                 .metrics()
                 .lag_blocks
-                .set(head.number.saturating_sub(indexed_to.unwrap_or_default()) as f64);
-            self.publish_progress(ReferenceIndexPhase::Deferred, indexed_to);
+                .set(head.number.saturating_sub(indexed_to) as f64);
+            self.handle.set_phase(ReferenceIndexPhase::Deferred);
             return Ok(());
         }
 
@@ -306,15 +266,15 @@ impl<C: CanonicalChain> ReferenceIndexRuntime<C> {
         };
         let finalized = self.chain.finalized_block_number()?;
         self.reconcile_cursor(&db, jade_first_block, finalized, head)?;
-        let indexed_to = db.indexed_to()?;
-        let start = indexed_to.map_or(jade_first_block, |cursor| cursor.saturating_add(1));
+        let cursor = db.indexed_to()?;
+        let start = cursor.map_or(jade_first_block, |cursor| cursor.saturating_add(1));
         if start > head.number {
             self.handle.metrics().lag_blocks.set(0.0);
-            self.publish_progress(ReferenceIndexPhase::Live, indexed_to);
+            self.handle.set_phase(ReferenceIndexPhase::Live);
             return Ok(());
         }
 
-        self.publish_progress(ReferenceIndexPhase::Backfill, indexed_to);
+        self.handle.set_phase(ReferenceIndexPhase::Backfill);
         let end = start
             .saturating_add(DEFAULT_BACKFILL_BATCH_BLOCKS - 1)
             .min(head.number);
@@ -326,12 +286,33 @@ impl<C: CanonicalChain> ReferenceIndexRuntime<C> {
                 blocks.len()
             )));
         }
+        // Verify cursor-to-batch and intra-batch parent linkage so a TOCTOU
+        // reorg between `reconcile_cursor` and `canonical_blocks` aborts and
+        // retries instead of splicing a new branch onto an orphaned prefix.
+        if let Some(cursor) = cursor {
+            let indexed_cursor_hash = db.indexed_block_hash(cursor)?.ok_or_else(|| {
+                ReferenceIndexError::CorruptMetadata(
+                    "durable cursor is missing an IndexedBlocks hash",
+                )
+            })?;
+            if blocks[0].parent_hash != indexed_cursor_hash {
+                return Err(ReferenceIndexError::Other(eyre::eyre!(
+                    "canonical chain reorged before backfill batch at {start}: parent hash {} does not match indexed cursor {cursor} ({indexed_cursor_hash})",
+                    blocks[0].parent_hash
+                )));
+            }
+        }
         for (offset, block) in blocks.iter().enumerate() {
             let expected_number = start + offset as u64;
             let canonical_hash = self.chain.canonical_hash(expected_number)?;
             if block.number != expected_number || canonical_hash != Some(block.hash) {
                 return Err(ReferenceIndexError::Other(eyre::eyre!(
                     "canonical block changed while reading backfill batch at {expected_number}"
+                )));
+            }
+            if offset > 0 && block.parent_hash != blocks[offset - 1].hash {
+                return Err(ReferenceIndexError::Other(eyre::eyre!(
+                    "canonical parent hash mismatch inside backfill batch at {expected_number}"
                 )));
             }
         }
@@ -343,16 +324,13 @@ impl<C: CanonicalChain> ReferenceIndexRuntime<C> {
         if lag > LIVE_LAG_SLO {
             debug!(target: TARGET, lag, slo = LIVE_LAG_SLO, "reference index remains behind its live-lag SLO");
         }
-        let next_phase = if end == current_head.number
+        if end == current_head.number
             && blocks
                 .last()
                 .is_some_and(|block| block.hash == current_head.hash)
         {
-            ReferenceIndexPhase::Live
-        } else {
-            ReferenceIndexPhase::Backfill
-        };
-        self.publish_progress(next_phase, Some(end));
+            self.handle.set_phase(ReferenceIndexPhase::Live);
+        }
         Ok(())
     }
 
@@ -569,23 +547,50 @@ mod tests {
 
     impl TestChain {
         fn linear(count: u64, first_timestamp: u64) -> Self {
-            let blocks = (0..count)
-                .map(|number| CanonicalBlock {
+            let mut blocks = Vec::with_capacity(count as usize);
+            let mut parent_hash = B256::ZERO;
+            for number in 0..count {
+                let hash = B256::with_last_byte(number as u8);
+                blocks.push(CanonicalBlock {
                     number,
-                    hash: B256::with_last_byte(number as u8),
+                    hash,
+                    parent_hash,
                     timestamp: first_timestamp + number,
                     transactions: Vec::new(),
-                })
-                .collect();
+                });
+                parent_hash = hash;
+            }
             Self {
                 blocks: Arc::new(RwLock::new(blocks)),
                 finalized: Arc::new(RwLock::new(None)),
             }
         }
 
+        fn push_next(&self) {
+            let mut blocks = self.blocks.write();
+            let last = blocks.last().expect("non-empty test chain");
+            let number = last.number + 1;
+            let parent_hash = last.hash;
+            let timestamp = last.timestamp + 1;
+            blocks.push(CanonicalBlock {
+                number,
+                hash: B256::with_last_byte(number as u8),
+                parent_hash,
+                timestamp,
+                transactions: Vec::new(),
+            });
+        }
+
         fn replace_suffix(&self, from: u64) {
-            for block in self.blocks.write().iter_mut().skip(from as usize) {
-                block.hash = B256::repeat_byte(0x80 | block.number as u8);
+            let mut blocks = self.blocks.write();
+            for index in (from as usize)..blocks.len() {
+                let number = blocks[index].number;
+                blocks[index].hash = B256::repeat_byte(0x80 | number as u8);
+                blocks[index].parent_hash = if index == 0 {
+                    B256::ZERO
+                } else {
+                    blocks[index - 1].hash
+                };
             }
         }
 
@@ -910,62 +915,147 @@ mod tests {
         assert_eq!(handle.db().unwrap().indexed_block_hash(0).unwrap(), None);
     }
 
-    #[tokio::test]
-    async fn watch_progress_notifies_on_commit_phase_transition_unavailable_and_drop() {
+    #[derive(Clone, Debug)]
+    struct ReorgOnBatchReadChain {
+        inner: TestChain,
+        reorg_from: u64,
+        fired: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl CanonicalChain for ReorgOnBatchReadChain {
+        fn head(&self) -> Result<CanonicalTip, ReferenceIndexError> {
+            self.inner.head()
+        }
+
+        fn canonical_hash(&self, number: u64) -> Result<Option<B256>, ReferenceIndexError> {
+            self.inner.canonical_hash(number)
+        }
+
+        fn block_timestamp(&self, number: u64) -> Result<Option<u64>, ReferenceIndexError> {
+            self.inner.block_timestamp(number)
+        }
+
+        fn finalized_block_number(&self) -> Result<Option<u64>, ReferenceIndexError> {
+            self.inner.finalized_block_number()
+        }
+
+        fn canonical_blocks(
+            &self,
+            range: RangeInclusive<u64>,
+        ) -> Result<Vec<CanonicalBlock>, ReferenceIndexError> {
+            // Simulate a reorg landing after `reconcile_cursor` already verified
+            // the previous cursor hash, right before the next batch is read.
+            if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.inner.replace_suffix(self.reorg_from);
+            }
+            self.inner.canonical_blocks(range)
+        }
+    }
+
+    #[test]
+    fn toctou_reorg_between_reconcile_and_batch_read_aborts_and_repairs_without_splicing() {
         let dir = tempfile::tempdir().unwrap();
-        let chain = TestChain::linear(10, 200);
+        let base = TestChain::linear(5, 200);
+        let chain = ReorgOnBatchReadChain {
+            inner: base.clone(),
+            reorg_from: 4,
+            fired: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
         let config = ReferenceIndexConfig::new(dir.path(), 2818, B256::ZERO, 200);
         let (mut runtime, handle) = ReferenceIndexRuntime::new(config, chain.clone());
-        let mut rx = handle.subscribe_progress();
 
-        assert_eq!(
-            *rx.borrow(),
-            ReferenceIndexProgress {
-                phase: ReferenceIndexPhase::Opening,
-                indexed_to: None,
-                unavailable: false,
-            }
-        );
-
-        // Initial backfill + live commit notifies watchers with cursor height.
+        // Index blocks 0..=4 on branch A.
         runtime.synchronize_once(false).unwrap();
-        rx.changed().await.unwrap();
+        assert_eq!(handle.phase(), ReferenceIndexPhase::Live);
+        let old_block4_hash = base.canonical_hash(4).unwrap().unwrap();
         assert_eq!(
-            *rx.borrow(),
-            ReferenceIndexProgress {
-                phase: ReferenceIndexPhase::Live,
-                indexed_to: Some(9),
-                unavailable: false,
-            }
+            handle.db().unwrap().indexed_block_hash(4).unwrap(),
+            Some(old_block4_hash)
         );
 
-        // Transition to Deferred notifies watchers while preserving cursor height.
-        runtime.synchronize_once(true).unwrap();
-        rx.changed().await.unwrap();
-        assert_eq!(
-            *rx.borrow(),
-            ReferenceIndexProgress {
-                phase: ReferenceIndexPhase::Deferred,
-                indexed_to: Some(9),
-                unavailable: false,
-            }
-        );
+        // Advance branch A to block 5, then arm the TOCTOU reorg at block 4
+        // so `canonical_blocks(5..=5)` returns B5 (parent B4 != A4) while
+        // `canonical_hash(5)` matches B5.
+        base.push_next();
+        chain
+            .fired
+            .store(false, std::sync::atomic::Ordering::SeqCst);
 
-        // Unrecoverable reorg notifies watchers with Unavailable.
-        chain.replace_suffix(0);
-        let _ = runtime.synchronize_once(false).unwrap_err();
-        rx.changed().await.unwrap();
-        assert_eq!(
-            *rx.borrow(),
-            ReferenceIndexProgress {
-                phase: ReferenceIndexPhase::Unavailable,
-                indexed_to: Some(9),
-                unavailable: true,
-            }
+        let err = runtime.synchronize_once(false).unwrap_err();
+        assert!(
+            err.to_string().contains("does not match indexed cursor 4"),
+            "unexpected error: {err}"
         );
+        assert!(
+            !err.requires_manual_rebuild(),
+            "TOCTOU reorg must be retried rather than marking index unavailable"
+        );
+        // Must not have spliced B5 onto A4.
+        let db = handle.db().unwrap();
+        assert_eq!(db.indexed_to().unwrap(), Some(4));
+        assert_eq!(db.indexed_block_hash(4).unwrap(), Some(old_block4_hash));
+        assert_eq!(db.indexed_block_hash(5).unwrap(), None);
 
-        // Dropping the runtime drops the exclusive watch sender and wakes waiters immediately.
-        drop(runtime);
-        assert!(rx.changed().await.is_err());
+        // Next turn reconciles away A4 and indexes B4..=B5 cleanly.
+        runtime.synchronize_once(false).unwrap();
+        assert_eq!(handle.phase(), ReferenceIndexPhase::Live);
+        assert_eq!(db.indexed_to().unwrap(), Some(5));
+        assert_eq!(
+            db.indexed_block_hash(4).unwrap(),
+            base.canonical_hash(4).unwrap()
+        );
+        assert_eq!(
+            db.indexed_block_hash(5).unwrap(),
+            base.canonical_hash(5).unwrap()
+        );
+        assert_ne!(db.indexed_block_hash(4).unwrap(), Some(old_block4_hash));
+    }
+
+    #[derive(Clone, Debug)]
+    struct BrokenParentBatchChain(TestChain);
+
+    impl CanonicalChain for BrokenParentBatchChain {
+        fn head(&self) -> Result<CanonicalTip, ReferenceIndexError> {
+            self.0.head()
+        }
+
+        fn canonical_hash(&self, number: u64) -> Result<Option<B256>, ReferenceIndexError> {
+            self.0.canonical_hash(number)
+        }
+
+        fn block_timestamp(&self, number: u64) -> Result<Option<u64>, ReferenceIndexError> {
+            self.0.block_timestamp(number)
+        }
+
+        fn finalized_block_number(&self) -> Result<Option<u64>, ReferenceIndexError> {
+            self.0.finalized_block_number()
+        }
+
+        fn canonical_blocks(
+            &self,
+            range: RangeInclusive<u64>,
+        ) -> Result<Vec<CanonicalBlock>, ReferenceIndexError> {
+            let mut blocks = self.0.canonical_blocks(range)?;
+            if let Some(second) = blocks.get_mut(1) {
+                second.parent_hash = B256::repeat_byte(0xee);
+            }
+            Ok(blocks)
+        }
+    }
+
+    #[test]
+    fn intra_batch_parent_hash_mismatch_aborts_without_committing() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = BrokenParentBatchChain(TestChain::linear(4, 200));
+        let config = ReferenceIndexConfig::new(dir.path(), 2818, B256::ZERO, 200);
+        let (mut runtime, handle) = ReferenceIndexRuntime::new(config, chain);
+
+        let err = runtime.synchronize_once(false).unwrap_err();
+        assert!(
+            err.to_string().contains("parent hash mismatch"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(handle.phase(), ReferenceIndexPhase::Backfill);
+        assert_eq!(handle.db().unwrap().indexed_to().unwrap(), None);
     }
 }

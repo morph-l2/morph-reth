@@ -109,6 +109,9 @@ fn build_registry(eip7702: bool) -> TxRegistry<MorphEvmTypes, TxResult<MorphEvmT
 /// The token fee charged by [`prepare`], needed again to refund unused gas.
 #[derive(Clone, Copy, Debug)]
 struct AppliedTokenFee {
+    /// Fee token identifier in `L2TokenRegistry`, used to reload the live `(token_address,
+    /// balance_slot)` routing target during post-execution reimbursement (`[MR-03]`).
+    token_id: u16,
     /// Registry data of the fee token, so that the deduction and the refund use the same
     /// `price_ratio`/`scale`, matching go-ethereum's `st.feeRate`/`st.tokenScale`.
     info: TokenFeeInfo,
@@ -457,12 +460,32 @@ struct ChargedFee {
     sender_nonce: u64,
 }
 
+/// Whether the transaction is an RPC simulation of an unsigned call that carries no encoding.
+///
+/// Upstream `eth_simulateV1` executes each call in an empty `WithEncoded` envelope and treats
+/// that as carrying no L1 cost on an L2 (`simulate::execute_transactions`). Morph's post-Curie
+/// formula still charges a commit fee for zero bytes, so such calls are priced at zero L1 fee
+/// here. `MorphBlockExecutor` gives `validation: true` simulations a placeholder-signature
+/// encoding, so only `validation: false` simulations reach the handler unencoded.
+///
+/// EIP-3607 is never disabled during consensus execution, where every transaction carries its
+/// signed encoding, so a missing encoding there is still priced by the formula instead of
+/// silently becoming free.
+#[inline]
+fn is_unencoded_rpc_simulation(host: &MorphEvm<'_>, tx: &MorphTxEnv) -> bool {
+    !host.feature(EvmFeatures::EIP3607)
+        && tx.rlp_bytes.as_ref().is_none_or(|bytes| bytes.is_empty())
+}
+
 /// Fetches the L1 data fee parameters for this transaction and prices it.
 ///
 /// Must NOT use a per-block cache because the oracle can be updated by a regular transaction
 /// (from the external gas-oracle service) within the same block. Subsequent user txs must see
 /// the updated fee parameters, matching go-ethereum's per-tx `L1BlockInfo` read.
 fn l1_data_fee(host: &mut MorphEvm<'_>, tx: &MorphTxEnv) -> HandlerResult<U256> {
+    if is_unencoded_rpc_simulation(host, tx) {
+        return Ok(U256::ZERO);
+    }
     let hardfork = host.config_spec_id();
     let state = host.state_mut();
     let l1_block_info = L1BlockInfo::try_fetch_with(
@@ -628,6 +651,7 @@ fn deduct_token_fee(
     Ok(ChargedFee {
         l1_data_fee,
         token_fee: Some(AppliedTokenFee {
+            token_id,
             info: token_fee_info,
             rounding_credit,
             refund_counter,
@@ -662,8 +686,10 @@ fn cool_loaded_state(state: &mut State<'_>) {
 
 /// Reimburse unused gas fees in ERC20 tokens.
 ///
-/// Uses the token data cached from the deduction phase to ensure a consistent
-/// price_ratio/scale, matching go-ethereum's `st.feeRate`/`st.tokenScale`.
+/// Uses the exchange rate (`price_ratio`/`scale`) cached from the deduction phase
+/// (matching go-ethereum's `st.feeRate`/`st.tokenScale`), while reloading the live
+/// `(token_address, balance_slot)` routing target from `L2TokenRegistry` so mid-transaction
+/// registry updates match go-ethereum's `refundGas()` (`[MR-03]`).
 fn reimburse_token_fee(
     host: &mut MorphEvm<'_>,
     caller: Address,
@@ -674,6 +700,7 @@ fn reimburse_token_fee(
     let beneficiary = host.block().beneficiary;
     let hardfork = host.config_spec_id();
     let AppliedTokenFee {
+        token_id,
         info,
         rounding_credit,
         ..
@@ -703,15 +730,27 @@ fn reimburse_token_fee(
         return Ok(());
     }
 
+    // Reload the live `(token_address, balance_slot)` from `L2TokenRegistry` without
+    // re-checking `is_active` (matching go-ethereum's `fees.GetTokenInfo` inside `refundGas`).
+    let state = host.state_mut();
+    let Some((live_token_address, live_balance_slot)) =
+        TokenRegistryEntry::load_transfer_target_with(
+            |address, slot| state.storage_slot_untracked(&address, &slot),
+            token_id,
+        )?
+    else {
+        return Ok(());
+    };
+
     // Attempt token refund. Matches go-ethereum's refundGas() which silently logs
     // and continues on failure: "Continue execution even if refund fails - refund
     // should not cause transaction to fail" (state_transition.go:698).
-    let refund_result = if let Some(balance_slot) = info.balance_slot {
+    let refund_result = if let Some(balance_slot) = live_balance_slot {
         transfer_erc20_with_slot(
             host,
             beneficiary,
             caller,
-            info.token_address,
+            live_token_address,
             token_amount_required,
             balance_slot,
         )
@@ -720,7 +759,7 @@ fn reimburse_token_fee(
             host,
             beneficiary,
             caller,
-            info.token_address,
+            live_token_address,
             token_amount_required,
             None,
         )
@@ -735,7 +774,7 @@ fn reimburse_token_fee(
         }
         tracing::error!(
             target: "morph::evm",
-            token = %info.token_address,
+            token = %live_token_address,
             %err,
             "failed to refund alt token gas, continuing execution"
         );
@@ -1173,6 +1212,7 @@ mod tests {
             U256::from(1),
             1_000,
             AppliedTokenFee {
+                token_id: 1,
                 info: TokenFeeInfo {
                     token_address: REFUND_PROBE_TOKEN,
                     is_active: true,
@@ -1192,6 +1232,14 @@ mod tests {
     fn token_db_with_code(code: Bytes) -> InMemoryDB {
         let mut inner = InMemoryDB::default();
         insert_contract(&mut inner, REFUND_PROBE_TOKEN, code);
+        let mut token_id_bytes = [0u8; 32];
+        token_id_bytes[30..32].copy_from_slice(&1u16.to_be_bytes());
+        let base = crate::token_fee::compute_mapping_slot(U256::from(151), &token_id_bytes);
+        inner.insert_account_storage(
+            &crate::token_fee::L2_TOKEN_REGISTRY_ADDRESS,
+            &base,
+            &U256::from_be_bytes(REFUND_PROBE_TOKEN.into_word().0),
+        );
         inner
     }
 
@@ -3450,6 +3498,7 @@ mod refund_rounding_tests {
     fn evm_after_deduction(spec: MorphHardfork) -> MorphEvm<'static> {
         let mut db = InMemoryDB::default();
         db.insert_account_info(&TOKEN, AccountInfo::default());
+        register_slot_mode_token(&mut db);
         db.insert_account_storage(&TOKEN, &slot_of(BENEFICIARY), &U256::from(VAULT_BALANCE));
         db.insert_account_storage(&TOKEN, &slot_of(CALLER), &U256::ZERO);
 
@@ -3472,6 +3521,7 @@ mod refund_rounding_tests {
             U256::from(1),
             gas_left,
             AppliedTokenFee {
+                token_id: FEE_TOKEN_ID,
                 info: TokenFeeInfo {
                     token_address: TOKEN,
                     is_active: true,
@@ -3647,6 +3697,7 @@ mod refund_rounding_tests {
             gas_price,
             unused_gas,
             AppliedTokenFee {
+                token_id: FEE_TOKEN_ID,
                 info: TokenFeeInfo {
                     token_address: TOKEN,
                     is_active: true,
@@ -3918,5 +3969,266 @@ mod refund_rounding_tests {
         env.version.features.remove(EvmFeatures::PRIORITY_FEE_CHECK);
         let evm_no_prio_check = morph_evm(InMemoryDB::default(), env);
         assert!(validate_env(&evm_no_prio_check, &high_tip_tx).is_ok());
+    }
+
+    #[test]
+    fn unencoded_rpc_simulation_charges_zero_l1_fee_only_when_eip3607_disabled() {
+        use crate::l1block::{
+            GPO_BLOB_SCALAR_SLOT, GPO_COMMIT_SCALAR_SLOT, GPO_IS_CURIE_SLOT, GPO_L1_BASE_FEE_SLOT,
+            GPO_L1_BLOB_BASE_FEE_SLOT, L1_GAS_PRICE_ORACLE_ADDRESS,
+        };
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_storage(
+            &L1_GAS_PRICE_ORACLE_ADDRESS,
+            &GPO_L1_BASE_FEE_SLOT,
+            &U256::from(10_000_000_000u64),
+        );
+        db.insert_account_storage(
+            &L1_GAS_PRICE_ORACLE_ADDRESS,
+            &GPO_L1_BLOB_BASE_FEE_SLOT,
+            &U256::from(5_000_000_000u64),
+        );
+        db.insert_account_storage(
+            &L1_GAS_PRICE_ORACLE_ADDRESS,
+            &GPO_COMMIT_SCALAR_SLOT,
+            &U256::from(230_760_020_821u64),
+        );
+        db.insert_account_storage(
+            &L1_GAS_PRICE_ORACLE_ADDRESS,
+            &GPO_BLOB_SCALAR_SLOT,
+            &U256::from(417_565_260u64),
+        );
+        db.insert_account_storage(
+            &L1_GAS_PRICE_ORACLE_ADDRESS,
+            &GPO_IS_CURIE_SLOT,
+            &U256::from(1u64),
+        );
+
+        let unencoded_tx = MorphTxEnv {
+            rlp_bytes: Some(Bytes::new()),
+            ..Default::default()
+        };
+
+        // Consensus (`EIP3607` enabled): even an empty rlp_bytes still charges Curie commit fee.
+        let mut consensus_evm = morph_evm(
+            db.clone(),
+            morph_evm_env(MorphHardfork::Celadon, 1, 30_000_000, block()),
+        );
+        assert!(l1_data_fee(&mut consensus_evm, &unencoded_tx).unwrap() > U256::ZERO);
+
+        // RPC `validation: false` simulation (`!EIP3607` and empty `rlp_bytes`): zero L1 fee.
+        let mut sim_env = morph_evm_env(MorphHardfork::Celadon, 1, 30_000_000, block());
+        sim_env.version.features.remove(EvmFeatures::EIP3607);
+        let mut sim_evm = morph_evm(db, sim_env);
+        assert_eq!(
+            l1_data_fee(&mut sim_evm, &unencoded_tx).unwrap(),
+            U256::ZERO
+        );
+    }
+
+    /// `[MR-03]` When the main transaction frame updates `L2TokenRegistry` for its own
+    /// `fee_token_id`, `reimburse_token_fee` must reload the live `(token_address, balance_slot)`
+    /// target while preserving the deduction-time `price_ratio` and `scale` (and skipping
+    /// reimbursement cleanly if `token_address` was cleared to zero).
+    #[test]
+    fn reimburse_token_fee_reloads_live_registry_target_and_keeps_charged_rate() {
+        use crate::token_fee::{L2_TOKEN_REGISTRY_ADDRESS, compute_mapping_slot};
+        use alloy_consensus::transaction::Recovered;
+        use alloy_primitives::bytes;
+        use evm2::evm::AccountInfo;
+
+        const TOKEN_ID: u16 = 1;
+        let caller = address!("1000000000000000000000000000000000000011");
+        let fee_vault = address!("530000000000000000000000000000000000000a");
+        let token_a = address!("53000000000000000000000000000000000000a1");
+        let token_b = address!("53000000000000000000000000000000000000b2");
+
+        let mut token_key = [0u8; 32];
+        token_key[30..32].copy_from_slice(&TOKEN_ID.to_be_bytes());
+        let reg_base = compute_mapping_slot(U256::from(151u64), &token_key);
+        let price_slot = compute_mapping_slot(U256::from(153u64), &token_key);
+
+        let addr_word = |addr: Address| -> U256 {
+            let mut w = [0u8; 32];
+            w[12..32].copy_from_slice(addr.as_slice());
+            U256::from_be_bytes(w)
+        };
+
+        // Registry runtime: writes up to four `(slot, value)` pairs from calldata:
+        // loop over 64-byte chunks, `SSTORE(CALLDATALOAD(offset), CALLDATALOAD(offset + 32))`.
+        // Simpler fixed 4-write runtime (256 bytes calldata):
+        //   0x00: 6020 35 5f 35 55       SSTORE(cd[0],   cd[32])
+        //   0x06: 6060 35 6040 35 55     SSTORE(cd[64],  cd[96])
+        //   0x0d: 60a0 35 6080 35 55     SSTORE(cd[128], cd[160])
+        //   0x14: 60e0 35 60c0 35 55 00  SSTORE(cd[192], cd[224]); STOP
+        let registry_writer = bytes!("6020355f35556060356040355560a0356080355560e03560c0355500");
+
+        // Call-mode `token_b` runtime: minimal stateful ERC-20 storing balances directly at slot
+        // `uint256(uint160(addr))`, handling `balanceOf(address)` (`0x70a08231`) and
+        // `transfer(address,uint256)` (`0xa9059cbb`, updating both balances, emitting `LOG1`
+        // `Transfer` with `amount`, and returning `true`).
+        let call_token_b_code = bytes!(
+            "5f355f1a607014604c57602435803354033355806004355401600435555f527fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60205fa160015f5260205ff35b600435545f5260205ff3"
+        );
+
+        let build_base_db = || {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &L2_TOKEN_REGISTRY_ADDRESS,
+                AccountInfo::default().with_code(Bytecode::new_legacy(registry_writer.clone())),
+            );
+            // Initial registry state for TOKEN_ID = 1:
+            // - tokenAddress = token_a
+            // - balanceSlot raw = 1 (Slot mode at mapping slot 0)
+            // - decimals = 18, isActive = true (`0x1201`)
+            // - scale = 1, priceRatio = 2 (1 token = 2 wei)
+            db.insert_account_storage(&L2_TOKEN_REGISTRY_ADDRESS, &reg_base, &addr_word(token_a));
+            db.insert_account_storage(
+                &L2_TOKEN_REGISTRY_ADDRESS,
+                &(reg_base + U256::from(1u64)),
+                &U256::from(1u64),
+            );
+            db.insert_account_storage(
+                &L2_TOKEN_REGISTRY_ADDRESS,
+                &(reg_base + U256::from(2u64)),
+                &U256::from(0x1201u64),
+            );
+            db.insert_account_storage(
+                &L2_TOKEN_REGISTRY_ADDRESS,
+                &(reg_base + U256::from(3u64)),
+                &U256::from(1u64),
+            );
+            db.insert_account_storage(&L2_TOKEN_REGISTRY_ADDRESS, &price_slot, &U256::from(2u64));
+
+            // Fund caller with 1_000_000 units in `token_a` slot-0 mapping.
+            let caller_slot_a = compute_mapping_slot_for_address(U256::ZERO, caller);
+            db.insert_account_storage(&token_a, &caller_slot_a, &U256::from(1_000_000u64));
+            db.insert_account_info(
+                &token_b,
+                AccountInfo::default().with_code(Bytecode::new_legacy(call_token_b_code.clone())),
+            );
+            // Seed `fee_vault` on `token_b` so Call-mode reimbursement can transfer from vault -> caller.
+            db.insert_account_storage(&token_b, &addr_word(fee_vault), &U256::from(1_000_000u64));
+            db
+        };
+
+        let make_calldata = |pairs: [(U256, U256); 4]| -> Bytes {
+            let mut out = Vec::with_capacity(256);
+            for (slot, val) in pairs {
+                out.extend_from_slice(&slot.to_be_bytes::<32>());
+                out.extend_from_slice(&val.to_be_bytes::<32>());
+            }
+            Bytes::from(out)
+        };
+
+        let mut blk = block();
+        blk.beneficiary = fee_vault;
+        blk.basefee = U256::from(10u64);
+
+        // 1. Mid-tx switch from Slot-mode `token_a` to Call-mode `token_b`, while ALSO setting
+        //    `isActive = false` and `priceRatio = 0` in storage:
+        //    - Deduction took `ceil(200_000 * 10 * 1 / 2) = 1_000_000` from `token_a` slot 0.
+        //    - Reimbursement must route to Call-mode `token_b` (emitting 1 `Transfer` log on
+        //      `token_b` with the exact pre-charged rate `unused_gas * 10 / 2`, NOT touching
+        //      `token_a`'s caller slot back above 0), and receipt `ext.token_fee_info` keeps
+        //      the deduction-time `price_ratio = 2`.
+        let calldata_switch = make_calldata([
+            (reg_base, addr_word(token_b)),
+            (reg_base + U256::from(1u64), U256::ZERO), // balanceSlot raw = 0 -> Call mode
+            (reg_base + U256::from(2u64), U256::from(0x1200u64)), // isActive = false
+            (price_slot, U256::ZERO),                  // priceRatio = 0
+        ]);
+        let tx_switch = Recovered::new_unchecked(
+            MorphTxEnv {
+                tx_type: MORPH_TX_TYPE_ID,
+                chain_id: Some(1),
+                kind: TxKind::Call(L2_TOKEN_REGISTRY_ADDRESS),
+                gas_limit: 200_000,
+                gas_price: 10,
+                gas_priority_fee: Some(0),
+                data: calldata_switch,
+                fee_token_id: Some(TOKEN_ID),
+                ..Default::default()
+            },
+            caller,
+        );
+        let mut evm = morph_evm(
+            build_base_db(),
+            morph_evm_env(MorphHardfork::Celadon, 1, 30_000_000, blk),
+        );
+        let result = evm
+            .transact(&tx_switch)
+            .expect("switch tx must succeed")
+            .commit();
+        assert!(result.status);
+        let unused_gas = 200_000 - result.tx_gas_used();
+        let expected_refund_tokens = U256::from(unused_gas) * U256::from(10u64) / U256::from(2u64);
+        assert!(expected_refund_tokens > U256::ZERO);
+
+        // `token_b` emitted the Call-mode refund log with `expected_refund_tokens` and credited caller.
+        assert_eq!(result.logs.len(), 1);
+        assert_eq!(result.logs[0].address, token_b);
+        assert_eq!(
+            U256::from_be_slice(result.logs[0].data.data.as_ref()),
+            expected_refund_tokens
+        );
+        assert_eq!(
+            evm.state_mut()
+                .storage_slot_untracked(&token_b, &addr_word(caller))
+                .unwrap(),
+            expected_refund_tokens
+        );
+        // `token_a` caller slot remains 0 (refund did NOT go back to stale `token_a`).
+        let caller_slot_a = compute_mapping_slot_for_address(U256::ZERO, caller);
+        assert_eq!(
+            evm.state_mut()
+                .storage_slot_untracked(&token_a, &caller_slot_a)
+                .unwrap(),
+            U256::ZERO
+        );
+        assert_eq!(
+            result.ext.token_fee_info.unwrap().price_ratio,
+            U256::from(2u64)
+        );
+
+        // 2. Mid-tx clearing `tokenAddress = Address::ZERO` skips reimbursement cleanly.
+        let calldata_clear = make_calldata([
+            (reg_base, U256::ZERO),
+            (reg_base + U256::from(1u64), U256::ZERO),
+            (reg_base + U256::from(2u64), U256::ZERO),
+            (price_slot, U256::ZERO),
+        ]);
+        let tx_clear = Recovered::new_unchecked(
+            MorphTxEnv {
+                tx_type: MORPH_TX_TYPE_ID,
+                chain_id: Some(1),
+                kind: TxKind::Call(L2_TOKEN_REGISTRY_ADDRESS),
+                gas_limit: 200_000,
+                gas_price: 10,
+                gas_priority_fee: Some(0),
+                data: calldata_clear,
+                fee_token_id: Some(TOKEN_ID),
+                ..Default::default()
+            },
+            caller,
+        );
+        let mut evm_clear = morph_evm(
+            build_base_db(),
+            morph_evm_env(MorphHardfork::Celadon, 1, 30_000_000, blk),
+        );
+        let clear_res = evm_clear
+            .transact(&tx_clear)
+            .expect("clearing tokenAddress mid-tx must not fail tx")
+            .commit();
+        assert!(clear_res.status);
+        assert!(clear_res.logs.is_empty());
+        assert_eq!(
+            evm_clear
+                .state_mut()
+                .storage_slot_untracked(&token_a, &caller_slot_a)
+                .unwrap(),
+            U256::ZERO
+        );
     }
 }

@@ -43,7 +43,7 @@ where
         // Initialize both the pool's and validator's block gas limit from the current
         // canonical tip (falling back to genesis on a fresh DB) so transactions with gas
         // above Ethereum's default 30M are not rejected during the startup window before
-        // the first `set_block_info` update.
+        // the first `set_block_info` update, while preserving an explicit `--txpool.gas-limit`.
         let tip_gas_limit = ctx
             .provider()
             .best_block_number()
@@ -51,7 +51,9 @@ where
             .and_then(|num| ctx.provider().header_by_number(num).ok().flatten())
             .map(|header| header.gas_limit())
             .unwrap_or_else(|| ctx.chain_spec().inner.genesis().gas_limit);
-        pool_config.gas_limit = tip_gas_limit;
+        if pool_config.gas_limit == reth_transaction_pool::PoolConfig::default().gas_limit {
+            pool_config.gas_limit = tip_gas_limit;
+        }
 
         // Use in-memory blob store (Morph doesn't support EIP-4844 blobs)
         let blob_store = InMemoryBlobStore::default();

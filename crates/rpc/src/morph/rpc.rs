@@ -42,9 +42,8 @@ pub trait MorphRpc {
     /// progress is reported as `"reference index is behind"`.
     ///
     /// Runs asynchronously: each MDBX/provider read executes on Tokio's
-    /// blocking pool, while any bounded steady-state catch-up wait parks on
-    /// the index runtime's `watch` progress channel without holding a blocking
-    /// thread or polling MDBX.
+    /// blocking pool, while the bounded steady-state catch-up wait sleeps
+    /// asynchronously between polls without holding a blocking thread.
     #[method(name = "getTransactionHashesByReference")]
     async fn get_transaction_hashes_by_reference(
         &self,
