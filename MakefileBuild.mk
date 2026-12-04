@@ -13,10 +13,6 @@ CARGO_TARGET_DIR ?= target
 # diagnostics. `maxperf` remains available for throughput-sensitive builds.
 PROFILE          ?= reproducible
 
-# Production EC2 binaries intentionally use the default x86_64 CPU baseline.
-# Keep this empty so the binary remains compatible across EC2 instance types.
-RUSTFLAGS_ARCH :=
-
 # Keep build metadata stable across rebuilds of the same commit.
 SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct HEAD)
 
@@ -24,10 +20,10 @@ SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct HEAD)
 # nothing that depends on the host may reach the binary:
 #
 # - Source paths. rustc embeds them in panic locations and line tables, so
-#   each one is remapped: the checkout, every registry directory (crates.io
-#   and a mirror are named differently), every git checkout (named after the
-#   git URL, so a mirror differs too; mapped to /git/<rev>) and the target
-#   dir. `pwd -P` is the physical path rustc sees behind a symlink.
+#   each one is remapped: the checkout (`pwd -P`, the physical path rustc
+#   sees), every registry directory (crates.io and a mirror are named
+#   differently) and every git checkout (named after the git URL, so a mirror
+#   differs too; mapped to /git/<rev>).
 # - C/C++ debug info. The profile's debug info makes cc build the C
 #   dependencies (jemalloc, mdbx, aws-lc, rocksdb, zstd, ...) with DWARF, and
 #   jemalloc adds -g3 on its own; the remaps do not reach the C compiler.
@@ -35,7 +31,14 @@ SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct HEAD)
 #   no alternative: mdbx embeds its CFLAGS in the binary verbatim.
 # - jemalloc's configure probes the host for the virtual address width
 #   (CPUID), the page size and the huge page size. Pin the x86_64 values.
-REPRO_ENV = CFLAGS=-g0 CXXFLAGS=-g0 JEMALLOC_SYS_WITH_LG_VADDR=48 JEMALLOC_SYS_WITH_LG_PAGE=12 JEMALLOC_SYS_WITH_LG_HUGEPAGE=21
+# - The version suffix. build.rs derives `-dev` from git, which depends on the
+#   checkout: the release system's shallow clones see no tags, and the helper
+#   script it drops into the checkout makes the tree dirty. Release builds carry no suffix; the
+#   commit SHA in the version identifies the build.
+#
+# No -C target-cpu: EC2 binaries keep the default x86_64 baseline so they run
+# on every instance type.
+REPRO_ENV = CFLAGS=-g0 CXXFLAGS=-g0 JEMALLOC_SYS_WITH_LG_VADDR=48 JEMALLOC_SYS_WITH_LG_PAGE=12 JEMALLOC_SYS_WITH_LG_HUGEPAGE=21 MORPH_VERSION_SUFFIX=""
 
 # Prints ">>> fp" lines describing the build environment (before the build)
 # and the binary (after it). Diff them against `make -f MakefileBuild.mk
@@ -58,15 +61,12 @@ define cargo_build
 	@echo ">>> building $(BINARY) ($(PROFILE))"
 	if [ ! -d $(DIST_DIR) ]; then mkdir -p $(DIST_DIR); fi
 	CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked
-	mkdir -p "$(CARGO_TARGET_DIR)"; \
 	CH="$${CARGO_HOME:-$$HOME/.cargo}"; \
 	RF="--remap-path-prefix=$$(pwd -P)=/morph-reth"; \
-	[ "$$(pwd)" = "$$(pwd -P)" ] || RF="$$RF --remap-path-prefix=$$(pwd)=/morph-reth"; \
 	for d in "$$CH"/registry/src/*/; do [ -d "$$d" ] && RF="$$RF --remap-path-prefix=$${d%/}=/registry"; done; \
 	for d in "$$CH"/git/checkouts/*/*/; do [ -d "$$d" ] && d="$${d%/}" && RF="$$RF --remap-path-prefix=$$d=/git/$$(printf %.7s "$${d##*/}")"; done; \
-	RF="$$RF --remap-path-prefix=$$(cd "$(CARGO_TARGET_DIR)" && pwd -P)=/morph-reth/target $(RUSTFLAGS_ARCH)"; \
 	$(FINGERPRINT) env "$(CARGO_TARGET_DIR)" "$(PROFILE)" "$(SOURCE_DATE_EPOCH)" "$$RF" || true; \
-	SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" LC_ALL=C TZ=UTC $(REPRO_ENV) RUSTFLAGS="$$RF" \
+	SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" LC_ALL=C $(REPRO_ENV) RUSTFLAGS="$$RF" \
 	cargo build --bin $(BINARY) --profile "$(PROFILE)" --locked --target-dir "$(CARGO_TARGET_DIR)"
 	cp "$(CARGO_TARGET_DIR)/$(PROFILE)/$(BINARY)" "$(DIST_DIR)/"
 	@echo ">>> built $(DIST_DIR)/$(BINARY)"

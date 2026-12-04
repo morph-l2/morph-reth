@@ -10,10 +10,9 @@
 # `grep '>>> fp '` and can be diffed against `make -f MakefileBuild.mk
 # reproduce` run on another machine.
 #
-# `env` must not write into the checkout: vergen counts untracked files as
-# dirty, and a dirty tree changes the version string compiled into the binary.
-# Every probe tolerates a missing tool, and values that may hold credentials
-# are masked.
+# `env` writes nothing, so the build sees the checkout exactly as it was. Every
+# probe tolerates a missing tool, and values that may hold credentials are
+# masked.
 
 set -u
 export GIT_OPTIONAL_LOCKS=0 LC_ALL=C
