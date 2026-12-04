@@ -25,11 +25,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     let sha = env::var("VERGEN_GIT_SHA")?;
     let sha_short = &sha[0..7];
 
-    let is_dirty = env::var("VERGEN_GIT_DIRTY")? == "true";
-    // if not on a tag: v0.2.1-4-gabcdef1
-    // if on a tag:     v0.2.1
-    let not_on_tag = env::var("VERGEN_GIT_DESCRIBE")?.ends_with(&format!("-g{sha_short}"));
-    let version_suffix = if is_dirty || not_on_tag { "-dev" } else { "" };
+    // MakefileBuild.mk pins the suffix. Derived from git it would depend on how
+    // the release system checked the code out: its shallow clones see no tags,
+    // and the helper script it drops into the checkout counts as dirty.
+    println!("cargo:rerun-if-env-changed=MORPH_VERSION_SUFFIX");
+    let version_suffix = match env::var("MORPH_VERSION_SUFFIX") {
+        Ok(suffix) => suffix,
+        Err(_) => {
+            let is_dirty = env::var("VERGEN_GIT_DIRTY")? == "true";
+            // if not on a tag: v0.2.1-4-gabcdef1
+            // if on a tag:     v0.2.1
+            let not_on_tag = env::var("VERGEN_GIT_DESCRIBE")?.ends_with(&format!("-g{sha_short}"));
+            if is_dirty || not_on_tag {
+                "-dev".to_string()
+            } else {
+                String::new()
+            }
+        }
+    };
 
     println!("cargo:rustc-env=MORPH_VERSION_SUFFIX={version_suffix}");
     println!("cargo:rustc-env=VERGEN_GIT_SHA_SHORT={}", &sha[..8]);
