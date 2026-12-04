@@ -33,54 +33,34 @@ SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct HEAD)
 #   (CPUID), the page size and the huge page size. Pin the x86_64 values.
 # - The version suffix. build.rs derives `-dev` from git, which depends on the
 #   checkout: the release system's shallow clones see no tags, and the helper
-#   script it drops into the checkout makes the tree dirty. Release builds carry no suffix; the
-#   commit SHA in the version identifies the build.
+#   script it drops into the checkout makes the tree dirty. Release builds
+#   carry no suffix; the commit SHA in the version identifies the build.
 #
 # No -C target-cpu: EC2 binaries keep the default x86_64 baseline so they run
 # on every instance type.
 REPRO_ENV = CFLAGS=-g0 CXXFLAGS=-g0 JEMALLOC_SYS_WITH_LG_VADDR=48 JEMALLOC_SYS_WITH_LG_PAGE=12 JEMALLOC_SYS_WITH_LG_HUGEPAGE=21 MORPH_VERSION_SUFFIX=""
 
-# Prints ">>> fp" lines describing the build environment (before the build)
-# and the binary (after it). Diff them against `make -f MakefileBuild.mk
-# reproduce` on another machine to see why two builds of one commit differ.
-FINGERPRINT = sh etc/build-fingerprint.sh
-
-# The binary's checksum is written into dist/ so it ships inside the tarball
-# (`sha256sum -c dist/morph-reth.sha256` after extracting it), and printed
-# before the slow tar/upload steps so it reaches the release-system log while
-# the build is still running.
-#
-# Print it with a plain echo. `tee /dev/stderr` reopens the log instead of
-# writing to the inherited descriptor: when the log is a regular file that
-# truncates it, and when the build runs as another user than the one that
-# opened it the open fails and make stops before the upload.
-#
-# Comments stay out of the define: every line in it becomes a recipe line,
-# so make would echo them into the build log.
+# The binary's checksum ships inside the tarball (`sha256sum -c
+# dist/morph-reth.sha256` after extracting it) and is printed before the slow
+# tar/upload steps, so the release log shows it while the build is running.
 define cargo_build
-	@echo ">>> building $(BINARY) ($(PROFILE))"
 	if [ ! -d $(DIST_DIR) ]; then mkdir -p $(DIST_DIR); fi
 	CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked
 	CH="$${CARGO_HOME:-$$HOME/.cargo}"; \
 	RF="--remap-path-prefix=$$(pwd -P)=/morph-reth"; \
 	for d in "$$CH"/registry/src/*/; do [ -d "$$d" ] && RF="$$RF --remap-path-prefix=$${d%/}=/registry"; done; \
 	for d in "$$CH"/git/checkouts/*/*/; do [ -d "$$d" ] && d="$${d%/}" && RF="$$RF --remap-path-prefix=$$d=/git/$$(printf %.7s "$${d##*/}")"; done; \
-	$(FINGERPRINT) env "$(CARGO_TARGET_DIR)" "$(PROFILE)" "$(SOURCE_DATE_EPOCH)" "$$RF" || true; \
 	SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" LC_ALL=C $(REPRO_ENV) RUSTFLAGS="$$RF" \
 	cargo build --bin $(BINARY) --profile "$(PROFILE)" --locked --target-dir "$(CARGO_TARGET_DIR)"
 	cp "$(CARGO_TARGET_DIR)/$(PROFILE)/$(BINARY)" "$(DIST_DIR)/"
-	@echo ">>> built $(DIST_DIR)/$(BINARY)"
 	sha256sum "$(DIST_DIR)/$(BINARY)" > "$(DIST_DIR)/$(BINARY).sha256"
 	@echo ">>> sha256 $$(cat "$(DIST_DIR)/$(BINARY).sha256")"
-	-@$(FINGERPRINT) binary "$(DIST_DIR)/$(BINARY)" "$(CARGO_TARGET_DIR)/$(PROFILE)"
 endef
 
 define cargo_build_and_upload
 	$(cargo_build)
 	tar -czvf $(TARBALL) $(DIST_DIR)
-	@echo ">>> packaged $(TARBALL)"
 	aws s3 cp $(TARBALL) $(1)
-	@echo ">>> uploaded $(TARBALL)"
 endef
 
 # ─── Mainnet ─────────────────────────────────────────────────────────────────
@@ -101,23 +81,9 @@ build-bk-test-morph-test-qanet-to-morph-reth-qanet:
 # ─── Local reproduction ──────────────────────────────────────────────────────
 
 # The release build without packaging or uploading. Run it in the release
-# build image to rebuild a published binary, then compare the ">>> fp" lines
-# of both logs:
+# build image at a released commit and compare its ">>> sha256" line with the
+# one in the release log:
 #   make -f MakefileBuild.mk reproduce
 .PHONY: reproduce
 reproduce:
 	$(cargo_build)
-
-# ─── Checksums ───────────────────────────────────────────────────────────────
-
-# Recompute the SHA-256 of a built artifact locally for comparison:
-#   make -f MakefileBuild.mk sha256
-#   make -f MakefileBuild.mk sha256 FILE=morph-reth.tar.gz
-# The binary is the reproducible artifact; the tarball also embeds gzip
-# metadata, so compare binaries when checking that two builds match.
-FILE ?= $(DIST_DIR)/$(BINARY)
-
-.PHONY: sha256
-sha256:
-	@test -f "$(FILE)" || { echo "error: $(FILE) not found; run a build target first" >&2; exit 1; }
-	sha256sum "$(FILE)"
