@@ -27,7 +27,7 @@ use evm2::{
         validate_nonce_not_overflow, validate_priority_fee, validate_tx_gas_limit_cap,
         warm_access_list, warm_base_accounts,
     },
-    evm::State,
+    evm::{DbResult, State},
     handler::GasSettlement,
     interpreter::{GasTracker, Host, Message, MessageExt, MessageKind, MessageResult, Word},
     registry::{HandlerError, HandlerResult, TxRegistry, TxRequest, handler},
@@ -477,6 +477,24 @@ fn is_unencoded_rpc_simulation(host: &MorphEvm<'_>, tx: &MorphTxEnv) -> bool {
         && tx.rlp_bytes.as_ref().is_none_or(|bytes| bytes.is_empty())
 }
 
+/// Reads `slot` of `address` without warming or journaling either.
+///
+/// go-ethereum's `StateDB.GetState` loads the account before it reads one of its slots, so an
+/// execution witness built from what a block read carries the account together with its
+/// storage. evm2's untracked slot read caches only the slot, and reth builds
+/// `debug_executionWitness` from the accounts the execution cached, so the protocol's own reads
+/// (the L1 gas price oracle, the token registry, a slot-mode fee token) would otherwise be left
+/// out of the witness. The account is resolved through the same untracked path, which leaves
+/// warmth and the journal untouched, so gas accounting does not change.
+pub(crate) fn storage_slot_untracked_with_account(
+    state: &mut State<'_>,
+    address: &Address,
+    slot: &Word,
+) -> DbResult<Word> {
+    state.account_info_untracked(address)?;
+    state.storage_slot_untracked(address, slot)
+}
+
 /// Fetches the L1 data fee parameters for this transaction and prices it.
 ///
 /// Must NOT use a per-block cache because the oracle can be updated by a regular transaction
@@ -489,7 +507,7 @@ fn l1_data_fee(host: &mut MorphEvm<'_>, tx: &MorphTxEnv) -> HandlerResult<U256> 
     let hardfork = host.config_spec_id();
     let state = host.state_mut();
     let l1_block_info = L1BlockInfo::try_fetch_with(
-        |slot| state.storage_slot_untracked(&L1_GAS_PRICE_ORACLE_ADDRESS, &slot),
+        |slot| storage_slot_untracked_with_account(state, &L1_GAS_PRICE_ORACLE_ADDRESS, &slot),
         hardfork,
     )?;
     let rlp_bytes = tx.rlp_bytes.as_ref().map(Bytes::as_ref).unwrap_or_default();
@@ -567,7 +585,7 @@ fn deduct_token_fee(
 
     let state = host.state_mut();
     let token_registry_entry = TokenRegistryEntry::load_with(
-        |address, slot| state.storage_slot_untracked(&address, &slot),
+        |address, slot| storage_slot_untracked_with_account(state, &address, &slot),
         token_id,
     )?
     .ok_or(MorphInvalidTransaction::TokenNotRegistered(token_id))?
@@ -735,7 +753,7 @@ fn reimburse_token_fee(
     let state = host.state_mut();
     let Some((live_token_address, live_balance_slot)) =
         TokenRegistryEntry::load_transfer_target_with(
-            |address, slot| state.storage_slot_untracked(&address, &slot),
+            |address, slot| storage_slot_untracked_with_account(state, &address, &slot),
             token_id,
         )?
     else {
@@ -943,7 +961,7 @@ fn load_token_fee_info(
         Some(slot) => {
             let state = host.state_mut();
             read_balance_from_storage(
-                |address, slot| state.storage_slot_untracked(&address, &slot),
+                |address, slot| storage_slot_untracked_with_account(state, &address, &slot),
                 entry.token_address(),
                 caller,
                 slot,
@@ -1232,6 +1250,7 @@ mod tests {
     fn token_db_with_code(code: Bytes) -> InMemoryDB {
         let mut inner = InMemoryDB::default();
         insert_contract(&mut inner, REFUND_PROBE_TOKEN, code);
+        insert_token_registry(&mut inner);
         let mut token_id_bytes = [0u8; 32];
         token_id_bytes[30..32].copy_from_slice(&1u16.to_be_bytes());
         let base = crate::token_fee::compute_mapping_slot(U256::from(151), &token_id_bytes);
@@ -1407,6 +1426,17 @@ mod tests {
         assert_eq!(balance, U256::from_be_bytes(caller.into_word().0));
     }
 
+    /// Puts the token registry in state, as it is on every Morph network, unless the test
+    /// already installed its own registry account.
+    fn insert_token_registry(db: &mut InMemoryDB) {
+        if !db.cache.accounts.contains_key(&L2_TOKEN_REGISTRY_ADDRESS) {
+            db.insert_account_info(
+                &L2_TOKEN_REGISTRY_ADDRESS,
+                AccountInfo::default().with_nonce(1),
+            );
+        }
+    }
+
     fn insert_test_fee_token(db: &mut InMemoryDB, token_id: u16, token: Address, is_active: bool) {
         insert_test_fee_token_config(db, token_id, token, is_active, U256::from(1), U256::from(1));
     }
@@ -1419,6 +1449,7 @@ mod tests {
         price_ratio: U256,
         scale: U256,
     ) {
+        insert_token_registry(db);
         let mut token_id_bytes = [0u8; 32];
         token_id_bytes[30..32].copy_from_slice(&token_id.to_be_bytes());
         let base = compute_mapping_slot(U256::from(151), &token_id_bytes);
@@ -3268,6 +3299,132 @@ mod tests {
             b256!("6d2426d9b8d6f63ec1a38d3a4e7b88f318ebe9f0d837c4781852168c5bd2678e")
         );
     }
+
+    /// Addresses whose account, and whose storage, the backing database served.
+    #[derive(Debug, Default)]
+    struct ReadSet {
+        accounts: std::collections::HashSet<Address>,
+        storage: std::collections::HashSet<Address>,
+    }
+
+    /// Records which accounts, and whose storage, execution reads from the backing database.
+    #[derive(Debug)]
+    struct ReadSetDb {
+        inner: InMemoryDB,
+        reads: Arc<std::sync::Mutex<ReadSet>>,
+    }
+
+    impl Database for ReadSetDb {
+        type Error = evm2::DatabaseError;
+
+        fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+            self.reads.lock().unwrap().accounts.insert(*address);
+            DynDatabase::get_account(&mut self.inner, address)
+        }
+
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
+            DynDatabase::get_code_by_hash(&mut self.inner, code_hash)
+        }
+
+        fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
+            self.reads.lock().unwrap().storage.insert(*address);
+            DynDatabase::get_storage(&mut self.inner, address, key)
+        }
+
+        fn get_block_hash(&mut self, number: &Word) -> Result<B256, Self::Error> {
+            DynDatabase::get_block_hash(&mut self.inner, number)
+        }
+    }
+
+    /// Executes `tx` from [`FEE_REFUND_CALLER`] over `db` and returns, sorted, the addresses
+    /// whose storage the backing database served without also serving their account.
+    ///
+    /// reth assembles `debug_executionWitness` from the accounts the execution cached and only
+    /// carries storage for those accounts, so the slots of every address returned here are
+    /// missing from the witness.
+    fn storage_reads_without_account(
+        db: InMemoryDB,
+        block: MorphBlockEnv,
+        tx: MorphTxEnv,
+    ) -> Vec<Address> {
+        let reads = Arc::new(std::sync::Mutex::new(ReadSet::default()));
+        let database = ReadSetDb {
+            inner: db,
+            reads: Arc::clone(&reads),
+        };
+        let mut evm = evm_on(Db::new(database), MorphHardfork::default(), block);
+        let result =
+            transact(&mut evm, tx, FEE_REFUND_CALLER).expect("token-fee MorphTx must execute");
+        assert!(result.status, "expected success, got {result:?}");
+        drop(evm);
+
+        let reads = reads.lock().unwrap();
+        let mut missing: Vec<_> = reads.storage.difference(&reads.accounts).copied().collect();
+        missing.sort();
+        missing
+    }
+
+    /// Registers [`FEE_REFUND_TOKEN`] in slot mode, with its balances in a mapping at slot 0.
+    fn slot_mode_token_db(payer_token_balance: U256) -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&FEE_REFUND_CALLER, AccountInfo::default());
+        insert_contract(&mut db, FEE_REFUND_TOKEN, fee_refund_slotless_erc20_code());
+        insert_test_fee_token(&mut db, FEE_REFUND_TOKEN_ID, FEE_REFUND_TOKEN, true);
+
+        // The registry stores the balance mapping's slot plus one; zero means call mode.
+        let mut token_id = [0u8; 32];
+        token_id[30..].copy_from_slice(&FEE_REFUND_TOKEN_ID.to_be_bytes());
+        let base = compute_mapping_slot(U256::from(151), &token_id);
+        db.insert_account_storage(
+            &L2_TOKEN_REGISTRY_ADDRESS,
+            &(base + U256::from(1)),
+            &U256::from(1),
+        );
+        db.insert_account_storage(
+            &FEE_REFUND_TOKEN,
+            &compute_mapping_slot_for_address(U256::ZERO, FEE_REFUND_CALLER),
+            &payer_token_balance,
+        );
+        db
+    }
+
+    /// go-ethereum's `GetState` loads the account before it reads a slot, so the gas price
+    /// oracle, the token registry and a slot-mode fee token all end up in the execution witness
+    /// with their storage. The handler's protocol reads must load the account too.
+    #[test]
+    fn protocol_storage_reads_also_read_the_account() {
+        let fee = U256::from(FEE_REFUND_TOKEN_FEE);
+
+        // Call mode: `balanceOf` and `transfer` run the token, the registry is only read.
+        assert_eq!(
+            storage_reads_without_account(fee_refund_db(fee), fee_refund_block(), fee_refund_tx()),
+            Vec::<Address>::new(),
+            "call-mode token fee"
+        );
+
+        // Slot mode: the fee moves through direct writes to the token's storage.
+        let db = slot_mode_token_db(fee);
+        assert_eq!(
+            storage_reads_without_account(db, fee_refund_block(), fee_refund_tx()),
+            Vec::<Address>::new(),
+            "slot-mode token fee"
+        );
+
+        // A zero fee still reads the caller's token balance, but moves nothing.
+        let free_block = MorphBlockEnv {
+            basefee: U256::ZERO,
+            ..fee_refund_block()
+        };
+        let free_tx = MorphTxEnv {
+            gas_price: 0,
+            ..fee_refund_tx()
+        };
+        assert_eq!(
+            storage_reads_without_account(slot_mode_token_db(fee), free_block, free_tx),
+            Vec::<Address>::new(),
+            "zero slot-mode token fee"
+        );
+    }
 }
 
 /// Alt-token refund rounding, gated on Celadon.
@@ -3333,6 +3490,11 @@ mod refund_rounding_tests {
     ///
     /// `balanceSlot` is stored one-based, so zero there means "call mode".
     fn register_slot_mode_token(db: &mut InMemoryDB) {
+        // The registry is a predeploy, so it always exists in state.
+        db.insert_account_info(
+            &L2_TOKEN_REGISTRY_ADDRESS,
+            AccountInfo::default().with_nonce(1),
+        );
         let mut token_id_bytes = [0u8; 32];
         token_id_bytes[30..32].copy_from_slice(&FEE_TOKEN_ID.to_be_bytes());
         let base = compute_mapping_slot(U256::from(151), &token_id_bytes);
@@ -3979,6 +4141,11 @@ mod refund_rounding_tests {
         };
 
         let mut db = InMemoryDB::default();
+        // The gas price oracle is a predeploy, so it always exists in state.
+        db.insert_account_info(
+            &L1_GAS_PRICE_ORACLE_ADDRESS,
+            AccountInfo::default().with_nonce(1),
+        );
         db.insert_account_storage(
             &L1_GAS_PRICE_ORACLE_ADDRESS,
             &GPO_L1_BASE_FEE_SLOT,
@@ -4102,6 +4269,7 @@ mod refund_rounding_tests {
             db.insert_account_storage(&L2_TOKEN_REGISTRY_ADDRESS, &price_slot, &U256::from(2u64));
 
             // Fund caller with 1_000_000 units in `token_a` slot-0 mapping.
+            db.insert_account_info(&token_a, AccountInfo::default().with_nonce(1));
             let caller_slot_a = compute_mapping_slot_for_address(U256::ZERO, caller);
             db.insert_account_storage(&token_a, &caller_slot_a, &U256::from(1_000_000u64));
             db.insert_account_info(

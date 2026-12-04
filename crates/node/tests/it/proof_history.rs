@@ -20,7 +20,8 @@ use morph_chainspec::MorphChainSpec;
 use morph_node::{
     MorphAddOns, MorphNode,
     test_utils::{
-        MorphTestNode, MorphTxBuilder, make_deploy_tx, morph_payload_attributes, wallet_at_index,
+        MorphTestNode, MorphTxBuilder, TEST_TOKEN_ID, make_deploy_tx, morph_payload_attributes,
+        wallet_at_index,
     },
 };
 use morph_payload_types::ExecutableL2Data;
@@ -1480,6 +1481,49 @@ async fn proof_history_execution_witness_is_bounded_by_the_proof_window() -> eyr
     assert!(
         future.contains("not found") || future.contains("outside the historical proof window"),
         "expected a not-found or window error for a future block, got: {future}"
+    );
+
+    Ok(())
+}
+
+/// A token-fee MorphTx prices its fee from the fee token's `L2TokenRegistry` entry, which the
+/// handler reads outside the EVM. The witness must still carry the registry account and the
+/// slots read from it, or a stateless re-execution of the block cannot charge the fee.
+#[tokio::test(flavor = "multi_thread")]
+async fn execution_witness_covers_the_token_registry_of_a_token_fee_morph_tx() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut env = setup(LaunchOpts::default()).await?;
+    let client = rpc_client(&env.node)?;
+
+    let nonce = sender_nonce(&env.node)?;
+    let raw_tx = MorphTxBuilder::new(CHAIN_ID, signer(0), nonce)
+        .with_v0_token_fee(TEST_TOKEN_ID)
+        .build_signed()?;
+    let block_hash = include_tx(&mut env.node, raw_tx).await?;
+    wait_for_proof_tip(&client, 1).await?;
+
+    let witness = execution_witness_by_hash(&client, block_hash).await?;
+
+    let registry = alloy_primitives::address!("5300000000000000000000000000000000000021");
+    assert!(
+        witness
+            .keys
+            .contains(&Bytes::copy_from_slice(registry.as_slice())),
+        "witness must carry the token registry account"
+    );
+
+    // `tokenRegistry[TEST_TOKEN_ID]` starts at keccak256(token_id ‖ 151) and holds the token
+    // address; the handler reads it first.
+    let mut preimage = [0u8; 64];
+    preimage[30..32].copy_from_slice(&TEST_TOKEN_ID.to_be_bytes());
+    preimage[32..].copy_from_slice(&U256::from(151).to_be_bytes::<32>());
+    let token_info_slot = alloy_primitives::keccak256(preimage);
+    assert!(
+        witness
+            .keys
+            .contains(&Bytes::copy_from_slice(token_info_slot.as_slice())),
+        "witness must carry the registry slots the fee was priced from"
     );
 
     Ok(())

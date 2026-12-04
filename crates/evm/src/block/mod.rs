@@ -807,6 +807,11 @@ mod tests {
             &U256::from(1_000_000u64),
         );
 
+        // The registry is a predeploy, so it always exists in state.
+        db.insert_account_info(
+            &L2_TOKEN_REGISTRY_ADDRESS,
+            AccountInfo::default().with_nonce(1),
+        );
         let token_id = 1u16;
         let mut token_id_bytes = [0u8; 32];
         token_id_bytes[30..32].copy_from_slice(&token_id.to_be_bytes());
