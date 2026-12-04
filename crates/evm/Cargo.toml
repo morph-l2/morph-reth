@@ -26,6 +26,7 @@ reth-primitives-traits.workspace = true
 reth-rpc-eth-api = { workspace = true, optional = true }
 
 evm2 = { workspace = true, features = ["std"] }
+evm2-inspectors = { workspace = true, optional = true }
 
 alloy-consensus.workspace = true
 alloy-eip7928.workspace = true
@@ -57,4 +58,9 @@ std = [
     "reth-execution-types/std",
 ]
 engine = ["std", "dep:morph-payload-types"]
-rpc = ["std", "dep:reth-rpc-eth-api", "morph-primitives/reth-codec"]
+rpc = [
+    "std",
+    "dep:evm2-inspectors",
+    "dep:reth-rpc-eth-api",
+    "morph-primitives/reth-codec",
+]

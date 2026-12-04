@@ -13,6 +13,9 @@ use morph_revm::{FeeFrameFilter, MorphEvmEnv, MorphEvmTypes, MorphTxEnv};
 use reth_evm::{BlockExecutionError, Evm};
 use std::ops::{Deref, DerefMut};
 
+#[cfg(feature = "rpc")]
+use evm2_inspectors::transfer::TransferInspector;
+
 /// Marker for the EVM a [`crate::MorphEvmConfig`] creates.
 #[derive(Debug, Default, Clone, Copy)]
 #[non_exhaustive]
@@ -115,10 +118,30 @@ where
     Some(Box::new(installed.0.into_inner()))
 }
 
+/// Whether an inspector of type `I` is installed without [`FeeFrameFilter`].
+///
+/// `eth_simulateV1` reports the logs its `TransferInspector` collected in place of the EVM's own
+/// logs (`simulate::execute_transactions`), so hiding the fee frames from it drops the fee
+/// token's `Transfer` logs that the transaction's receipt carries. It only collects logs and ETH
+/// transfers, and the fee frames move no ETH, so unfiltered it reports the receipt's logs plus
+/// the synthetic ETH transfer logs.
+fn sees_fee_frames<I: 'static>() -> bool {
+    #[cfg(feature = "rpc")]
+    {
+        TypeId::of::<I>() == TypeId::of::<TransferInspector>()
+    }
+    #[cfg(not(feature = "rpc"))]
+    {
+        false
+    }
+}
+
 /// A configured Morph EVM.
 ///
 /// Wraps the evm2 instance so that every inspector installed on it goes through
-/// [`FeeFrameFilter`]: tracers must see a token-fee transaction without its fee frames.
+/// [`FeeFrameFilter`]: tracers must see a token-fee transaction without its fee frames. The one
+/// exception is the log collector of `eth_simulateV1`, which must report the fee logs a receipt
+/// carries (see `sees_fee_frames`).
 #[expect(missing_debug_implementations)]
 pub struct MorphEvm<'a> {
     inner: morph_revm::MorphEvm<'a>,
@@ -188,6 +211,9 @@ impl<'a> Evm for MorphEvm<'a> {
         I: Inspector<MorphEvmTypes> + 'static,
     {
         self.unwrap_inspector = None;
+        if sees_fee_frames::<I>() {
+            return Evm::transact_with_inspector(&mut self.inner, transaction, inspector);
+        }
         let (filter, result) = Evm::transact_with_inspector(
             &mut self.inner,
             transaction,
@@ -200,6 +226,11 @@ impl<'a> Evm for MorphEvm<'a> {
     where
         I: Inspector<MorphEvmTypes> + 'static,
     {
+        if sees_fee_frames::<I>() {
+            Evm::set_inspector(&mut self.inner, inspector);
+            self.unwrap_inspector = None;
+            return;
+        }
         Evm::set_inspector(
             &mut self.inner,
             InstalledInspector(FeeFrameFilter::new(inspector)),
@@ -412,5 +443,32 @@ mod tests {
             erased.type_id(),
             TypeId::of::<FeeFrameFilter<BorrowedInspector<'static>>>()
         );
+    }
+
+    /// `eth_simulateV1` installs `TransferInspector` through `Evm::set_inspector` and reads it
+    /// back with `Evm::with_inspector`; it must be installed as itself, not behind the filter.
+    #[cfg(feature = "rpc")]
+    #[test]
+    fn transfer_inspector_is_installed_without_the_fee_frame_filter() {
+        use evm2_inspectors::transfer::TransferInspector;
+
+        let env = morph_evm_env(
+            MorphHardfork::default(),
+            1,
+            30_000_000,
+            MorphBlockEnv::default(),
+        );
+        let mut evm = MorphEvm::new(InMemoryDB::default(), env);
+        Evm::set_inspector(&mut evm, TransferInspector::new(false).with_logs(true));
+
+        let installed: &dyn NonStaticAny = &**evm.inspector_mut().expect("inspector installed");
+        assert_eq!(installed.type_id(), TypeId::of::<TransferInspector>());
+        // SAFETY: `TransferInspector` has no lifetime parameters.
+        let found = unsafe { Evm::with_inspector::<TransferInspector, _>(&mut evm, |_| ()) };
+        assert!(found.is_some());
+
+        let taken = Evm::take_inspector(&mut evm).expect("inspector was installed");
+        let erased: &dyn NonStaticAny = &*taken;
+        assert_eq!(erased.type_id(), TypeId::of::<TransferInspector>());
     }
 }

@@ -2283,32 +2283,41 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
             .await
             .expect_err("token-fee MorphTx must fail when feeLimit omits Curie blob L1 fee");
 
+        let mut token_fee_request = serde_json::json!({
+            "blockStateCalls": [{
+                "calls": [{
+                    "from": funded,
+                    "to": recipient,
+                    "gas": format!("{gas_limit:#x}"),
+                    "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+                    "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                    "feeLimit": format!("{:#x}", l2_max_fee + full_l1_fee * U256::from(2u64)),
+                    "input": calldata.to_string(),
+                }],
+            }],
+            "validation": true,
+        });
         let morph_blocks: Value = client
-            .request(
-                "eth_simulateV1",
-                (
-                    serde_json::json!({
-                        "blockStateCalls": [{
-                            "calls": [{
-                                "from": funded,
-                                "to": recipient,
-                                "gas": format!("{gas_limit:#x}"),
-                                "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
-                                "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
-                                "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
-                                "feeLimit": format!("{:#x}", l2_max_fee + full_l1_fee * U256::from(2u64)),
-                                "input": calldata.to_string(),
-                            }],
-                        }],
-                        "validation": true,
-                    }),
-                    "latest",
-                ),
-            )
+            .request("eth_simulateV1", (token_fee_request.clone(), "latest"))
             .await?;
         let morph_call = &morph_blocks[0]["calls"][0];
         assert_eq!(morph_call["status"].as_str(), Some("0x1"));
         assert!(has_transfer_log(morph_call));
+
+        // With `traceTransfers`, upstream replaces the call's logs with the ones its transfer
+        // tracer collected. That tracer must still see the fee token's `Transfer` logs: the call
+        // moves no ETH, so the traced logs are exactly the untraced ones.
+        token_fee_request["traceTransfers"] = Value::Bool(true);
+        let traced_blocks: Value = client
+            .request("eth_simulateV1", (token_fee_request, "latest"))
+            .await?;
+        let traced_call = &traced_blocks[0]["calls"][0];
+        assert_eq!(traced_call["status"].as_str(), Some("0x1"));
+        assert_eq!(
+            traced_call["logs"], morph_call["logs"],
+            "traceTransfers must keep the fee token's Transfer logs"
+        );
     }
 
     // -------------------------------------------------------------------------

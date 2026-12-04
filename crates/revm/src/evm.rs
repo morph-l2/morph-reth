@@ -201,9 +201,10 @@ pub fn morph_evm<'a>(database: impl DynDatabase + 'a, env: MorphEvmEnv) -> Morph
 ///
 /// go-ethereum wraps those calls in `OnSystemCallStart`/`OnSystemCallEnd`, so tracers do not see
 /// them as part of the transaction. evm2 inspects every message it runs, and exposes no way for
-/// a handler to pause the inspector, so every inspector installed on a Morph EVM goes through
-/// this filter, which ignores everything between the start and end of a
-/// [`MorphMessageExt::fee_frame`] frame.
+/// a handler to pause the inspector, so the inspectors installed on a Morph EVM go through this
+/// filter, which ignores everything between the start and end of a
+/// [`MorphMessageExt::fee_frame`] frame. `eth_simulateV1`'s log collector is installed without
+/// it, because its logs replace the receipt's and must keep the fee token's `Transfer` logs.
 #[derive(Debug)]
 pub struct FeeFrameFilter<I> {
     inner: I,
