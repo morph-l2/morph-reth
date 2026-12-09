@@ -53,6 +53,38 @@ impl TryIntoSimTx<MorphTxEnvelope> for MorphTransactionRequest {
     }
 }
 
+/// Normalizes one `eth_simulateV1` call before upstream resolves its defaults.
+///
+/// geth's `ToMessage` keeps the Morph fields (`feeTokenID`, `reference`, `memo`) of a request
+/// that uses legacy `gasPrice` and maps `gasPrice` onto both EIP-1559 fee caps, so a simulated
+/// call is priced as the same MorphTx `eth_call` would execute. `TryIntoSimTx` cannot do this
+/// itself: it also builds the transaction returned by `eth_fillTransaction`, which must keep
+/// geth's `toTransaction` rule that legacy `gasPrice` produces a legacy transaction. Running
+/// before upstream's `resolve_transaction` also means only fee fields the caller actually set
+/// count as a conflict, not the zero defaults it fills in.
+pub(crate) fn normalize_simulate_call(
+    mut request: MorphTransactionRequest,
+) -> Result<MorphTransactionRequest, EthApiError> {
+    let Some(gas_price) = request.inner.gas_price else {
+        return Ok(request);
+    };
+    let has_morph_fields = request.fee_token_id.is_some_and(|id| id.to::<u64>() > 0)
+        || is_nonzero_reference(normalize_reference(request.reference).as_ref())
+        || request.memo.as_ref().is_some_and(|memo| !memo.is_empty());
+    if !has_morph_fields {
+        return Ok(request);
+    }
+    if request.inner.max_fee_per_gas.is_some() || request.inner.max_priority_fee_per_gas.is_some() {
+        return Err(EthApiError::InvalidParams(
+            "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified".to_string(),
+        ));
+    }
+    request.inner.gas_price = None;
+    request.inner.max_fee_per_gas = Some(gas_price);
+    request.inner.max_priority_fee_per_gas = Some(gas_price);
+    Ok(request)
+}
+
 /// Builds and signs a transaction from an RPC request.
 ///
 /// Supports both standard Ethereum transactions and Morph fee token transactions.
@@ -1559,5 +1591,108 @@ mod tests {
         // = min(500_000_000, 3_000_000_000 - 1_000_000_000) + 1_000_000_000
         // = 500_000_000 + 1_000_000_000 = 1_500_000_000
         assert_eq!(rpc_tx.effective_gas_price, Some(1_500_000_000));
+    }
+
+    #[test]
+    fn simulate_call_normalization_keeps_morph_fields_with_legacy_gas_price() {
+        let base_inner = || TransactionRequest {
+            chain_id: Some(2818),
+            nonce: Some(3),
+            gas: Some(50_000),
+            gas_price: Some(2_000_000_000),
+            to: Some(TxKind::Call(address!(
+                "0000000000000000000000000000000000000002"
+            ))),
+            ..Default::default()
+        };
+        let morph_req = || MorphTransactionRequest {
+            inner: base_inner(),
+            fee_token_id: Some(U64::from(1)),
+            fee_limit: Some(U256::from(1234)),
+            reference: Some(B256::repeat_byte(0xab)),
+            memo: Some(Bytes::from_static(b"sim")),
+        };
+
+        // `eth_simulateV1`: `feeTokenID`, `reference`, or `memo` with legacy `gasPrice` builds
+        // TxMorph with `max_fee_per_gas == max_priority_fee_per_gas == gasPrice`.
+        let normalized = normalize_simulate_call(morph_req()).expect("no fee conflict");
+        assert_eq!(normalized.inner.gas_price, None);
+        match normalized
+            .try_into_sim_tx()
+            .expect("normalized call must build TxMorph")
+        {
+            MorphTxEnvelope::Morph(signed) => {
+                assert_eq!(signed.tx().fee_token_id, 1);
+                assert_eq!(signed.tx().fee_limit, U256::from(1234));
+                assert_eq!(signed.tx().reference, Some(B256::repeat_byte(0xab)));
+                assert_eq!(signed.tx().memo, Some(Bytes::from_static(b"sim")));
+                assert_eq!(signed.tx().max_fee_per_gas, 2_000_000_000);
+                assert_eq!(signed.tx().max_priority_fee_per_gas, 2_000_000_000);
+            }
+            other => panic!("expected MorphTx, got {other:?}"),
+        }
+
+        // `eth_fillTransaction` converts the raw request: legacy `gasPrice` keeps building a
+        // legacy transaction, as geth's `toTransaction` does.
+        assert!(matches!(
+            morph_req().try_into_sim_tx().unwrap(),
+            MorphTxEnvelope::Legacy(_)
+        ));
+
+        // Without Morph fields, normalization leaves legacy `gasPrice` untouched.
+        let legacy_req = MorphTransactionRequest {
+            inner: base_inner(),
+            fee_token_id: None,
+            fee_limit: None,
+            reference: None,
+            memo: None,
+        };
+        let legacy_req = normalize_simulate_call(legacy_req).unwrap();
+        assert_eq!(legacy_req.inner.gas_price, Some(2_000_000_000));
+        assert!(matches!(
+            legacy_req.try_into_sim_tx().unwrap(),
+            MorphTxEnvelope::Legacy(_)
+        ));
+
+        // `gasPrice` plus an explicit EIP-1559 fee field on a MorphTx is a conflict.
+        let mut conflicting = morph_req();
+        conflicting.inner.max_fee_per_gas = Some(3_000_000_000);
+        assert!(matches!(
+            normalize_simulate_call(conflicting),
+            Err(EthApiError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn simulate_call_normalization_accepts_legacy_gas_price_with_authorization_list() {
+        // Upstream `resolve_transaction` later fills unset EIP-1559 fields with zero for a
+        // 7702-shaped request; normalizing first must not mistake those for caller input.
+        let request = MorphTransactionRequest {
+            inner: TransactionRequest {
+                chain_id: Some(2818),
+                nonce: Some(0),
+                gas: Some(100_000),
+                gas_price: Some(1_000_000),
+                to: Some(TxKind::Call(address!(
+                    "0000000000000000000000000000000000000002"
+                ))),
+                authorization_list: Some(vec![sample_signed_authorization()]),
+                ..Default::default()
+            },
+            fee_token_id: Some(U64::from(1)),
+            fee_limit: None,
+            reference: None,
+            memo: None,
+        };
+        let normalized = normalize_simulate_call(request).expect("only gasPrice was set");
+        assert_eq!(normalized.inner.max_fee_per_gas, Some(1_000_000));
+        assert_eq!(normalized.inner.max_priority_fee_per_gas, Some(1_000_000));
+        match normalized.try_into_sim_tx().expect("must build a MorphTx") {
+            MorphTxEnvelope::Morph(signed) => {
+                assert_eq!(signed.tx().version, MORPH_TX_VERSION_2);
+                assert_eq!(signed.tx().authorization_list.len(), 1);
+            }
+            other => panic!("expected MorphTx, got {other:?}"),
+        }
     }
 }
