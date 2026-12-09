@@ -161,6 +161,19 @@ where
     }
 }
 
+/// What the sync loop must do after attempting a revert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevertOutcome {
+    /// The revert landed, or there was nothing above the target to unwind.
+    Completed,
+    /// A retryable I/O error: the consumed state must be requeued, otherwise the revert is lost
+    /// and a later shallower reorg could anchor the abandoned branch onto the canonical chain.
+    Retry,
+    /// The store cannot represent this revert; it stays on the abandoned branch until a later
+    /// reorg or a manual re-initialization recovers it.
+    Abandoned,
+}
+
 impl<Node, Storage, Primitives> MorphProofsExEx<Node, Storage>
 where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = Primitives>>,
@@ -329,25 +342,40 @@ where
 
             match state {
                 SyncTargetState::Revert { revert_to } => {
-                    if Self::run_revert(&storage, collector, revert_to) {
-                        sync_target.mark_revert_complete(&revert_to);
+                    match Self::run_revert(&storage, collector, revert_to) {
+                        RevertOutcome::Completed => sync_target.mark_revert_complete(&revert_to),
+                        RevertOutcome::Retry => {
+                            Self::requeue(&sync_target, SyncTargetState::Revert { revert_to })
+                                .await;
+                        }
+                        RevertOutcome::Abandoned => {}
                     }
                 }
                 SyncTargetState::RevertThenSync { revert_to, sync_to } => {
                     // Only advance once the revert landed. Marking it complete would strip a revert
                     // that arrived while this one was running, and syncing forward on the abandoned
                     // branch would just be refused by the store's parent check.
-                    if Self::run_revert(&storage, collector, revert_to) {
-                        sync_target.mark_revert_complete(&revert_to);
-                        Self::sync_forward(
-                            &sync_target,
-                            &storage,
-                            &provider,
-                            collector,
-                            verification_interval,
-                            sync_to,
-                        )
-                        .await;
+                    match Self::run_revert(&storage, collector, revert_to) {
+                        RevertOutcome::Completed => {
+                            sync_target.mark_revert_complete(&revert_to);
+                            Self::sync_forward(
+                                &sync_target,
+                                &storage,
+                                &provider,
+                                collector,
+                                verification_interval,
+                                sync_to,
+                            )
+                            .await;
+                        }
+                        RevertOutcome::Retry => {
+                            Self::requeue(
+                                &sync_target,
+                                SyncTargetState::RevertThenSync { revert_to, sync_to },
+                            )
+                            .await;
+                        }
+                        RevertOutcome::Abandoned => {}
                     }
                 }
                 SyncTargetState::SyncUpTo { to } => {
@@ -365,7 +393,7 @@ where
         }
     }
 
-    /// Runs a revert, classifies whatever it returns, and reports whether it landed.
+    /// Runs a revert, classifies whatever it returns, and reports what the sync loop must do next.
     ///
     /// Nothing propagates: a reorg the store cannot represent is not a reason to take the node down.
     /// The caller must not treat a failed revert as done, because `mark_revert_complete` could strip
@@ -376,10 +404,10 @@ where
         storage: &MorphProofsStorage<Storage>,
         collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
         revert_to: BlockWithParent,
-    ) -> bool {
+    ) -> RevertOutcome {
         let Err(error) = Self::handle_revert(storage, collector, revert_to) else {
             ProofHistoryMetrics::set_sync_healthy(true);
-            return true;
+            return RevertOutcome::Completed;
         };
 
         let transient = Self::is_retryable_sync_error(&error);
@@ -389,18 +417,19 @@ where
                 target: "morph::proofs_exex",
                 ?error,
                 revert_to = revert_to.block.number,
-                "Transient proof-history revert failure; a later reorg may reschedule recovery"
+                "Transient proof-history revert failure; retrying after backoff"
             );
-        } else {
-            ProofHistoryMetrics::set_sync_healthy(false);
-            warn!(
-                target: "morph::proofs_exex",
-                ?error,
-                revert_to = revert_to.block.number,
-                "Proof history stays on the abandoned branch; proof RPCs refuse requests until a later reorg or re-initialization recovers it"
-            );
+            return RevertOutcome::Retry;
         }
-        false
+
+        ProofHistoryMetrics::set_sync_healthy(false);
+        warn!(
+            target: "morph::proofs_exex",
+            ?error,
+            revert_to = revert_to.block.number,
+            "Proof history stays on the abandoned branch; proof RPCs refuse requests until a later reorg or re-initialization recovers it"
+        );
+        RevertOutcome::Abandoned
     }
 
     /// Reverts proof history to `revert_to`.
@@ -453,7 +482,7 @@ where
     }
 
     #[cfg(test)]
-    fn run_revert_for_test(&self, revert_to: BlockWithParent) -> bool {
+    fn run_revert_for_test(&self, revert_to: BlockWithParent) -> RevertOutcome {
         let collector = LiveTrieCollector::new(
             self.ctx.evm_config().clone(),
             self.ctx.provider().clone(),
@@ -549,15 +578,20 @@ where
         }
     }
 
-    /// Re-arm a forward-sync target after a transient failure, then back off.
+    /// Re-arm consumed work after a transient failure, then back off.
     ///
-    /// `take_state()` already consumed the original `SyncUpTo`, so returning without this would
-    /// leave the loop parked on `notified()` until the next chain event. Requeuing puts the failed
-    /// target back as the base and merges anything that arrived while it ran on top, so a newer
-    /// notification still wins.
-    async fn requeue_sync_up_to(sync_target: &SyncTarget, target: u64) {
-        sync_target.requeue_state(SyncTargetState::SyncUpTo { to: target });
+    /// `take_state()` already consumed the original state, so returning without this would drop
+    /// the work (a lost revert leaves the store on the abandoned branch) or leave the loop parked on
+    /// `notified()` until the next chain event. Requeuing puts the failed state back as the base and
+    /// merges anything that arrived while it ran on top, so a newer notification still wins and the
+    /// deeper of two reverts is kept.
+    async fn requeue(sync_target: &SyncTarget, failed: SyncTargetState) {
+        sync_target.requeue_state(failed);
         tokio::time::sleep(SYNC_RETRY_DELAY).await;
+    }
+
+    async fn requeue_sync_up_to(sync_target: &SyncTarget, target: u64) {
+        Self::requeue(sync_target, SyncTargetState::SyncUpTo { to: target }).await;
     }
 
     /// Whether re-running the same work could succeed.
@@ -1188,9 +1222,11 @@ mod tests {
         ));
         // The sync loop keys `mark_revert_complete` off this, so a contained failure must never
         // report success: doing so would strip a reorg that queued up while the revert was running.
-        assert!(
-            !exex.run_revert_for_test(initial_anchor),
-            "a failed revert must not be reported as landed"
+        // It is not retryable either: re-running it would fail the same way forever.
+        assert_eq!(
+            exex.run_revert_for_test(initial_anchor),
+            RevertOutcome::Abandoned,
+            "a structural revert failure must be abandoned, not reported as landed or retried"
         );
 
         assert_eq!(
