@@ -183,6 +183,83 @@ async fn corrupted_next_l1_msg_index_does_not_poison_the_honest_block() -> eyre:
     Ok(())
 }
 
+/// Behavior contract:
+/// - fault: a follower whose local DA cap is below the sequencer's (as when the cap changes
+///   across releases) rejects a committed block on the unsafe import path, by a check that
+///   `engine_newSafeL2Block` is exempt from;
+/// - evidence: the rejection is not cached under the block hash, so L1 derivation can still
+///   import the identical block as a safe block instead of it being refused as linking to a
+///   previously rejected payload (geth's `NewSafeL2Block` keeps no such cache).
+#[tokio::test(flavor = "multi_thread")]
+async fn safe_exempt_rejection_does_not_poison_the_safe_import() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    use alloy_primitives::Address;
+    use morph_node::test_utils::MorphTxBuilder;
+    use morph_payload_types::SafeL2Data;
+
+    let (mut sequencer_nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let sequencer = sequencer_nodes.pop().expect("one node requested");
+    let (mut follower_nodes, _wallet) = TestNodeBuilder::new()
+        .with_genesis_max_tx_payload_bytes(128)
+        .build()
+        .await?;
+    let follower = follower_nodes.pop().expect("one node requested");
+    let before = canonical_snapshot(&follower)?;
+    assert_eq!(canonical_snapshot(&sequencer)?.hash, before.hash);
+
+    // 256 bytes of calldata exceed the follower's 128-byte cap but not the sequencer's.
+    let oversized_tx = MorphTxBuilder::new(wallet.chain_id, wallet.inner.clone(), 0)
+        .with_v1_eth_fee()
+        .with_to(Address::with_last_byte(0x42))
+        .with_data(vec![0xab; 256])
+        .with_fees(25_000_000_000, 1_000_000_000)
+        .with_gas_limit(100_000)
+        .build_signed()?;
+    let mut params = AssembleL2BlockParams::new(1, vec![oversized_tx]);
+    params.timestamp = Some(head_timestamp(&sequencer)? + 1);
+    let block = assemble_l2_block(&sequencer, params).await?;
+    assert_eq!(block.transactions.len(), 1);
+    import_l2_block(&sequencer, block.clone()).await?;
+
+    let err = import_l2_block(&follower, block.clone())
+        .await
+        .expect_err("the follower's DA cap must reject the block")
+        .to_string();
+    assert!(
+        err.contains("invalid block payload size"),
+        "rejection should name the DA cap, got: {err}"
+    );
+    assert_eq!(
+        canonical_snapshot(&follower)?,
+        before,
+        "a rejected block must leave the canonical chain untouched"
+    );
+
+    let derived = SafeL2Data {
+        number: block.number,
+        gas_limit: block.gas_limit,
+        base_fee_per_gas: block.base_fee_per_gas,
+        timestamp: block.timestamp,
+        transactions: block.transactions.clone(),
+        parent_hash: Some(block.parent_hash),
+    };
+    let header: MorphHeader = follower
+        .auth_server_handle()
+        .http_client()
+        .request("engine_newSafeL2Block", (derived,))
+        .await?;
+    assert_eq!(
+        header.hash_slow(),
+        block.hash,
+        "derivation must rebuild the block the sequencer committed"
+    );
+    let after = canonical_snapshot(&follower)?;
+    assert_eq!(after.hash, block.hash);
+    assert_eq!(after.safe_hash, Some(block.hash));
+
+    Ok(())
+}
+
 /// M-H07: Even when a non-empty block hash is already in `tree_state` (pre-inserted by
 /// `assembleL2BlockV2`, so reth's `on_new_payload` would short-circuit on `AlreadySeen`),
 /// tampering with the unhashed `next_l1_message_index` must be rejected by
@@ -337,7 +414,7 @@ async fn safe_mode_still_rejects_structural_consensus_violations() -> eyre::Resu
 /// once the parent connects (`try_connect_buffered_blocks`). The `Safe` validation
 /// mode must survive buffering (and not be clobbered by `validate_block`), otherwise
 /// valid L1-derived blocks with future timestamps, >1/1024 gas-limit jumps, high base
-/// fees, or oversized DA payloads would be rejected and poison `invalid_headers`.
+/// fees, or oversized DA payloads would be rejected.
 #[tokio::test(flavor = "multi_thread")]
 async fn buffered_safe_payload_preserves_validation_mode_when_parent_connects() -> eyre::Result<()>
 {
@@ -447,7 +524,7 @@ async fn buffered_safe_payload_preserves_validation_mode_when_parent_connects() 
     );
 
     // 3. Forkchoice update to Block 2 must succeed (`Valid`), proving buffered Block 2
-    //    kept its `Safe` exemptions during `validate_block` and did not poison `invalid_headers`.
+    //    kept its `Safe` exemptions during `validate_block`.
     let fcu = follower_engine
         .fork_choice_updated(
             ForkchoiceState {
@@ -460,7 +537,7 @@ async fn buffered_safe_payload_preserves_validation_mode_when_parent_connects() 
         .await?;
     assert!(
         fcu.is_valid(),
-        "FCU to connected Safe block 2 must be Valid (not LinksToRejectedPayload): {fcu:?}"
+        "FCU to connected Safe block 2 must be Valid: {fcu:?}"
     );
     assert_eq!(canonical_snapshot(&follower)?.hash, b2_hash);
 

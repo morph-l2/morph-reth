@@ -488,18 +488,38 @@ impl Consensus<Block> for MorphConsensus {
 
     /// Rejections that reth must not record in its invalid-header cache.
     ///
-    /// Besides a timestamp from the future, this covers every check that can fail
-    /// because of a payload field the block hash does not commit to (see
-    /// [`MorphConsensusError::is_unhashed_field_error`]). A peer can relay a validly
-    /// signed block with such a field corrupted; caching that rejection under the block
-    /// hash would make the tree refuse the honest block, which shares the hash, without
-    /// re-validating it until the entry is evicted or the node restarts.
+    /// reth caches a rejection under the block hash, so only verdicts that hold however
+    /// that hash reaches the tree may be cached. Two kinds of check do not:
+    ///
+    /// - Checks that L1-derived safe blocks (`engine_newSafeL2Block`) are exempt from: the
+    ///   wall-clock and parent timestamp bounds, the gas-limit bounds, the base-fee cap, and
+    ///   the local DA payload cap. A block rejected by one of them via `engine_newL2Block`
+    ///   must stay importable when L1 derivation later submits the same block as safe.
+    /// - Checks on a payload field the block hash does not commit to (see
+    ///   [`MorphConsensusError::is_unhashed_field_error`]). A peer can relay a validly
+    ///   signed block with such a field corrupted, and the honest block shares its hash.
+    ///
+    /// Caching either would make the tree refuse the block without re-validating it until
+    /// the entry is evicted or the node restarts.
     fn is_transient_error(&self, error: &ConsensusError) -> bool {
         match error {
-            ConsensusError::TimestampIsInFuture { .. } => true,
-            ConsensusError::Other(err) => err
-                .downcast_ref::<MorphConsensusError>()
-                .is_some_and(MorphConsensusError::is_unhashed_field_error),
+            ConsensusError::TimestampIsInFuture { .. }
+            | ConsensusError::TimestampIsInPast { .. }
+            | ConsensusError::HeaderGasLimitExceedsMax { .. }
+            | ConsensusError::GasLimitInvalidIncrease { .. }
+            | ConsensusError::GasLimitInvalidDecrease { .. }
+            | ConsensusError::GasLimitInvalidMinimum { .. } => true,
+            ConsensusError::Other(err) => {
+                err.downcast_ref::<MorphConsensusError>()
+                    .is_some_and(|err| {
+                        err.is_unhashed_field_error()
+                            || matches!(
+                                err,
+                                MorphConsensusError::BaseFeeOverLimit(_)
+                                    | MorphConsensusError::InvalidBlockPayloadSize { .. }
+                            )
+                    })
+            }
             _ => false,
         }
     }
@@ -1418,15 +1438,98 @@ mod tests {
         }
     }
 
+    /// A block rejected via `engine_newL2Block` by a check that L1-derived safe blocks are
+    /// exempt from must stay importable via `engine_newSafeL2Block`, which shares its hash.
     #[test]
-    fn rejections_of_hashed_content_are_not_transient_errors() {
+    fn safe_block_exempt_rejections_are_transient_errors() {
+        let consensus = MorphConsensus::new(create_test_chainspec_with_payload_limit(64));
+        let parent = SealedHeader::seal_slow(create_valid_morph_header(1000, 30_000_000, 100));
+        let child = |timestamp: u64, gas_limit: u64| {
+            let mut header = create_valid_morph_header(timestamp, gas_limit, 101);
+            header.inner.parent_hash = parent.hash();
+            header
+        };
+        let mut rejections = Vec::new();
+
+        let mut high_base_fee = child(1001, 30_000_000);
+        high_base_fee.inner.base_fee_per_gas = Some(MORPH_MAXIMUM_BASE_FEE + 1);
+        for header in [
+            child(u64::MAX - 10, 30_000_000),
+            child(1001, MAX_GAS_LIMIT + 1),
+            high_base_fee,
+        ] {
+            let header = SealedHeader::seal_slow(header);
+            assert!(consensus.validate_header_structural(&header).is_ok());
+            rejections.push(consensus.validate_header(&header).unwrap_err());
+        }
+
+        for header in [
+            child(999, 30_000_000),
+            child(1001, 60_000_000),
+            child(1001, 15_000_000),
+        ] {
+            let header = SealedHeader::seal_slow(header);
+            assert!(
+                consensus
+                    .validate_header_against_parent_structural(&header, &parent)
+                    .is_ok()
+            );
+            rejections.push(
+                consensus
+                    .validate_header_against_parent(&header, &parent)
+                    .unwrap_err(),
+            );
+        }
+
+        // Within the 1/1024 step of a parent at the floor, so only the minimum check fails.
+        let floor_parent =
+            SealedHeader::seal_slow(create_valid_morph_header(1000, MINIMUM_GAS_LIMIT, 100));
+        let mut below_floor = create_valid_morph_header(1001, MINIMUM_GAS_LIMIT - 1, 101);
+        below_floor.inner.parent_hash = floor_parent.hash();
+        let below_floor = SealedHeader::seal_slow(below_floor);
+        assert!(
+            consensus
+                .validate_header_against_parent_structural(&below_floor, &floor_parent)
+                .is_ok()
+        );
+        rejections.push(
+            consensus
+                .validate_header_against_parent(&below_floor, &floor_parent)
+                .unwrap_err(),
+        );
+
+        let oversized = create_sealed_block(
+            0,
+            vec![create_legacy_tx_with_input(Bytes::from(vec![0xab; 256]))],
+        );
+        assert!(
+            consensus
+                .validate_block_pre_execution_without_da_limit(&oversized)
+                .is_ok()
+        );
+        rejections.push(
+            consensus
+                .validate_block_pre_execution(&oversized)
+                .unwrap_err(),
+        );
+
+        for error in rejections {
+            assert!(
+                Consensus::<Block>::is_transient_error(&consensus, &error),
+                "{error} must not be cached by block hash"
+            );
+        }
+    }
+
+    #[test]
+    fn structural_rejections_are_not_transient_errors() {
         let consensus = MorphConsensus::new(create_test_chainspec());
-        let in_past = ConsensusError::TimestampIsInPast {
-            parent_timestamp: 2,
-            timestamp: 1,
+        let gas_used = ConsensusError::HeaderGasUsedExceedsGasLimit {
+            gas_used: 2,
+            gas_limit: 1,
         };
         assert!(!Consensus::<Block>::is_transient_error(
-            &consensus, &in_past
+            &consensus, &gas_used
         ));
         let order = ConsensusError::other(MorphConsensusError::InvalidL1MessageOrder);
         assert!(!Consensus::<Block>::is_transient_error(&consensus, &order));
