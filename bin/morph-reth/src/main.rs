@@ -226,7 +226,7 @@ mod tests {
 
     type MorphCli = Cli<MorphChainSpecParser, MorphArgs, MorphRpcModuleValidator, MorphSubcommand>;
 
-    fn parse_cli(args: impl IntoIterator<Item = &'static str>) -> MorphCli {
+    fn parse_cli<'a>(args: impl IntoIterator<Item = &'a str>) -> MorphCli {
         init_morph_txpool_defaults();
         MorphCli::try_parse_from(args).expect("CLI arguments must parse")
     }
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn cli_rpc_module_validator_accepts_morph_on_http_ws_and_all() {
-        let cli = MorphCli::try_parse_from([
+        let cli = parse_cli([
             "morph-reth",
             "node",
             "--chain",
@@ -263,8 +263,7 @@ mod tests {
             "--ws",
             "--ws.api",
             "eth,morph",
-        ])
-        .expect("CLI with eth,morph modules must parse");
+        ]);
         let Commands::Node(command) = cli.command else {
             panic!("expected node command")
         };
@@ -276,7 +275,7 @@ mod tests {
         assert!(MorphRpcModuleValidator::validate_selection(http_api, "http.api").is_ok());
         assert!(MorphRpcModuleValidator::validate_selection(ws_api, "ws.api").is_ok());
 
-        let all_cli = MorphCli::try_parse_from([
+        let all_cli = parse_cli([
             "morph-reth",
             "node",
             "--chain",
@@ -284,8 +283,7 @@ mod tests {
             "--http",
             "--http.api",
             "all",
-        ])
-        .expect("CLI with all modules must parse");
+        ]);
         let Commands::Node(all_cmd) = all_cli.command else {
             panic!("expected node command")
         };
@@ -296,7 +294,8 @@ mod tests {
 
     #[test]
     fn cli_rpc_module_validator_rejects_unknown_module_names() {
-        let cli = MorphCli::try_parse_from([
+        // clap parses unknown module as Other before validator runs.
+        let cli = parse_cli([
             "morph-reth",
             "node",
             "--chain",
@@ -304,8 +303,7 @@ mod tests {
             "--http",
             "--http.api",
             "eth,unknown",
-        ])
-        .expect("clap parses unknown module as Other before validator runs");
+        ]);
         let Commands::Node(command) = cli.command else {
             panic!("expected node command")
         };
@@ -332,16 +330,14 @@ mod tests {
     fn minimal_protocol_fee_cli_flag_overrides_default() {
         for expected in [0u64, 7, 2_000_000] {
             let value = expected.to_string();
-            init_morph_txpool_defaults();
-            let cli = MorphCli::try_parse_from([
+            let cli = parse_cli([
                 "morph-reth",
                 "node",
                 "--chain",
                 "hoodi",
                 "--txpool.minimal-protocol-fee",
                 value.as_str(),
-            ])
-            .expect("node command with --txpool.minimal-protocol-fee must parse");
+            ]);
             let Commands::Node(command) = cli.command else {
                 panic!("expected node command")
             };
