@@ -52,7 +52,7 @@ pub use safe_l2_data::SafeL2Data;
 #[non_exhaustive]
 pub struct MorphPayloadTypes;
 
-/// Execution data for Morph node: a sealed block plus an optional expected withdraw trie root.
+/// Execution data for Morph node: a sealed block plus optional cross-check metadata.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MorphExecutionData {
     /// The built block.
@@ -60,6 +60,13 @@ pub struct MorphExecutionData {
     /// Optional expected withdraw trie root supplied by custom engine APIs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_withdraw_trie_root: Option<B256>,
+    /// Marks L1-derived safe blocks (`engine_newSafeL2Block`) that exempt header wall-clock /
+    /// gas-limit / base-fee bounds and local DA byte caps while preserving structural invariants.
+    ///
+    /// Strictly internal in-process metadata (`#[serde(skip)]`) so external JSON/serde payloads
+    /// can never set `is_safe = true`.
+    #[serde(skip)]
+    pub is_safe: bool,
 }
 
 impl MorphExecutionData {
@@ -68,6 +75,7 @@ impl MorphExecutionData {
         Self {
             block,
             expected_withdraw_trie_root: None,
+            is_safe: false,
         }
     }
 
@@ -79,7 +87,14 @@ impl MorphExecutionData {
         Self {
             block,
             expected_withdraw_trie_root: Some(expected_withdraw_trie_root),
+            is_safe: false,
         }
+    }
+
+    /// Marks this payload as an L1-derived safe block (`NewSafeL2Block`).
+    pub const fn with_safe_validation(mut self) -> Self {
+        self.is_safe = true;
+        self
     }
 }
 
@@ -247,5 +262,28 @@ mod tests {
         let data = MorphPayloadTypes::block_to_payload(block, None);
         assert_eq!(data.block_hash(), hash);
         assert!(data.expected_withdraw_trie_root.is_none());
+        assert!(!data.is_safe);
+    }
+
+    #[test]
+    fn test_execution_data_serde_skips_and_ignores_is_safe() {
+        let block = Arc::new(create_test_block());
+        let safe = MorphExecutionData::new(block).with_safe_validation();
+        assert!(safe.is_safe);
+
+        let mut json_val = serde_json::to_value(&safe).expect("serialize MorphExecutionData");
+        assert!(
+            json_val.get("is_safe").is_none() && json_val.get("isSafe").is_none(),
+            "is_safe must never be serialized"
+        );
+
+        json_val["is_safe"] = serde_json::json!(true);
+        json_val["isSafe"] = serde_json::json!(true);
+        let decoded: MorphExecutionData =
+            serde_json::from_value(json_val).expect("deserialize MorphExecutionData");
+        assert!(
+            !decoded.is_safe,
+            "untrusted serde input must never set is_safe"
+        );
     }
 }
