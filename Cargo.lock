@@ -5517,6 +5517,7 @@ dependencies = [
  "morph-revm",
  "parking_lot",
  "reth-chainspec",
+ "reth-db-api",
  "reth-evm",
  "reth-evm-ethereum",
  "reth-primitives-traits",
