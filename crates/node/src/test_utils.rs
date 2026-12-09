@@ -316,6 +316,13 @@ impl TestNodeBuilder {
         self
     }
 
+    /// Override `config.morph.maxTxPayloadBytesPerBlock` in the test genesis.
+    pub fn with_genesis_max_tx_payload_bytes(mut self, max_bytes: u64) -> Self {
+        self.genesis_json["config"]["morph"]["maxTxPayloadBytesPerBlock"] =
+            serde_json::json!(max_bytes);
+        self
+    }
+
     /// Set the number of nodes to start.
     ///
     /// When `num_nodes > 1`, all nodes are interconnected via a simulated P2P network.
