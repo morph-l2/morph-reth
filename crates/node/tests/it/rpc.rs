@@ -2664,6 +2664,8 @@ async fn estimate_gas_custom_rpc_gas_cap_clamps_below_header_and_zero_disables_c
     Ok(())
 }
 
+/// `eth_maxPriorityFeePerGas` and `eth_gasPrice` must never collapse to zero on
+/// empty blocks, and must scale above the median tip when a block reaches capacity.
 #[tokio::test(flavor = "multi_thread")]
 async fn gas_price_oracle_returns_floor_on_empty_blocks_and_scales_at_capacity() -> eyre::Result<()>
 {
@@ -2774,6 +2776,10 @@ async fn gas_price_oracle_returns_floor_on_empty_blocks_and_scales_at_capacity()
     Ok(())
 }
 
+/// `eth_estimateGas` / `eth_call` with `maxPriorityFeePerGas: 0x0` and omitted
+/// `maxFeePerGas` must treat the call as zero-priced (matching `morph-geth`),
+/// rather than pricing it at `base_fee` and failing zero-balance senders with
+/// `insufficient funds for l1 fee`.
 #[tokio::test(flavor = "multi_thread")]
 async fn estimate_gas_allows_zero_priority_fee_without_max_fee_for_zero_balance_sender()
 -> eyre::Result<()> {
