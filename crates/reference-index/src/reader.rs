@@ -112,6 +112,20 @@ impl ReferenceIndexHandle {
         timestamp < self.jade_timestamp
     }
 
+    /// Latest durably committed `IndexedTo` block number, or `None` before the
+    /// first commit.
+    ///
+    /// The RPC layer reads this only after a query came back `IndexBehind`, to
+    /// tell a steady-state lag (worth waiting out) from a runtime that is far
+    /// behind. It opens its own read transaction, so callers must use it from a
+    /// blocking context.
+    pub fn indexed_to(&self) -> Result<Option<u64>, ReferenceIndexError> {
+        let Some(db) = self.db() else {
+            return Ok(None);
+        };
+        db.indexed_to()
+    }
+
     pub(crate) fn install_db(&self, db: ReferenceIndexDb) {
         *self.shared.db.write() = Some(db);
     }

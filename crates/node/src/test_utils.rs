@@ -221,6 +221,7 @@ pub struct TestNodeBuilder {
     desired_gas_limit: Option<u64>,
     debug_tip: Option<B256>,
     trusted_peer: Option<String>,
+    http_api: Option<RpcModuleSelection>,
     morph_args: Option<MorphArgs>,
 }
 
@@ -248,6 +249,7 @@ impl TestNodeBuilder {
             desired_gas_limit: None,
             debug_tip: None,
             trusted_peer: None,
+            http_api: None,
             morph_args: None,
         }
     }
@@ -279,6 +281,38 @@ impl TestNodeBuilder {
             .as_object_mut()
             .expect("test genesis account entry must be an object");
         entry.insert("code".to_string(), serde_json::json!(code.into()));
+        self
+    }
+
+    /// Override a storage slot for an account in the test genesis.
+    pub fn with_account_storage(mut self, address: Address, slot: U256, value: U256) -> Self {
+        let alloc = self
+            .genesis_json
+            .get_mut("alloc")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("test genesis alloc must be an object");
+        let address_lower = address.to_string().to_ascii_lowercase();
+        let key = alloc
+            .keys()
+            .find(|existing| existing.eq_ignore_ascii_case(&address_lower))
+            .cloned()
+            .unwrap_or(address_lower);
+        let entry = alloc
+            .entry(key)
+            .or_insert_with(|| serde_json::json!({ "balance": "0x0" }));
+        let entry = entry
+            .as_object_mut()
+            .expect("test genesis account entry must be an object");
+        let storage = entry
+            .entry("storage")
+            .or_insert_with(|| serde_json::json!({}));
+        let storage = storage
+            .as_object_mut()
+            .expect("test genesis account storage must be an object");
+        storage.insert(
+            format!("{slot:#066x}"),
+            serde_json::json!(format!("{value:#066x}")),
+        );
         self
     }
 
@@ -316,6 +350,12 @@ impl TestNodeBuilder {
         self
     }
 
+    /// Override the configured HTTP RPC modules (`--http.api`).
+    pub fn with_http_api(mut self, http_api: RpcModuleSelection) -> Self {
+        self.http_api = Some(http_api);
+        self
+    }
+
     /// Override the maximum pool-transaction payload bytes included in a block.
     ///
     /// Restricted to single-node setups.
@@ -346,7 +386,8 @@ impl TestNodeBuilder {
                 ));
             }
             let (node, wallet) =
-                launch_test_node_with_args(Arc::new(chain_spec), self.is_dev, args).await?;
+                launch_test_node_with_args(Arc::new(chain_spec), self.is_dev, args, self.http_api)
+                    .await?;
             return Ok((vec![node], wallet));
         }
 
@@ -356,6 +397,7 @@ impl TestNodeBuilder {
         let desired_gas_limit = self.desired_gas_limit;
         let debug_tip = self.debug_tip;
         let trusted_peer = self.trusted_peer;
+        let http_api = self.http_api;
         reth_e2e_test_utils::E2ETestSetupBuilder::<MorphNode, _>::new(
             self.num_nodes,
             Arc::new(chain_spec),
@@ -366,6 +408,9 @@ impl TestNodeBuilder {
             config.debug.tip = debug_tip;
             if let Some(ref enode) = trusted_peer {
                 config.network.trusted_peers = vec![enode.parse().expect("valid trusted enode")];
+            }
+            if let Some(ref http_api) = http_api {
+                config.rpc.http_api = Some(http_api.clone());
             }
             config.set_dev(is_dev)
         })
@@ -385,6 +430,7 @@ async fn launch_test_node_with_args(
     chain_spec: Arc<morph_chainspec::MorphChainSpec>,
     is_dev: bool,
     args: MorphArgs,
+    http_api: Option<RpcModuleSelection>,
 ) -> eyre::Result<(MorphTestNode, Wallet)> {
     use reth_chainspec::EthChainSpec;
 
@@ -403,7 +449,7 @@ async fn launch_test_node_with_args(
             RpcServerArgs::default()
                 .with_unused_ports()
                 .with_http()
-                .with_http_api(RpcModuleSelection::All),
+                .with_http_api(http_api.unwrap_or(RpcModuleSelection::All)),
         )
         .set_dev(is_dev);
     let node = MorphNode::new(args);
