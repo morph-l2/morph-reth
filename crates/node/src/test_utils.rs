@@ -223,6 +223,7 @@ pub struct TestNodeBuilder {
     trusted_peer: Option<String>,
     http_api: Option<RpcModuleSelection>,
     minimal_protocol_basefee: u64,
+    startup_sync_state_idle: Option<bool>,
     morph_args: Option<MorphArgs>,
 }
 
@@ -252,6 +253,7 @@ impl TestNodeBuilder {
             trusted_peer: None,
             http_api: None,
             minimal_protocol_basefee: morph_chainspec::MORPH_BASE_FEE,
+            startup_sync_state_idle: None,
             morph_args: None,
         }
     }
@@ -275,9 +277,14 @@ impl TestNodeBuilder {
             .get_mut("alloc")
             .and_then(serde_json::Value::as_object_mut)
             .expect("test genesis alloc must be an object");
-        let address = address.to_string().to_ascii_lowercase();
+        let address_lower = address.to_string().to_ascii_lowercase();
+        let key = alloc
+            .keys()
+            .find(|existing| existing.eq_ignore_ascii_case(&address_lower))
+            .cloned()
+            .unwrap_or(address_lower);
         let entry = alloc
-            .entry(address)
+            .entry(key)
             .or_insert_with(|| serde_json::json!({ "balance": "0x0" }));
         let entry = entry
             .as_object_mut()
@@ -287,7 +294,14 @@ impl TestNodeBuilder {
     }
 
     /// Override a storage slot for an account in the test genesis.
-    pub fn with_account_storage(mut self, address: Address, slot: U256, value: U256) -> Self {
+    pub fn with_account_storage(
+        mut self,
+        address: Address,
+        slot: impl Into<B256>,
+        value: impl Into<B256>,
+    ) -> Self {
+        let slot: B256 = slot.into();
+        let value: B256 = value.into();
         let alloc = self
             .genesis_json
             .get_mut("alloc")
@@ -306,15 +320,11 @@ impl TestNodeBuilder {
             .as_object_mut()
             .expect("test genesis account entry must be an object");
         let storage = entry
-            .entry("storage")
-            .or_insert_with(|| serde_json::json!({}));
-        let storage = storage
+            .entry("storage".to_string())
+            .or_insert_with(|| serde_json::json!({}))
             .as_object_mut()
             .expect("test genesis account storage must be an object");
-        storage.insert(
-            format!("{slot:#066x}"),
-            serde_json::json!(format!("{value:#066x}")),
-        );
+        storage.insert(slot.to_string(), serde_json::json!(value.to_string()));
         self
     }
 
@@ -373,6 +383,16 @@ impl TestNodeBuilder {
         self
     }
 
+    /// Override `--debug.startup-sync-state-idle` on the test node.
+    ///
+    /// Upstream `reth-e2e-test-utils` defaults this to `true` in tests, whereas
+    /// production `morph-reth` defaults it to `false`. Set to `false` to exercise
+    /// the production start-up sync state.
+    pub fn with_startup_sync_state_idle(mut self, idle: bool) -> Self {
+        self.startup_sync_state_idle = Some(idle);
+        self
+    }
+
     /// Override the maximum pool-transaction payload bytes included in a block.
     ///
     /// Restricted to single-node setups.
@@ -421,7 +441,8 @@ impl TestNodeBuilder {
         let trusted_peer = self.trusted_peer;
         let http_api = self.http_api;
         let minimal_protocol_basefee = self.minimal_protocol_basefee;
-        reth_e2e_test_utils::E2ETestSetupBuilder::<MorphNode, _>::new(
+        let startup_sync_state_idle = self.startup_sync_state_idle;
+        reth_e2e_test_utils::E2ETestSetupBuilder::<MorphNode>::new_with_attributes_generator(
             self.num_nodes,
             Arc::new(chain_spec),
             morph_payload_attributes,
@@ -430,6 +451,9 @@ impl TestNodeBuilder {
             config.builder.gas_limit = desired_gas_limit;
             config.debug.tip = debug_tip;
             config.txpool.minimal_protocol_basefee = minimal_protocol_basefee;
+            if let Some(idle) = startup_sync_state_idle {
+                config.debug.startup_sync_state_idle = idle;
+            }
             if let Some(ref enode) = trusted_peer {
                 config.network.trusted_peers = vec![enode.parse().expect("valid trusted enode")];
             }

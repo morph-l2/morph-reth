@@ -3,7 +3,6 @@
 use alloy_consensus::{BlockHeader, transaction::TxHashRef};
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_rpc_types_engine::PayloadAttributes;
-use jsonrpsee::core::client::ClientT;
 use morph_node::test_utils::MorphTestNode;
 use morph_payload_types::{
     AssembleL2BlockParams, AssembleL2BlockV2Params, ExecutableL2Data, MorphBuiltPayload,
@@ -208,7 +207,7 @@ pub(crate) async fn wait_for_reference_query(
 
     while tokio::time::Instant::now() < deadline {
         match client
-            .request::<Vec<ReferenceTransactionResult>, _>(
+            .request::<_, Vec<ReferenceTransactionResult>>(
                 "morph_getTransactionHashesByReference",
                 (args.clone(),),
             )

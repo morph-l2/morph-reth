@@ -17,23 +17,43 @@ Scripts for running a morph-reth + morphnode full node locally, supporting both 
 
 # Hoodi testnet
 ./local-test/start-all.sh hoodi
+
+# With historical proofs enabled (auto-syncs to tip -> stops -> proofs init -> restarts with --proofs-history)
+./local-test/start-all.sh hoodi --proofs-history
+
+# Same, but run the sync-wait + init + restart handoff in the background via pm2
+./local-test/start-all.sh hoodi --proofs-history --background
+
+# Already have a synced DB / snapshot and want to init immediately without waiting for tip sync
+./local-test/start-all.sh hoodi --proofs-history --init-now
 ```
 
-All scripts accept an optional network argument as the first positional parameter. If omitted, defaults to `mainnet`.
+All scripts accept an optional network argument (`mainnet` or `hoodi`). If omitted, defaults to `mainnet`.
 
 ## Scripts
 
 | Script | Description |
 |--------|-------------|
-| `start-all.sh [network]` | Prepare config, start morph-reth, wait for RPC, start morphnode |
-| `stop-all.sh [network]` | Stop morphnode and morph-reth |
-| `status.sh [network]` | Show process status, RPC info, and morphnode sync progress |
+| `start-all.sh [network] [options]` | Prepare config, start morph-reth, wait for RPC, start morphnode; supports `--proofs-history`, `--init-now`, `--background` |
+| `stop-all.sh [network]` | Stop proofs bootstrapper (if running), morphnode, and morph-reth |
+| `status.sh [network]` | Show process status, RPC info, proof-history window (`debug_proofsSyncStatus`), and morphnode sync progress |
 | `reset.sh [network] [--yes]` | Wipe chain data (keeps config/keys), requires confirmation |
 | `prepare.sh [network]` | Download config bundle and generate JWT secret if missing |
-| `reth-start.sh [network]` | Start morph-reth only |
+| `proofs-init.sh [network] [--wait] [--restart]` | Safely stop services, run `morph-reth proofs init`, and optionally wait for tip sync / restart with `--proofs-history` |
+| `reth-start.sh [network] [--proofs-history]` | Start morph-reth only (auto-runs `proofs init` when `--proofs-history` is set and chain DB exists) |
 | `reth-stop.sh [network]` | Stop morph-reth only |
 | `node-start.sh [network]` | Start morphnode only |
 | `node-stop.sh [network]` | Stop morphnode only |
+
+## Historical Proofs Workflow
+
+When running with `--proofs-history` (or `PROOFS_HISTORY=1`), `start-all.sh` automatically handles the multi-step lifecycle:
+
+- **Already initialized**: verifies the proof DB idempotently and launches `morph-reth` directly with `--proofs-history`.
+- **Uninitialized (default)**: starts `morph-reth` (without `--proofs-history`) and `morphnode`, waits until `morphnode` reports `catching_up=false` and `morph-reth`'s head is fresh, cleanly stops both services so MDBX flushes pending blocks, runs `morph-reth proofs init`, and restarts both services with `--proofs-history`.
+  - Press `Ctrl+C` safely during the foreground wait — `morph-reth` and `morph-node` keep syncing in pm2, and re-running `start-all.sh [network] --proofs-history` resumes waiting.
+  - Pass `--background` (or `PROOFS_HISTORY_BOOTSTRAP_BG=1`) to run the wait/init/restart handoff as a one-shot `morph-proofs-bootstrap` pm2 task (`pm2 logs morph-proofs-bootstrap`).
+- **Uninitialized with `--init-now`** (or `PROOFS_HISTORY_WAIT_SYNC=0`): skips sync waiting and immediately runs `morph-reth proofs init` against the existing local DB (useful after restoring a synced snapshot).
 
 ## Data Directory Layout
 
@@ -69,6 +89,18 @@ All defaults can be overridden via environment variables. Common ones:
 | `RETH_AUTHRPC_PORT` | `8551` | Engine API auth RPC port |
 | `MORPH_NODE_L1_RPC` | *(per-network default)* | L1 Ethereum execution RPC endpoint |
 | `MORPH_NODE_L1_BEACON_RPC` | *(per-network default)* | L1 Ethereum beacon (blob) RPC endpoint — required for L1 derivation |
+| `MORPH_NODE_RPC_URL` | `http://127.0.0.1:26657` | Local morphnode Tendermint RPC URL used by `status.sh` and sync waiting |
+| `PROOFS_HISTORY` | `0` | Set to `1` (or pass `--proofs-history`) to enable historical proofs |
+| `PROOFS_HISTORY_STORAGE_PATH` | `${RETH_DATA_DIR}/historical-proofs` | Override historical proof MDBX directory |
+| `PROOFS_HISTORY_WINDOW` | *(morph-reth default: 604800)* | Optional `--proofs-history.window` override |
+| `PROOFS_HISTORY_VERIFICATION_INTERVAL` | *(morph-reth default: 0)* | Optional `--proofs-history.verification-interval` override |
+| `PROOFS_HISTORY_MAX_MULTI_PROOF_TARGETS` | *(morph-reth default: 256)* | Optional `--proofs-history.max-multi-proof-targets` override |
+| `PROOFS_HISTORY_WAIT_SYNC` | `1` | Set to `0` (or pass `--init-now`) to run `proofs init` immediately on an existing DB without waiting for tip sync |
+| `PROOFS_HISTORY_BOOTSTRAP_BG` | `0` | Set to `1` (or pass `--background`) to run sync-wait + init + restart in pm2 (`morph-proofs-bootstrap`) |
+| `PROOFS_HISTORY_SYNC_POLL_SECS` | `30` | Polling interval in seconds while waiting for chain tip sync |
+| `PROOFS_HISTORY_MAX_HEAD_AGE_SECS` | `120` | Max age in seconds of `morph-reth`'s latest block before treating the node as synced (`0` disables the age check) |
+| `RETH_EXTRA_FLAGS` | *(empty)* | Extra CLI flags appended to `morph-reth node` |
+| `PM2_KILL_TIMEOUT_MS` | `30000` | Graceful shutdown wait (ms) before pm2 sends `SIGKILL` |
 
 Example with overrides:
 

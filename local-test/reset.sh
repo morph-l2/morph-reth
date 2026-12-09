@@ -22,6 +22,9 @@ echo "  - ${RETH_DATA_DIR}/static_files"
 echo "  - ${RETH_DATA_DIR}/exex"
 echo "  - ${RETH_DATA_DIR}/morph"
 echo "  - ${RETH_DATA_DIR}/historical-proofs"
+if [[ "${PROOFS_HISTORY_STORAGE_PATH}" != "${RETH_DATA_DIR}/historical-proofs" ]]; then
+  echo "  - ${PROOFS_HISTORY_STORAGE_PATH}"
+fi
 echo "  - ${NODE_HOME}/data"
 echo
 echo "This keeps:"
@@ -47,6 +50,7 @@ rm -rf \
   "${RETH_DATA_DIR}/exex" \
   "${RETH_DATA_DIR}/morph" \
   "${RETH_DATA_DIR}/historical-proofs" \
+  "${PROOFS_HISTORY_STORAGE_PATH}" \
   "${NODE_HOME}/data"
 mkdir -p "${RETH_DATA_DIR}" "${NODE_HOME}/data"
 

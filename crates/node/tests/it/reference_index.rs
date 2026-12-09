@@ -6,7 +6,6 @@
 
 use alloy_consensus::transaction::TxHashRef;
 use alloy_primitives::{B256, U64};
-use jsonrpsee::core::client::ClientT;
 use morph_node::test_utils::{
     HardforkSchedule, MorphTestNode, MorphTxBuilder, TEST_TOKEN_ID, TestNodeBuilder,
 };
@@ -194,24 +193,21 @@ async fn morph_rpc_not_exposed_when_morph_module_not_configured() -> eyre::Resul
         .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
 
     // Standard `eth_` methods remain available.
-    let block_number: U64 = client
-        .request("eth_blockNumber", jsonrpsee::rpc_params![])
-        .await?;
+    let block_number: U64 = client.request_noparams("eth_blockNumber").await?;
     assert_eq!(block_number, U64::ZERO);
 
     // `morph_` namespace is not registered and must return Method Not Found (-32601).
     let err = client
-        .request::<Vec<ReferenceTransactionResult>, _>(
+        .request::<_, Vec<ReferenceTransactionResult>>(
             "morph_getTransactionHashesByReference",
             (query_args(B256::with_last_byte(0x42), None, None),),
         )
         .await
         .expect_err("morph_ must not be registered under Standard HTTP modules");
     match err {
-        jsonrpsee::core::ClientError::Call(obj) => {
+        alloy_json_rpc::RpcError::ErrorResp(obj) => {
             assert_eq!(
-                obj.code(),
-                -32601,
+                obj.code, -32601,
                 "expected Method Not Found (-32601), got {obj:?}"
             );
         }
@@ -261,12 +257,12 @@ async fn morph_rpc_exposed_when_morph_module_explicitly_configured() -> eyre::Re
         .rpc_client()
         .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
     let err = client
-        .request::<serde_json::Value, _>("txpool_status", jsonrpsee::rpc_params![])
+        .request_noparams::<serde_json::Value>("txpool_status")
         .await
         .expect_err("unconfigured txpool module must not be registered");
     match err {
-        jsonrpsee::core::ClientError::Call(obj) => {
-            assert_eq!(obj.code(), -32601);
+        alloy_json_rpc::RpcError::ErrorResp(obj) => {
+            assert_eq!(obj.code, -32601);
         }
         other => panic!("expected JSON-RPC Call error (-32601), got {other:?}"),
     }
