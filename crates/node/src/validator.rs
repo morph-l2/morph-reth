@@ -3,17 +3,19 @@
 use crate::MorphNode;
 use alloy_consensus::BlockHeader;
 use alloy_primitives::{B256, keccak256};
-use dashmap::DashMap;
 use morph_chainspec::{
     L2_MESSAGE_QUEUE_ADDRESS, L2_MESSAGE_QUEUE_WITHDRAW_TRIE_ROOT_SLOT, MorphChainSpec,
     MorphHardforks,
 };
-use morph_consensus::MorphConsensusError;
+use morph_consensus::{MorphConsensus, MorphConsensusError};
 use morph_payload_types::{MorphExecutionData, MorphPayloadTypes};
-use morph_primitives::{MorphHeader, MorphPrimitives, MorphTxEnvelope};
+use morph_primitives::{
+    Block, BlockBody, MorphHeader, MorphPrimitives, MorphReceipt, MorphTxEnvelope,
+};
 use parking_lot::Mutex;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::EthChainSpec;
+use reth_consensus::{Consensus, FullConsensus, HeaderValidator, ReceiptRootBloom};
 use reth_engine_tree::tree::payload_validator::TreeCtx;
 use reth_engine_tree::tree::{
     BasicEngineValidator, CacheWaitDurations, EngineApiTreeState, EngineValidator,
@@ -25,8 +27,8 @@ use reth_engine_tree::tree::{
         StateRootJobOutcome, StateRootStrategy,
     },
 };
-use reth_errors::{ConsensusError, ProviderResult};
-use reth_evm::{ConfigureEvm, revm::context::Block as _};
+use reth_errors::{ConsensusError, ProviderError, ProviderResult};
+use reth_evm::{ConfigureEvm, block::BlockExecutionResult, revm::context::Block as _};
 use reth_node_api::{
     AddOnsContext, FullNodeComponents, InvalidPayloadAttributesError, NewPayloadError, NodeTypes,
     PayloadAttributes, PayloadTypes, PayloadValidator,
@@ -36,7 +38,7 @@ use reth_node_builder::{
     rpc::{EngineValidatorBuilder, PayloadValidatorBuilder},
 };
 use reth_payload_primitives::BuiltPayloadExecutedBlock;
-use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
 use reth_provider::{
     BlockExecutionOutput, BlockNumReader, BlockReader, ChainSpecProvider, DatabaseProviderFactory,
     PruneCheckpointReader, StageCheckpointReader, StateProviderFactory, StateReader,
@@ -47,7 +49,10 @@ use reth_tracing::tracing;
 use reth_transaction_pool::{
     BestTransactions, BestTransactionsAttributes, PoolTransaction, TransactionPool,
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 /// Builder for Morph engine validator (payload validation).
 ///
@@ -126,14 +131,18 @@ where
         let post_execution_validator = validator.clone();
 
         let provider = ctx.node.provider().clone();
+        let engine_consensus = Arc::new(MorphEngineConsensus::new(MorphConsensus::new(
+            chain_spec.clone(),
+        )));
+        let consensus: Arc<dyn FullConsensus<MorphPrimitives>> = engine_consensus.clone();
         let state_root_strategy: Arc<
             dyn StateRootStrategy<MorphPrimitives, Node::Provider, Node::Evm>,
-        > = Arc::new(MorphStateRootStrategy::new(chain_spec.clone()));
+        > = Arc::new(MorphStateRootStrategy::new(chain_spec));
         let tree_config = strict_morph_tree_config(tree_config);
         let txpool_prewarming = tree_config.txpool_prewarming();
         let mut validator = BasicEngineValidator::new(
             provider.clone(),
-            Arc::new(ctx.node.consensus().clone()),
+            consensus,
             ctx.node.evm_config().clone(),
             validator,
             tree_config,
@@ -151,7 +160,7 @@ where
         Ok(MorphTreeEngineValidator::new(
             validator,
             provider,
-            chain_spec,
+            engine_consensus,
             post_execution_validator,
         ))
     }
@@ -218,6 +227,156 @@ fn strict_morph_tree_config(tree_config: reth_node_api::TreeConfig) -> reth_node
     tree_config.with_skip_state_root(false)
 }
 
+/// Bounded FIFO map used for validator-internal in-memory caches.
+#[derive(Debug)]
+struct BoundedFifoMap<K, V> {
+    entries: HashMap<K, V>,
+    order: VecDeque<K>,
+    max_entries: usize,
+}
+
+impl<K, V> BoundedFifoMap<K, V>
+where
+    K: Eq + std::hash::Hash + Copy,
+{
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let is_new = self.entries.insert(key, value).is_none();
+        if is_new {
+            self.order.push_back(key);
+            while self.entries.len() > self.max_entries {
+                let Some(evicted) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let removed = self.entries.remove(key);
+        if removed.is_some() {
+            self.order.retain(|existing| existing != key);
+        }
+        removed
+    }
+}
+
+/// Engine-tree consensus adapter that applies L1-derived safe-block (`engine_newSafeL2Block`)
+/// exemptions per block hash when `BasicEngineValidator` validates safe payloads, while
+/// enforcing full [`MorphConsensus`] validation for all untrusted blocks.
+#[derive(Debug)]
+struct MorphEngineConsensus {
+    inner: MorphConsensus,
+    safe_blocks: Mutex<BoundedFifoMap<B256, ()>>,
+}
+
+impl MorphEngineConsensus {
+    const MAX_SAFE_BLOCKS: usize = 1024;
+
+    fn new(inner: MorphConsensus) -> Self {
+        Self {
+            inner,
+            safe_blocks: Mutex::new(BoundedFifoMap::new(Self::MAX_SAFE_BLOCKS)),
+        }
+    }
+
+    const fn inner(&self) -> &MorphConsensus {
+        &self.inner
+    }
+
+    /// Records `block_hash` as an L1-derived safe block. Never downgrades an existing mark
+    /// because buffered safe payloads later pass through `validate_block` without `is_safe`.
+    fn mark_safe(&self, block_hash: B256) {
+        self.safe_blocks.lock().insert(block_hash, ());
+    }
+
+    fn is_safe(&self, block_hash: B256) -> bool {
+        self.safe_blocks.lock().contains_key(&block_hash)
+    }
+}
+
+impl HeaderValidator<MorphHeader> for MorphEngineConsensus {
+    fn validate_header(&self, header: &SealedHeader<MorphHeader>) -> Result<(), ConsensusError> {
+        if self.is_safe(header.hash()) {
+            self.inner.validate_header_structural(header)
+        } else {
+            self.inner.validate_header(header)
+        }
+    }
+
+    fn validate_header_against_parent(
+        &self,
+        header: &SealedHeader<MorphHeader>,
+        parent: &SealedHeader<MorphHeader>,
+    ) -> Result<(), ConsensusError> {
+        if self.is_safe(header.hash()) {
+            self.inner
+                .validate_header_against_parent_structural(header, parent)
+        } else {
+            self.inner.validate_header_against_parent(header, parent)
+        }
+    }
+}
+
+impl Consensus<Block> for MorphEngineConsensus {
+    fn validate_body_against_header(
+        &self,
+        body: &BlockBody,
+        header: &SealedHeader<MorphHeader>,
+    ) -> Result<(), ConsensusError> {
+        self.inner.validate_body_against_header(body, header)
+    }
+
+    fn validate_block_pre_execution(
+        &self,
+        block: &SealedBlock<Block>,
+    ) -> Result<(), ConsensusError> {
+        if self.is_safe(block.hash()) {
+            self.inner
+                .validate_block_pre_execution_without_da_limit(block)
+        } else {
+            self.inner.validate_block_pre_execution(block)
+        }
+    }
+
+    fn is_transient_error(&self, error: &ConsensusError) -> bool {
+        self.inner.is_transient_error(error)
+    }
+}
+
+impl FullConsensus<MorphPrimitives> for MorphEngineConsensus {
+    fn validate_block_post_execution(
+        &self,
+        block: &RecoveredBlock<Block>,
+        result: &BlockExecutionResult<MorphReceipt>,
+        receipt_root_bloom: Option<ReceiptRootBloom>,
+        block_access_list_hash: Option<B256>,
+    ) -> Result<(), ConsensusError> {
+        self.inner.validate_block_post_execution(
+            block,
+            result,
+            receipt_root_bloom,
+            block_access_list_hash,
+        )
+    }
+}
+
 /// Upstream engine validator plus Morph-specific validation hooks.
 ///
 /// State execution, caching and trie maintenance remain entirely upstream. This
@@ -234,26 +393,36 @@ where
 {
     inner: BasicEngineValidator<P, Evm, MorphEngineValidator>,
     provider: P,
-    chain_spec: Arc<MorphChainSpec>,
+    engine_consensus: Arc<MorphEngineConsensus>,
     post_execution_validator: MorphEngineValidator,
+    /// Bounded cache of validated in-memory `tree_state` headers so `convert_payload_to_block`
+    /// and `on_inserted_executed_block` can resolve unpersisted side-branch parents.
+    tree_headers: Mutex<BoundedFifoMap<B256, SealedHeader<MorphHeader>>>,
 }
 
 impl<P, Evm> MorphTreeEngineValidator<P, Evm>
 where
     Evm: ConfigureEvm,
 {
-    const fn new(
+    const MAX_TREE_HEADERS: usize = 8192;
+
+    fn new(
         inner: BasicEngineValidator<P, Evm, MorphEngineValidator>,
         provider: P,
-        chain_spec: Arc<MorphChainSpec>,
+        engine_consensus: Arc<MorphEngineConsensus>,
         post_execution_validator: MorphEngineValidator,
     ) -> Self {
         Self {
             inner,
             provider,
-            chain_spec,
+            engine_consensus,
             post_execution_validator,
+            tree_headers: Mutex::new(BoundedFifoMap::new(Self::MAX_TREE_HEADERS)),
         }
+    }
+
+    fn record_tree_header(&self, header: SealedHeader<MorphHeader>) {
+        self.tree_headers.lock().insert(header.hash(), header);
     }
 }
 
@@ -262,22 +431,25 @@ where
     Evm: ConfigureEvm<Primitives = MorphPrimitives>,
     P: BlockReader<Header = MorphHeader>,
 {
+    fn lookup_sealed_header(
+        &self,
+        hash: B256,
+    ) -> ProviderResult<Option<SealedHeader<MorphHeader>>> {
+        if let Some(header) = self.tree_headers.lock().get(&hash).cloned() {
+            return Ok(Some(header));
+        }
+        self.provider.sealed_header_by_hash(hash)
+    }
+
     fn validate_next_l1_msg_index(
         &self,
         block: &SealedBlock<morph_primitives::Block>,
         ctx: &TreeCtx<'_, MorphPrimitives>,
     ) -> Result<(), InsertBlockErrorKind> {
-        if !self
-            .chain_spec
-            .is_jade_active_at_timestamp(block.header().timestamp())
-        {
-            return Ok(());
-        }
-
         let parent_hash = block.parent_hash();
         let parent = match ctx.state().tree_state().sealed_header_by_hash(&parent_hash) {
             Some(parent) => Some(parent),
-            None => self.provider.sealed_header_by_hash(parent_hash)?,
+            None => self.lookup_sealed_header(parent_hash)?,
         };
         let Some(parent) = parent else {
             // The upstream validator reports the missing parent with the
@@ -285,36 +457,10 @@ where
             return Ok(());
         };
 
-        let mut expected = parent.next_l1_msg_index;
-        for tx in block.body().transactions() {
-            if !tx.is_l1_msg() {
-                break;
-            }
-            let queue_index = tx.queue_index().ok_or_else(|| {
-                ConsensusError::msg("L1 message transaction is missing queue index")
-            })?;
-            expected = queue_index.checked_add(1).ok_or_else(|| {
-                ConsensusError::other(MorphConsensusError::InvalidNextL1MessageIndex {
-                    expected: u64::MAX,
-                    actual: block.header().next_l1_msg_index,
-                })
-            })?;
-        }
-
-        // Typed so that `MorphConsensus::is_transient_error` keeps this rejection out of
-        // reth's invalid-header cache: the field is not covered by the block hash, so
-        // the cache entry would also match the honest block.
-        let actual = block.header().next_l1_msg_index;
-        if actual != expected {
-            return Err(
-                ConsensusError::other(MorphConsensusError::InvalidNextL1MessageIndex {
-                    expected,
-                    actual,
-                })
-                .into(),
-            );
-        }
-        Ok(())
+        self.engine_consensus
+            .inner()
+            .validate_l1_msg_index_against_parent(block, parent.header())
+            .map_err(Into::into)
     }
 
     fn validate_next_l1_msg_index_for_block(
@@ -327,14 +473,39 @@ where
             .map_err(|kind| InsertBlockError::new(block.clone(), kind).into())
     }
 
-    fn validate_withdraw_trie_root(
+    /// Runs structural consensus validation before admitting a locally built block via
+    /// `InsertExecutedBlock`, exempting wall-clock / gas-limit-step / base-fee-cap / local DA
+    /// bounds so `newSafeL2Block` and local payload pre-insertion keep working cleanly.
+    fn validate_pre_inserted_block(
         &self,
+        block: &RecoveredBlock<morph_primitives::Block>,
+    ) -> ProviderResult<()> {
+        let consensus = self.engine_consensus.inner();
+        let sealed_header = block.sealed_header();
+        consensus
+            .validate_header_structural(sealed_header)
+            .map_err(ProviderError::other)?;
+        if let Some(parent) = self.lookup_sealed_header(block.parent_hash())? {
+            consensus
+                .validate_header_against_parent_structural(sealed_header, &parent)
+                .map_err(ProviderError::other)?;
+            consensus
+                .validate_l1_msg_index_against_parent(block.sealed_block(), parent.header())
+                .map_err(ProviderError::other)?;
+        }
+        consensus
+            .validate_block_pre_execution_without_da_limit(block.sealed_block())
+            .map_err(ProviderError::other)?;
+        Ok(())
+    }
+
+    fn verify_withdraw_trie_root(
+        &self,
+        expectation: WithdrawTrieRootExpectation,
         output: reth_engine_tree::tree::ValidationOutput<MorphPrimitives>,
     ) -> reth_engine_tree::tree::ValidationOutcome<MorphPrimitives> {
-        let block = output.executed_block.recovered_block();
-        if let Err(err) = self
-            .post_execution_validator
-            .validate_withdraw_trie_root_update(block.hash(), || {
+        if let Err(err) =
+            MorphEngineValidator::validate_withdraw_trie_root_expectation(expectation, || {
                 output.executed_block.hashed_state()
             })
         {
@@ -345,6 +516,13 @@ where
             .into());
         }
 
+        self.record_tree_header(
+            output
+                .executed_block
+                .recovered_block()
+                .sealed_header()
+                .clone(),
+        );
         Ok(output)
     }
 }
@@ -368,29 +546,55 @@ where
 
     fn convert_payload_to_block(
         &self,
-        payload: MorphExecutionData,
+        mut payload: MorphExecutionData,
     ) -> Result<SealedBlock<morph_primitives::Block>, NewPayloadError> {
+        let block_hash = payload.block.hash();
+        // Validate the unhashed `next_l1_msg_index` here so `AlreadySeen` hits (both
+        // `tree_state` and DB) cannot bypass it, without poisoning `invalid_headers`.
+        if let Some(parent) = self
+            .lookup_sealed_header(payload.block.parent_hash())
+            .map_err(|e| NewPayloadError::Other(Box::new(e)))?
+        {
+            self.engine_consensus
+                .inner()
+                .validate_unhashed_next_l1_msg_index(payload.block.as_ref(), parent.header())
+                .map_err(|e| NewPayloadError::Other(Box::new(e)))?;
+        }
+        if payload.is_safe {
+            self.engine_consensus.mark_safe(block_hash);
+        }
+        if payload
+            .expected_withdraw_trie_root
+            .is_some_and(|root| root.is_zero())
+        {
+            self.post_execution_validator
+                .take_withdraw_trie_root_expectation(block_hash);
+            payload.expected_withdraw_trie_root = None;
+        }
         self.inner.convert_payload_to_block(payload)
     }
 
     fn validate_payload(
         &mut self,
-        payload: MorphExecutionData,
+        mut payload: MorphExecutionData,
         ctx: TreeCtx<'_, MorphPrimitives>,
     ) -> reth_engine_tree::tree::ValidationOutcome<MorphPrimitives> {
         let block_hash = payload.block.hash();
-        // `convert_payload_to_block` may already have registered a withdraw-root
-        // expectation for this hash. Clear it on every early reject path so a
-        // later re-import of the same hash does not observe a stale entry.
-        let l1_validation = self.validate_next_l1_msg_index_for_block(payload.block.as_ref(), &ctx);
+        // Extract the expectation directly onto the stack so the live `validate_payload`
+        // path never inserts into (or can leak from) `expected_withdraw_trie_roots`.
+        // Also clear any residual entry left by an earlier buffered conversion.
+        let expected_withdraw_trie_root = payload.expected_withdraw_trie_root.take();
         self.post_execution_validator
-            .clear_withdraw_trie_root_expectation_on_error(block_hash, l1_validation)?;
+            .take_withdraw_trie_root_expectation(block_hash);
 
-        let validation = self.inner.validate_payload(payload, ctx);
-        let output = self
-            .post_execution_validator
-            .clear_withdraw_trie_root_expectation_on_error(block_hash, validation)?;
-        self.validate_withdraw_trie_root(output)
+        self.validate_next_l1_msg_index_for_block(payload.block.as_ref(), &ctx)?;
+        if payload.is_safe {
+            self.engine_consensus.mark_safe(block_hash);
+        }
+
+        let output = self.inner.validate_payload(payload, ctx)?;
+        let expectation = MorphEngineValidator::expectation_from_root(expected_withdraw_trie_root);
+        self.verify_withdraw_trie_root(expectation, output)
     }
 
     fn validate_block(
@@ -407,17 +611,27 @@ where
         let output = self
             .post_execution_validator
             .clear_withdraw_trie_root_expectation_on_error(block_hash, validation)?;
-        self.validate_withdraw_trie_root(output)
+        let expectation = self
+            .post_execution_validator
+            .take_withdraw_trie_root_expectation(block_hash)
+            .unwrap_or(WithdrawTrieRootExpectation::SkipValidation);
+        self.verify_withdraw_trie_root(expectation, output)
     }
 
     fn on_inserted_executed_block(
         &self,
         block: BuiltPayloadExecutedBlock<MorphPrimitives>,
     ) -> ProviderResult<ExecutedBlock<MorphPrimitives>> {
-        self.inner.on_inserted_executed_block(block)
+        self.validate_pre_inserted_block(block.recovered_block.as_ref())?;
+        let executed = self.inner.on_inserted_executed_block(block)?;
+        self.record_tree_header(executed.recovered_block().sealed_header().clone());
+        Ok(executed)
     }
 
     fn on_canonical_head_changed(&self, hash: B256, state: &EngineApiTreeState<MorphPrimitives>) {
+        if let Some(header) = state.tree_state().sealed_header_by_hash(&hash) {
+            self.record_tree_header(header);
+        }
         self.inner.on_canonical_head_changed(hash, state);
     }
 
@@ -553,11 +767,16 @@ where
 ///
 /// This validator is used by the engine API to validate incoming payloads.
 /// For Morph, most validation is deferred to the consensus layer.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MorphEngineValidator {
-    expected_withdraw_trie_roots: Arc<DashMap<B256, WithdrawTrieRootExpectation>>,
-    expected_withdraw_trie_root_order: Arc<Mutex<VecDeque<B256>>>,
+    expected_withdraw_trie_roots: Arc<Mutex<BoundedFifoMap<B256, WithdrawTrieRootExpectation>>>,
+}
+
+impl Default for MorphEngineValidator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,7 +790,20 @@ impl MorphEngineValidator {
 
     /// Creates a new [`MorphEngineValidator`].
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            expected_withdraw_trie_roots: Arc::new(Mutex::new(BoundedFifoMap::new(
+                Self::MAX_EXPECTED_WITHDRAW_TRIE_ROOTS,
+            ))),
+        }
+    }
+
+    fn expectation_from_root(root: Option<B256>) -> WithdrawTrieRootExpectation {
+        match root {
+            Some(root) if !root.is_zero() => WithdrawTrieRootExpectation::Verify(root),
+            // Match morph-geth: zero means the caller did not provide this optional
+            // CL/EL cross-check value, not that the expected root is actually zero.
+            _ => WithdrawTrieRootExpectation::SkipValidation,
+        }
     }
 
     fn record_withdraw_trie_root_expectation(
@@ -579,40 +811,16 @@ impl MorphEngineValidator {
         block_hash: B256,
         expectation: WithdrawTrieRootExpectation,
     ) {
-        let is_new_entry = self
-            .expected_withdraw_trie_roots
-            .insert(block_hash, expectation)
-            .is_none();
-
-        if is_new_entry {
-            let mut order = self.expected_withdraw_trie_root_order.lock();
-            order.push_back(block_hash);
-
-            while self.expected_withdraw_trie_roots.len() > Self::MAX_EXPECTED_WITHDRAW_TRIE_ROOTS {
-                let Some(evicted_hash) = order.pop_front() else {
-                    break;
-                };
-                self.expected_withdraw_trie_roots.remove(&evicted_hash);
-            }
-        }
+        self.expected_withdraw_trie_roots
+            .lock()
+            .insert(block_hash, expectation);
     }
 
     fn take_withdraw_trie_root_expectation(
         &self,
         block_hash: B256,
     ) -> Option<WithdrawTrieRootExpectation> {
-        let removed = self
-            .expected_withdraw_trie_roots
-            .remove(&block_hash)
-            .map(|(_, expected)| expected);
-
-        if removed.is_some() {
-            self.expected_withdraw_trie_root_order
-                .lock()
-                .retain(|hash| *hash != block_hash);
-        }
-
-        removed
+        self.expected_withdraw_trie_roots.lock().remove(&block_hash)
     }
 
     fn clear_withdraw_trie_root_expectation_on_error<T, E>(
@@ -644,19 +852,10 @@ impl MorphEngineValidator {
             })
     }
 
-    fn validate_withdraw_trie_root_update(
-        &self,
-        block_hash: B256,
+    fn validate_withdraw_trie_root_expectation(
+        expectation: WithdrawTrieRootExpectation,
         state_updates: impl FnOnce() -> Arc<reth_trie::HashedPostStateSorted>,
     ) -> Result<(), ConsensusError> {
-        let Some(expectation) = self.take_withdraw_trie_root_expectation(block_hash) else {
-            tracing::debug!(
-                target: "morph::engine_validator",
-                %block_hash,
-                "no withdraw trie root expectation registered; skipping CL cross-check"
-            );
-            return Ok(());
-        };
         let WithdrawTrieRootExpectation::Verify(expected) = expectation else {
             return Ok(());
         };
@@ -676,6 +875,23 @@ impl MorphEngineValidator {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    fn validate_withdraw_trie_root_update(
+        &self,
+        block_hash: B256,
+        state_updates: impl FnOnce() -> Arc<reth_trie::HashedPostStateSorted>,
+    ) -> Result<(), ConsensusError> {
+        let Some(expectation) = self.take_withdraw_trie_root_expectation(block_hash) else {
+            tracing::debug!(
+                target: "morph::engine_validator",
+                %block_hash,
+                "no withdraw trie root expectation registered; skipping CL cross-check"
+            );
+            return Ok(());
+        };
+        Self::validate_withdraw_trie_root_expectation(expectation, state_updates)
+    }
 }
 
 impl PayloadValidator<MorphPayloadTypes> for MorphEngineValidator {
@@ -688,13 +904,16 @@ impl PayloadValidator<MorphPayloadTypes> for MorphEngineValidator {
         let expected_withdraw_trie_root = payload.expected_withdraw_trie_root;
         let sealed_block = Arc::unwrap_or_clone(payload.block);
 
-        let expectation = match expected_withdraw_trie_root {
-            Some(root) if root != B256::ZERO => WithdrawTrieRootExpectation::Verify(root),
-            // Match morph-geth: zero means the caller did not provide this optional
-            // CL/EL cross-check value, not that the expected root is actually zero.
-            _ => WithdrawTrieRootExpectation::SkipValidation,
-        };
-        self.record_withdraw_trie_root_expectation(sealed_block.hash(), expectation);
+        if let Some(root) = expected_withdraw_trie_root {
+            if !root.is_zero() {
+                self.record_withdraw_trie_root_expectation(
+                    sealed_block.hash(),
+                    WithdrawTrieRootExpectation::Verify(root),
+                );
+            } else {
+                self.take_withdraw_trie_root_expectation(sealed_block.hash());
+            }
+        }
 
         Ok(sealed_block)
     }
@@ -770,10 +989,14 @@ mod tests {
                 WithdrawTrieRootExpectation::Verify(B256::from([0xaa; 32])),
             );
         }
-        assert_eq!(
-            validator.expected_withdraw_trie_roots.len(),
-            MorphEngineValidator::MAX_EXPECTED_WITHDRAW_TRIE_ROOTS
-        );
+        {
+            let cache = validator.expected_withdraw_trie_roots.lock();
+            assert_eq!(
+                cache.entries.len(),
+                MorphEngineValidator::MAX_EXPECTED_WITHDRAW_TRIE_ROOTS
+            );
+            assert_eq!(cache.order.len(), cache.entries.len());
+        }
 
         let oldest = key(0);
         let newest = key(MorphEngineValidator::MAX_EXPECTED_WITHDRAW_TRIE_ROOTS);
@@ -782,23 +1005,15 @@ mod tests {
             WithdrawTrieRootExpectation::Verify(B256::from([0xbb; 32])),
         );
 
+        let cache = validator.expected_withdraw_trie_roots.lock();
         assert_eq!(
-            validator.expected_withdraw_trie_roots.len(),
+            cache.entries.len(),
             MorphEngineValidator::MAX_EXPECTED_WITHDRAW_TRIE_ROOTS
         );
-        assert!(!validator.expected_withdraw_trie_roots.is_empty());
-        assert!(
-            validator
-                .expected_withdraw_trie_roots
-                .get(&newest)
-                .is_some()
-        );
-        assert!(
-            validator
-                .expected_withdraw_trie_roots
-                .get(&oldest)
-                .is_none()
-        );
+        assert_eq!(cache.order.len(), cache.entries.len());
+        assert!(!cache.entries.is_empty());
+        assert!(cache.entries.contains_key(&newest));
+        assert!(!cache.entries.contains_key(&oldest));
     }
 
     #[test]
@@ -1058,6 +1273,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn convert_payload_to_block_none_root_does_not_leak_cache_entry() {
+        let validator = MorphEngineValidator::new();
+        let hash = B256::from([0x77; 32]);
+        let block = empty_recovered_block_with_hash(hash);
+        let payload =
+            morph_payload_types::MorphExecutionData::new(Arc::new(block.into_sealed_block()));
+
+        validator
+            .convert_payload_to_block(payload)
+            .expect("payload conversion should succeed");
+
+        let cache = validator.expected_withdraw_trie_roots.lock();
+        assert!(
+            cache.entries.is_empty(),
+            "None expected_withdraw_trie_root must not insert into cache"
+        );
+        assert!(cache.order.is_empty());
+    }
+
     /// Verify expectation that mismatches an actually-updated slot must fail.
     #[test]
     fn validate_block_post_execution_rejects_mismatched_root() {
@@ -1171,6 +1406,34 @@ mod tests {
             validator
                 .validate_payload_attributes_against_header(&attr_future, parent.header())
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn morph_engine_consensus_safe_blocks_bounded_fifo() {
+        let consensus = MorphEngineConsensus::new(MorphConsensus::new(Arc::new(
+            morph_chainspec::MORPH_MAINNET.as_ref().clone(),
+        )));
+        let hash = B256::from([0x91; 32]);
+
+        assert!(!consensus.is_safe(hash));
+
+        consensus.mark_safe(hash);
+        assert!(consensus.is_safe(hash));
+
+        // Bounded FIFO eviction at MAX_SAFE_BLOCKS (1024).
+        for idx in 0..=MorphEngineConsensus::MAX_SAFE_BLOCKS {
+            let mut raw = [0u8; 32];
+            raw[..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            consensus.mark_safe(B256::from(raw));
+        }
+        assert_eq!(
+            consensus.safe_blocks.lock().entries.len(),
+            MorphEngineConsensus::MAX_SAFE_BLOCKS
+        );
+        assert!(
+            !consensus.is_safe(hash),
+            "oldest safe entry must be evicted once MAX_SAFE_BLOCKS is exceeded"
         );
     }
 }
