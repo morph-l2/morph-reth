@@ -50,9 +50,9 @@ All scripts accept an optional network argument (`mainnet` or `hoodi`). If omitt
 When running with `--proofs-history` (or `PROOFS_HISTORY=1`), `start-all.sh` automatically handles the multi-step lifecycle:
 
 - **Already initialized**: verifies the proof DB idempotently and launches `morph-reth` directly with `--proofs-history`.
-- **Uninitialized (default)**: starts `morph-reth` (without `--proofs-history`) and `morphnode`, waits until `morphnode` reports `catching_up=false` and `morph-reth`'s head is fresh, cleanly stops both services so MDBX flushes pending blocks, runs `morph-reth proofs init`, and restarts both services with `--proofs-history`.
+- **Uninitialized (default)**: starts `morph-reth` (without `--proofs-history`) and `morphnode`, waits until `morph-reth` reports `eth_syncing=false` and a fresh head block (`head_age <= PROOFS_HISTORY_MAX_HEAD_AGE_SECS`; post-sequencer-upgrade Tendermint `/status` keeps `catching_up=true` so it is only used as a fallback when `PROOFS_HISTORY_MAX_HEAD_AGE_SECS=0`), cleanly stops both services so MDBX flushes pending blocks, runs `morph-reth proofs init`, and restarts both services with `--proofs-history`.
   - Press `Ctrl+C` safely during the foreground wait — `morph-reth` and `morph-node` keep syncing in pm2, and re-running `start-all.sh [network] --proofs-history` resumes waiting.
-  - Pass `--background` (or `PROOFS_HISTORY_BOOTSTRAP_BG=1`) to run the wait/init/restart handoff as a one-shot `morph-proofs-bootstrap` pm2 task (`pm2 logs morph-proofs-bootstrap`).
+  - Pass `--background` (or `PROOFS_HISTORY_BOOTSTRAP_BG=1`) to run the wait/init/restart handoff as a one-shot `morph-proofs-bootstrap` pm2 task (`pm2 logs morph-proofs-bootstrap`). Re-running `start-all.sh --proofs-history --background` refreshes any waiting bootstrap task (without interrupting an active `proofs init`).
 - **Uninitialized with `--init-now`** (or `PROOFS_HISTORY_WAIT_SYNC=0`): skips sync waiting and immediately runs `morph-reth proofs init` against the existing local DB (useful after restoring a synced snapshot).
 
 ## Data Directory Layout

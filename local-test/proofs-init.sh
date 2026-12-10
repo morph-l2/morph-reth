@@ -67,18 +67,43 @@ wait_for_chain_tip() {
 
   local startup_grace=30
   local elapsed=0
+  local reth_down_polls=0
+  local node_down_polls=0
+  local max_down_polls=3
 
   while true; do
     if [[ ${elapsed} -ge ${startup_grace} ]]; then
-      if ! pm2_is_running "morph-reth"; then
-        echo "ERROR: morph-reth stopped while waiting for sync."
-        echo "Check logs: pm2 logs morph-reth"
+      if ! pm2_exists "morph-reth"; then
+        echo "ERROR: morph-reth was removed from pm2 while waiting for sync."
         return 1
       fi
-      if ! pm2_is_running "morph-node"; then
-        echo "ERROR: morph-node stopped while waiting for sync."
-        echo "Check logs: pm2 logs morph-node"
+      if ! pm2_exists "morph-node"; then
+        echo "ERROR: morph-node was removed from pm2 while waiting for sync."
         return 1
+      fi
+
+      if pm2_is_running "morph-reth"; then
+        reth_down_polls=0
+      else
+        reth_down_polls=$((reth_down_polls + 1))
+        echo "WARNING: morph-reth is not online (${reth_down_polls}/${max_down_polls}); waiting for pm2 recovery..."
+        if [[ ${reth_down_polls} -ge ${max_down_polls} ]]; then
+          echo "ERROR: morph-reth stopped while waiting for sync."
+          echo "Check logs: pm2 logs morph-reth"
+          return 1
+        fi
+      fi
+
+      if pm2_is_running "morph-node"; then
+        node_down_polls=0
+      else
+        node_down_polls=$((node_down_polls + 1))
+        echo "WARNING: morph-node is not online (${node_down_polls}/${max_down_polls}); waiting for pm2 recovery..."
+        if [[ ${node_down_polls} -ge ${max_down_polls} ]]; then
+          echo "ERROR: morph-node stopped while waiting for sync."
+          echo "Check logs: pm2 logs morph-node"
+          return 1
+        fi
       fi
     fi
 
@@ -113,27 +138,38 @@ wait_for_chain_tip() {
       age_display="${head_age}s"
     fi
 
-    printf "[%s] reth_block=%s node_height=%s catching_up=%s head_age=%s node_peers=%s\n" \
+    printf "[%s] reth_block=%s reth_syncing=%s head_age=%s node_height=%s catching_up=%s node_peers=%s\n" \
       "$(date '+%H:%M:%S')" \
       "${reth_block_num}" \
+      "${reth_syncing}" \
+      "${age_display}" \
       "${node_height}" \
       "${catching_up}" \
-      "${age_display}" \
       "${node_peers}"
 
-    local age_ok=0
-    if [[ "${PROOFS_HISTORY_MAX_HEAD_AGE_SECS}" == "0" ]]; then
-      age_ok=1
-    elif [[ ${reth_block_ts} -gt 0 && ${head_age} -le ${PROOFS_HISTORY_MAX_HEAD_AGE_SECS} ]]; then
-      age_ok=1
+    # After Morph's centralized-sequencer upgrade (BlockV2), morphnode's Tendermint
+    # blocksync switches to the SEQUENCER broadcast reactor instead of calling
+    # ConsensusReactor.SwitchToConsensus(), and BlockV2 blocks are applied directly
+    # to morph-reth rather than Tendermint's BlockStore. As a result, Tendermint
+    # /status keeps catching_up=true permanently and latest_block_height freezes at
+    # the upgrade height (or 0 on post-upgrade snapshots).
+    #
+    # Therefore, when head-age checking is enabled (default), treat morph-reth's own
+    # head freshness + eth_syncing=false as the authoritative tip-sync signal. Only
+    # fall back to Tendermint's catching_up=false when PROOFS_HISTORY_MAX_HEAD_AGE_SECS=0.
+    local tip_synced=0
+    if [[ "${reth_syncing}" == "false" && ${reth_block_num} -gt 0 ]]; then
+      if [[ "${PROOFS_HISTORY_MAX_HEAD_AGE_SECS}" == "0" ]]; then
+        if [[ "${catching_up}" == "false" && ${node_height} -gt 0 ]]; then
+          tip_synced=1
+        fi
+      elif [[ ${reth_block_ts} -gt 0 && ${head_age} -le ${PROOFS_HISTORY_MAX_HEAD_AGE_SECS} ]]; then
+        tip_synced=1
+      fi
     fi
 
-    if [[ "${catching_up}" == "false" \
-       && "${reth_syncing}" == "false" \
-       && ${node_height} -gt 0 \
-       && ${reth_block_num} -gt 0 \
-       && ${age_ok} -eq 1 ]]; then
-      echo "Synced to chain tip (reth block #${reth_block_num}, node height #${node_height}, head age ${age_display})."
+    if [[ ${tip_synced} -eq 1 ]]; then
+      echo "Synced to chain tip (reth block #${reth_block_num}, head age ${age_display}, node height #${node_height}, catching_up=${catching_up})."
       return 0
     fi
 
@@ -151,6 +187,16 @@ fi
 if [[ ${wait_sync} -eq 1 ]]; then
   wait_for_chain_tip
 fi
+
+init_lock_file="$(proofs_init_lock_file)"
+mkdir -p "$(dirname "${init_lock_file}")"
+echo "$$" > "${init_lock_file}"
+cleanup_init_lock() {
+  if [[ -f "${init_lock_file}" ]] && [[ "$(cat "${init_lock_file}" 2>/dev/null || true)" == "$$" ]]; then
+    rm -f "${init_lock_file}"
+  fi
+}
+trap cleanup_init_lock EXIT
 
 # Stop services directly (not stop-all.sh) so a pm2-hosted morph-proofs-bootstrap does not kill itself.
 if command -v pm2 >/dev/null 2>&1; then

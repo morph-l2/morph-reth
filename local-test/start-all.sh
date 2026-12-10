@@ -132,6 +132,16 @@ if pm2_is_running "morph-reth" && proofs_rpc_is_active; then
   exit 0
 fi
 
+# Avoid interrupting an active `morph-reth proofs init` / restart handoff.
+if proofs_init_in_progress; then
+  init_pid="$(cat "$(proofs_init_lock_file)" 2>/dev/null || echo "?")"
+  echo "[3/4] Proof history initialization is already in progress (pid=${init_pid})."
+  echo "Wait for it to finish rather than interrupting MDBX initialization."
+  echo "Bootstrap logs: pm2 logs morph-proofs-bootstrap"
+  print_useful_commands
+  exit 0
+fi
+
 # Case 2: Proof DB already exists, or user asked to initialize immediately from existing local DB
 if proofs_storage_has_db || [[ "${PROOFS_HISTORY_WAIT_SYNC}" == "0" ]]; then
   pm2_stop_quiet "morph-proofs-bootstrap"
@@ -170,15 +180,14 @@ fi
 echo "[4/4] Bootstrapping proof history once synced to chain tip..."
 if [[ "${PROOFS_HISTORY_BOOTSTRAP_BG}" == "1" ]]; then
   if pm2_is_running "morph-proofs-bootstrap"; then
-    echo "morph-proofs-bootstrap is already running"
-  else
-    pm2_stop_quiet "morph-proofs-bootstrap"
-    pm2 start "${SCRIPT_DIR}/proofs-init.sh" \
-      --name morph-proofs-bootstrap \
-      --interpreter bash \
-      --no-autorestart \
-      -- "${MORPH_NETWORK}" --wait --restart
+    echo "Restarting morph-proofs-bootstrap with current script and config..."
   fi
+  pm2_stop_quiet "morph-proofs-bootstrap"
+  pm2 start "${SCRIPT_DIR}/proofs-init.sh" \
+    --name morph-proofs-bootstrap \
+    --interpreter bash \
+    --no-autorestart \
+    -- "${MORPH_NETWORK}" --wait --restart
   echo
   echo "Initial sync started (${MORPH_NETWORK}); proof history will auto-init and restart once at tip."
   echo "RPC: $(reth_rpc_url)"

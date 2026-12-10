@@ -222,6 +222,24 @@ proofs_storage_has_db() {
   [[ -f "${PROOFS_HISTORY_STORAGE_PATH}/mdbx.dat" ]]
 }
 
+proofs_init_lock_file() {
+  echo "${RETH_DATA_DIR}/.proofs-init.lock"
+}
+
+proofs_init_in_progress() {
+  local lock_file pid
+  lock_file="$(proofs_init_lock_file)"
+  if [[ ! -f "${lock_file}" ]]; then
+    return 1
+  fi
+  pid="$(cat "${lock_file}" 2>/dev/null || true)"
+  if [[ "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "${lock_file}"
+  return 1
+}
+
 proofs_rpc_is_active() {
   local resp
   resp="$(reth_rpc_call "debug_proofsSyncStatus" "[]")"

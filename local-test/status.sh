@@ -30,12 +30,24 @@ else
   echo "unavailable"
 fi
 
-# Block number
+# Block number and head age
 echo -n "Block Number: "
-block_num=$(reth_rpc_call "eth_blockNumber" "[]" | jq -r '.result // "error"' 2>/dev/null || echo "error")
-if [[ "${block_num}" != "error" && "${block_num}" != "null" && -n "${block_num}" ]]; then
+latest_block_json=$(reth_rpc_call "eth_getBlockByNumber" '["latest",false]')
+block_num=$(echo "${latest_block_json}" | jq -r '.result.number // "error"' 2>/dev/null || echo "error")
+block_ts=$(echo "${latest_block_json}" | jq -r '.result.timestamp // "error"' 2>/dev/null || echo "error")
+block_num_dec=""
+if [[ "${block_num}" =~ ^0x[0-9a-fA-F]+$ ]]; then
   block_num_dec=$((block_num))
   echo "${block_num} (${block_num_dec})"
+else
+  echo "unavailable"
+fi
+
+echo -n "Head Age: "
+if [[ "${block_ts}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+  block_ts_dec=$((block_ts))
+  head_age=$(( $(date +%s) - block_ts_dec ))
+  echo "${head_age}s"
 else
   echo "unavailable"
 fi
@@ -63,7 +75,9 @@ fi
 
 # Historical proof status
 print_proofs_sync_status
-if pm2_is_running "morph-proofs-bootstrap"; then
+if proofs_init_in_progress; then
+  echo "Proof Bootstrap: active (initializing proof DB / restarting with --proofs-history)"
+elif pm2_is_running "morph-proofs-bootstrap"; then
   echo "Proof Bootstrap: active (waiting for tip sync before auto proofs init)"
 fi
 
@@ -73,12 +87,15 @@ echo
 echo "--- morphnode Status ---"
 morphnode_status=$(curl -s --connect-timeout 2 --max-time 5 "${MORPH_NODE_RPC_URL}/status" 2>/dev/null || true)
 if [[ -n "${morphnode_status}" ]]; then
-  echo -n "Latest Block Height: "
-  echo "${morphnode_status}" | jq -r '.result.sync_info.latest_block_height // "unknown"'
-  echo -n "Latest Block Time: "
-  echo "${morphnode_status}" | jq -r '.result.sync_info.latest_block_time // "unknown"'
-  echo -n "Catching Up: "
-  echo "${morphnode_status}" | jq -r 'if (.result.sync_info.catching_up | type) == "boolean" then (.result.sync_info.catching_up | tostring) else "unknown" end'
+  tm_height=$(echo "${morphnode_status}" | jq -r '.result.sync_info.latest_block_height // "unknown"' 2>/dev/null || echo "unknown")
+  tm_time=$(echo "${morphnode_status}" | jq -r '.result.sync_info.latest_block_time // "unknown"' 2>/dev/null || echo "unknown")
+  tm_catching_up=$(echo "${morphnode_status}" | jq -r 'if (.result.sync_info.catching_up | type) == "boolean" then (.result.sync_info.catching_up | tostring) else "unknown" end' 2>/dev/null || echo "unknown")
+  echo "Latest Block Height: ${tm_height}"
+  echo "Latest Block Time: ${tm_time}"
+  echo "Catching Up: ${tm_catching_up}"
+  if [[ -n "${block_num_dec}" && "${tm_height}" =~ ^[0-9]+$ && ${block_num_dec} -gt ${tm_height} && "${tm_catching_up}" == "true" ]]; then
+    echo "Note: Post-sequencer-upgrade (BlockV2) blocks bypass Tendermint BlockStore and keep Tendermint catching_up=true; use morph-reth Block Number / Head Age above for live sync status."
+  fi
 else
   echo "morphnode RPC not available"
 fi

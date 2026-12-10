@@ -50,6 +50,7 @@ rm -rf \
   "${RETH_DATA_DIR}/exex" \
   "${RETH_DATA_DIR}/morph" \
   "${RETH_DATA_DIR}/historical-proofs" \
+  "${RETH_DATA_DIR}/.proofs-init.lock" \
   "${PROOFS_HISTORY_STORAGE_PATH}" \
   "${NODE_HOME}/data"
 mkdir -p "${RETH_DATA_DIR}" "${NODE_HOME}/data"
