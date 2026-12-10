@@ -237,7 +237,6 @@ impl<Provider> Drop for RpcWaitGuard<'_, Provider> {
     }
 }
 
-#[async_trait::async_trait]
 impl<Provider> MorphRpcServer for MorphRpcHandler<Provider>
 where
     Provider: BlockNumReader + HeaderProvider + Clone + Send + Sync + 'static,

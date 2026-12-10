@@ -5,6 +5,7 @@ use crate::{MorphBuilderConfig, MorphPayloadBuilderError, config::PayloadBuildin
 use alloy_consensus::{BlockHeader, Transaction, Typed2718, transaction::TxHashRef};
 use alloy_eips::{BlockId, eip2718::Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, U256};
+use evm2::{DatabaseError, evm::State, registry::HandlerError};
 use morph_chainspec::{
     L2_MESSAGE_QUEUE_ADDRESS, L2_MESSAGE_QUEUE_WITHDRAW_TRIE_ROOT_SLOT, MorphChainSpec,
     MorphHardforks,
@@ -23,9 +24,9 @@ use reth_basic_payload_builder::{
 };
 use reth_chainspec::ChainSpecProvider;
 use reth_evm::{
-    ConfigureEvm, Database, Evm, InvalidTxError, NextBlockEnvAttributes,
-    block::{BlockExecutionError, BlockValidationError},
-    execute::{BlockBuilder, BlockBuilderOutcome},
+    BlockBuilder, BlockBuilderOutcome, BlockExecutionError, BlockValidationError, ConfigureEvm,
+    Database, EvmEnv as _, InvalidTxError, NextBlockEnvAttributes, OnStateHook,
+    database::StateProviderDatabase,
 };
 use reth_execution_cache::{CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider};
 use reth_execution_types::BlockExecutionOutput;
@@ -33,10 +34,9 @@ use reth_payload_builder::PayloadId;
 use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadBuilderError};
 use reth_payload_util::{BestPayloadTransactions, NoopPayloadTransactions, PayloadTransactions};
 use reth_primitives_traits::{FastInstant as Instant, RecoveredBlock, SealedHeader};
-use reth_revm::{database::StateProviderDatabase, db::State};
-use reth_storage_api::{StateProvider, StateProviderFactory};
+use reth_storage_api::{EvmStateProvider, StateProvider, StateProviderFactory};
+use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{BestTransactionsAttributes, PoolTransaction, TransactionPool};
-use revm::context_interface::Block as RevmBlock;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -48,7 +48,11 @@ use std::sync::Arc;
 /// Explicitly excludes [`MorphInvalidTransaction::InsufficientTokenBalance`], which is a
 /// normal balance shortfall (and may be caused by an earlier transaction in the same block).
 fn is_evictable_token_fee_error(error: &dyn InvalidTxError) -> bool {
-    let Some(morph_err) = (error as &dyn std::any::Any).downcast_ref::<MorphInvalidTransaction>()
+    let Some(morph_err) = error
+        .as_any()
+        .downcast_ref::<HandlerError>()
+        .and_then(|err| err.external_ref::<MorphInvalidTransaction>())
+        .or_else(|| error.as_any().downcast_ref::<MorphInvalidTransaction>())
     else {
         return false;
     };
@@ -108,10 +112,10 @@ fn validate_morph_tx_for_block(
 }
 
 /// Reads the withdraw trie root from the L2MessageQueue contract storage.
-fn read_withdraw_trie_root<DB: revm::Database>(db: &mut DB) -> Result<B256, DB::Error> {
-    let value = db.storage(
-        L2_MESSAGE_QUEUE_ADDRESS,
-        L2_MESSAGE_QUEUE_WITHDRAW_TRIE_ROOT_SLOT,
+fn read_withdraw_trie_root(state: &mut State<'_>) -> Result<B256, DatabaseError> {
+    let value = state.storage_slot_untracked(
+        &L2_MESSAGE_QUEUE_ADDRESS,
+        &L2_MESSAGE_QUEUE_WITHDRAW_TRIE_ROOT_SLOT,
     )?;
     Ok(B256::from(value))
 }
@@ -289,22 +293,27 @@ where
         // block. Wrap the state provider so account/storage/code reads consult
         // the cache before hitting the DB — amortizes cross-block cost when the
         // payload builder and engine both touch overlapping state.
-        let mut state_provider: Box<dyn StateProvider> =
-            self.client.state_by_block_hash(ctx.parent().hash())?;
-        if let Some(execution_cache) = execution_cache {
-            // reth v2.2.0 dropped `SavedCache::metrics`; the canonical pattern
-            // (see `reth-ethereum-payload`) is to materialize a fresh zeroed
-            // metrics handle on every payload build — cheap because morph-reth
-            // builds payloads on demand rather than every 12s like upstream.
-            state_provider = Box::new(CachedStateProvider::new(
-                state_provider,
+        let state_provider = self.client.state_by_block_hash(ctx.parent().hash())?;
+        let evm_state_provider = (&state_provider).into_evm_state_provider();
+        // reth v2.2.0 dropped `SavedCache::metrics`; the canonical pattern
+        // (see `reth-ethereum-payload`) is to materialize a fresh zeroed
+        // metrics handle on every payload build — cheap because morph-reth
+        // builds payloads on demand rather than every 12s like upstream.
+        let cached_state_provider = execution_cache.map(|execution_cache| {
+            CachedStateProvider::new(
+                &evm_state_provider,
                 execution_cache.cache().clone(),
                 Some(CachedStateMetrics::zeroed(
                     CachedStateMetricsSource::Builder,
                 )),
-            ));
-        }
-        let state = StateProviderDatabase::new(state_provider.as_ref());
+            )
+        });
+        let state = StateProviderDatabase::new(
+            cached_state_provider
+                .as_ref()
+                .map(|provider| provider as &dyn EvmStateProvider)
+                .unwrap_or(&evm_state_provider),
+        );
 
         // Reuse cached reads from previous runs for incremental payload building
         build_payload_inner(
@@ -376,7 +385,7 @@ struct MorphPayloadBuilderCtx {
     /// Payload configuration.
     config: PayloadConfig<MorphPayloadBuilderAttributes, MorphHeader>,
     /// Marker to check whether the job has been cancelled.
-    cancel: reth_revm::cancelled::CancelOnDrop,
+    cancel: CancelOnDrop,
     /// The currently best payload.
     best_payload: Option<MorphBuiltPayload>,
     /// Builder configuration with limits.
@@ -435,8 +444,12 @@ impl MorphPayloadBuilderCtx {
         builder: &mut impl BlockBuilder<Primitives = morph_primitives::MorphPrimitives>,
         info: &mut ExecutionInfo,
     ) -> Result<Vec<Bytes>, PayloadBuilderError> {
-        let block_gas_limit = builder.evm().block().gas_limit();
-        let base_fee = builder.evm().block().basefee();
+        let block_gas_limit = builder
+            .evm_env()
+            .block_env()
+            .gas_limit
+            .saturating_to::<u64>();
+        let base_fee = builder.evm_env().block_base_fee();
         let supplied_tx_count = self.attributes().transactions.len();
         let mut executed_txs: Vec<Bytes> = Vec::with_capacity(supplied_tx_count);
         let mut saw_l2_transaction = false;
@@ -565,9 +578,9 @@ impl MorphPayloadBuilderCtx {
 
             // Execute the transaction and record EVM execution time.
             let apply_started = Instant::now();
-            // `BlockBuilder::execute_transaction` returns alloy-evm's `GasOutput`;
-            // pre-Amsterdam morph treats regular and state gas as a single number,
-            // so collapse to `tx_gas_used()` immediately.
+            // `BlockBuilder::execute_transaction` returns a `GasOutput`; pre-Amsterdam morph
+            // treats regular and state gas as a single number, so collapse to
+            // `tx_gas_used()` immediately.
             let gas_used = match builder.execute_transaction(recovered_tx.clone()) {
                 Ok(gas_output) => gas_output.tx_gas_used(),
                 Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
@@ -696,11 +709,17 @@ impl MorphPayloadBuilderCtx {
     where
         BestTxs: PayloadTransactions<Transaction: PoolTransaction<Consensus = MorphTxEnvelope>>,
     {
-        let block_gas_limit = builder.evm().block().gas_limit();
-        let base_fee = builder.evm().block().basefee();
+        let block_gas_limit = builder
+            .evm_env()
+            .block_env()
+            .gas_limit
+            .saturating_to::<u64>();
+        let base_fee = builder.evm_env().block_base_fee();
 
         while let Some(tx) = best_txs.next(()) {
-            // Check if the job was cancelled
+            // Check if the job was cancelled. This must stay `is_cancelled`: `is_interrupted`
+            // also reports a requested finalization, which every `engine_assembleL2Block`
+            // issues right after the job starts and would truncate the block.
             if self.cancel.is_cancelled() {
                 return Ok(Some(()));
             }
@@ -951,7 +970,7 @@ fn build_payload_inner<'a, DB, BestTxs, Client, Pool>(
     mut state_root_handle: Option<reth_trie_parallel::state_root_task::PayloadStateRootHandle>,
 ) -> Result<BuildOutcomeKind<MorphBuiltPayload>, PayloadBuilderError>
 where
-    DB: Database<Error = reth_evm::execute::ProviderError>,
+    DB: Database + 'a,
     BestTxs: PayloadTransactions<Transaction: PoolTransaction<Consensus = MorphTxEnvelope>> + 'a,
     Client: StateProviderFactory,
     Pool: TransactionPool<Transaction: PoolTransaction<Consensus = MorphTxEnvelope>>,
@@ -966,11 +985,6 @@ where
         parent_number = ctx.parent().number(),
         "building new payload"
     );
-
-    let mut db = State::builder()
-        .with_database(db)
-        .with_bundle_update()
-        .build();
 
     // Build next block env attributes
     let next_block_attrs = MorphNextBlockEnvAttributes {
@@ -993,7 +1007,7 @@ where
     // Create block builder
     let mut builder = ctx
         .evm_config
-        .builder_for_next_block(&mut db, ctx.parent(), next_block_attrs)
+        .builder_for_next_block(db, ctx.parent(), next_block_attrs)
         .map_err(PayloadBuilderError::other)?;
 
     // If the engine tree provided a sparse-trie state root handle, wire the
@@ -1001,10 +1015,8 @@ where
     // during execution. The final `state_root()` recv() at finish time will
     // return quickly since most work is done concurrently.
     if let Some(handle) = state_root_handle.as_mut() {
-        builder
-            .evm_mut()
-            .db_mut()
-            .set_state_hook(Some(Box::new(handle.take_state_hook())));
+        let mut hook = handle.take_state_hook();
+        builder.set_state_hook(move |state| hook.on_state(state));
     }
 
     // 1. Apply pre-execution changes (system contracts, etc.)
@@ -1018,8 +1030,12 @@ where
         ctx.parent().next_l1_msg_index,
         ctx.builder_config.max_da_block_size,
     );
-    let base_fee = builder.evm().block().basefee();
-    let block_gas_limit = builder.evm().block().gas_limit();
+    let base_fee = builder.evm_env().block_base_fee();
+    let block_gas_limit = builder
+        .evm_env()
+        .block_env()
+        .gas_limit
+        .saturating_to::<u64>();
 
     // Create breaker for early exit from pool transaction execution
     let breaker = ctx.builder_config.breaker(block_gas_limit);
@@ -1085,31 +1101,28 @@ where
     // Read withdraw_trie_root from L2MessageQueue contract storage
     // This must be done before finish() consumes the builder
     let withdraw_trie_root =
-        read_withdraw_trie_root(builder.evm_mut().db_mut()).map_err(|err| {
+        read_withdraw_trie_root(builder.evm_mut().state_mut()).map_err(|err| {
             PayloadBuilderError::other(MorphPayloadBuilderError::Storage(err.to_string()))
         })?;
 
     // 6. Finish building the block.
     //
-    // When `state_root_handle` is provided, drop the state hook to signal FinishedStateUpdates
-    // to the background sparse trie task (via `StateRootUpdateHook`'s Drop impl), then wait for
-    // the final root. Fall back to synchronous state root if the task fails.
+    // Finishing consumes the executor, which drops the state hook and so signals
+    // FinishedStateUpdates to the background sparse trie task before the closure waits
+    // for the final root. Fall back to a synchronous state root if the task fails.
     let BlockBuilderOutcome {
         execution_result,
+        execution_state,
         hashed_state,
         trie_updates,
         mut block,
         block_access_list: _,
     } = if let Some(mut handle) = state_root_handle {
-        builder.evm_mut().db_mut().set_state_hook(None);
-        match handle.state_root() {
-            Ok(outcome) => builder.finish(
-                state_provider,
-                Some((
-                    outcome.state_root,
-                    Arc::unwrap_or_clone(outcome.trie_updates),
-                )),
-            )?,
+        builder.finish_with_state_root(state_provider, |_| match handle.state_root() {
+            Ok(outcome) => Ok(Some((
+                outcome.state_root,
+                Arc::unwrap_or_clone(outcome.trie_updates),
+            ))),
             Err(err) => {
                 tracing::warn!(
                     target: "payload_builder",
@@ -1117,9 +1130,9 @@ where
                     %err,
                     "sparse trie task failed, falling back to sync state root",
                 );
-                builder.finish(state_provider, None)?
+                Ok(None)
             }
-        }
+        })?
     } else {
         builder.finish(state_provider, None)?
     };
@@ -1178,7 +1191,7 @@ where
     let executed = has_transactions.then(|| {
         let execution_output = BlockExecutionOutput {
             result: execution_result,
-            state: db.take_bundle(),
+            state: execution_state,
         };
         BuiltPayloadExecutedBlock {
             recovered_block: Arc::new(block),
@@ -1444,65 +1457,35 @@ mod tests {
     // read_withdraw_trie_root tests (requires mock DB)
     // =========================================================================
 
-    struct MockDb {
-        storage_value: U256,
-    }
-
-    impl revm::Database for MockDb {
-        type Error = std::convert::Infallible;
-
-        fn basic(
-            &mut self,
-            _address: alloy_primitives::Address,
-        ) -> Result<Option<revm::state::AccountInfo>, Self::Error> {
-            Ok(None)
-        }
-
-        fn code_by_hash(
-            &mut self,
-            _code_hash: B256,
-        ) -> Result<revm::bytecode::Bytecode, Self::Error> {
-            Ok(revm::bytecode::Bytecode::default())
-        }
-
-        fn storage(
-            &mut self,
-            _address: alloy_primitives::Address,
-            _index: U256,
-        ) -> Result<U256, Self::Error> {
-            Ok(self.storage_value)
-        }
-
-        fn block_hash(&mut self, _number: u64) -> Result<B256, Self::Error> {
-            Ok(B256::ZERO)
-        }
+    fn state_with_withdraw_trie_root(value: U256) -> State<'static> {
+        let mut db = evm2::evm::InMemoryDB::default();
+        db.insert_account_storage(
+            &L2_MESSAGE_QUEUE_ADDRESS,
+            &L2_MESSAGE_QUEUE_WITHDRAW_TRIE_ROOT_SLOT,
+            &value,
+        );
+        State::new(db)
     }
 
     #[test]
     fn test_read_withdraw_trie_root_zero() {
-        let mut db = MockDb {
-            storage_value: U256::ZERO,
-        };
-        let root = read_withdraw_trie_root(&mut db).unwrap();
+        let mut state = state_with_withdraw_trie_root(U256::ZERO);
+        let root = read_withdraw_trie_root(&mut state).unwrap();
         assert_eq!(root, B256::ZERO);
     }
 
     #[test]
     fn test_read_withdraw_trie_root_nonzero() {
         let expected = B256::from([0xAB; 32]);
-        let mut db = MockDb {
-            storage_value: expected.into(),
-        };
-        let root = read_withdraw_trie_root(&mut db).unwrap();
+        let mut state = state_with_withdraw_trie_root(expected.into());
+        let root = read_withdraw_trie_root(&mut state).unwrap();
         assert_eq!(root, expected);
     }
 
     #[test]
     fn test_read_withdraw_trie_root_max_value() {
-        let mut db = MockDb {
-            storage_value: U256::MAX,
-        };
-        let root = read_withdraw_trie_root(&mut db).unwrap();
+        let mut state = state_with_withdraw_trie_root(U256::MAX);
+        let root = read_withdraw_trie_root(&mut state).unwrap();
         assert_eq!(root, B256::from(U256::MAX));
     }
 
@@ -1510,90 +1493,79 @@ mod tests {
     // Shared scripted test helpers for M-H09, M-H10, and M-M12
     // =========================================================================
 
+    /// Mirrors `morph_evm::block::MorphInvalidTxError`: wraps [`HandlerError`] and exposes it
+    /// via `as_any()` so `is_evictable_token_fee_error` exercises the real production downcast.
+    #[derive(Debug)]
+    struct TestInvalidTxError(HandlerError);
+
+    impl core::fmt::Display for TestInvalidTxError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    impl core::error::Error for TestInvalidTxError {}
+
+    impl InvalidTxError for TestInvalidTxError {
+        fn is_nonce_too_low(&self) -> bool {
+            matches!(self.0, HandlerError::InvalidNonce { expected, got } if got < expected)
+        }
+
+        fn is_gas_limit_too_high(&self) -> bool {
+            matches!(
+                self.0,
+                HandlerError::GasLimitMoreThanBlock { .. }
+                    | HandlerError::TxGasLimitGreaterThanCap { .. }
+                    | HandlerError::IntrinsicGasGreaterThanCap { .. }
+            )
+        }
+
+        fn is_gas_limit_too_low(&self) -> bool {
+            matches!(
+                self.0,
+                HandlerError::IntrinsicGasTooLow { .. } | HandlerError::GasLimitBelowFloor { .. }
+            )
+        }
+
+        fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+            &self.0
+        }
+    }
+
     struct ScriptedBlockBuilder {
-        evm: <morph_evm::MorphEvmFactory as reth_evm::EvmFactory>::Evm<
-            revm::database::CacheDB<revm::database::EmptyDB>,
-            revm::inspector::NoOpInspector,
-        >,
-        outcomes: std::collections::HashMap<B256, Result<u64, MorphInvalidTransaction>>,
+        evm_env: morph_evm::MorphEvmEnv,
+        outcomes: std::collections::HashMap<B256, Result<u64, HandlerError>>,
         executed_count: usize,
     }
 
     impl ScriptedBlockBuilder {
-        fn new(
-            outcomes: std::collections::HashMap<B256, Result<u64, MorphInvalidTransaction>>,
-        ) -> Self {
-            use reth_evm::{EvmEnv, EvmFactory as _};
-            let mut evm_env = EvmEnv::new(
-                revm::context::CfgEnv::new_with_spec(morph_chainspec::MorphHardfork::Celadon),
-                morph_evm::MorphBlockEnv {
-                    inner: revm::context::BlockEnv {
-                        gas_limit: 30_000_000,
-                        basefee: 1,
-                        ..Default::default()
-                    },
+        fn new(outcomes: std::collections::HashMap<B256, Result<u64, HandlerError>>) -> Self {
+            let header = MorphHeader {
+                inner: alloy_consensus::Header {
+                    gas_limit: 30_000_000,
+                    base_fee_per_gas: Some(1),
+                    timestamp: 1_800_000_000,
+                    ..Default::default()
                 },
-            );
-            evm_env.cfg_env.chain_id = 2818;
-            let evm = morph_evm::MorphEvmFactory::default().create_evm(
-                revm::database::CacheDB::new(revm::database::EmptyDB::default()),
-                evm_env,
-            );
+                ..Default::default()
+            };
+            let evm_env = test_evm_config().evm_env(&header).expect("evm_env");
             Self {
-                evm,
+                evm_env,
                 outcomes,
                 executed_count: 0,
             }
         }
     }
 
-    struct DummyExecutor;
-    impl reth_evm::block::BlockExecutor for DummyExecutor {
-        type Transaction = MorphTxEnvelope;
-        type Receipt = morph_primitives::MorphReceipt;
-        type Evm = <morph_evm::MorphEvmFactory as reth_evm::EvmFactory>::Evm<
-            revm::database::CacheDB<revm::database::EmptyDB>,
-            revm::inspector::NoOpInspector,
-        >;
-        type Result = morph_evm::MorphTxResult;
-
-        fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
-            Ok(())
-        }
-        fn execute_transaction_without_commit(
-            &mut self,
-            _tx: impl reth_evm::block::ExecutableTx<Self>,
-        ) -> Result<Self::Result, BlockExecutionError> {
-            unreachable!()
-        }
-        fn commit_transaction(&mut self, _output: Self::Result) -> reth_evm::execute::GasOutput {
-            unreachable!()
-        }
-        fn finish(
-            self,
-        ) -> Result<
-            (
-                Self::Evm,
-                reth_evm::block::BlockExecutionResult<Self::Receipt>,
-            ),
-            BlockExecutionError,
-        > {
-            unreachable!()
-        }
-        fn receipts(&self) -> &[Self::Receipt] {
-            &[]
-        }
-        fn evm_mut(&mut self) -> &mut Self::Evm {
-            unreachable!()
-        }
-        fn evm(&self) -> &Self::Evm {
-            unreachable!()
-        }
-    }
-
     impl BlockBuilder for ScriptedBlockBuilder {
         type Primitives = morph_primitives::MorphPrimitives;
-        type Executor = DummyExecutor;
+        type Executor = morph_evm::MorphBlockExecutor<'static>;
+        type EvmEnv = morph_evm::MorphEvmEnv;
+
+        fn evm_env(&self) -> &Self::EvmEnv {
+            &self.evm_env
+        }
 
         fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
             Ok(())
@@ -1601,29 +1573,44 @@ mod tests {
 
         fn execute_transaction_with_commit_condition(
             &mut self,
-            tx: impl reth_evm::execute::ExecutorTx<Self::Executor>,
+            tx: impl reth_evm::ExecutorTx<Self::Executor>,
             _f: impl FnOnce(
-                &<Self::Executor as reth_evm::block::BlockExecutor>::Result,
-            ) -> reth_evm::block::CommitChanges,
-        ) -> Result<Option<reth_evm::execute::GasOutput>, BlockExecutionError> {
+                &evm2::TxResult<morph_evm::MorphEvmTypes>,
+                evm2::TxStateChanges<'_>,
+            ) -> reth_evm::CommitChanges,
+        ) -> Result<Option<reth_evm::GasOutput>, BlockExecutionError> {
+            use reth_evm::RecoveredTx as _;
             self.executed_count += 1;
             let (_tx_env, recovered) = tx.into_parts();
-            let hash = *recovered.tx_hash();
+            let hash = *recovered.tx().tx_hash();
             match self.outcomes.remove(&hash).expect("scripted outcome") {
-                Ok(gas_used) => Ok(Some(reth_evm::execute::GasOutput::new(gas_used))),
+                Ok(gas_used) => Ok(Some(reth_evm::GasOutput::new(gas_used, 0))),
                 Err(err) => Err(BlockExecutionError::Validation(
                     BlockValidationError::InvalidTx {
                         hash,
-                        error: Box::new(err),
+                        error: Box::new(TestInvalidTxError(err)),
                     },
                 )),
             }
         }
 
-        fn finish(
+        fn execute_transaction_with_result_closure(
+            &mut self,
+            _tx: impl reth_evm::ExecutorTx<Self::Executor>,
+            _f: impl FnOnce(&morph_evm::MorphTxResult),
+        ) -> Result<reth_evm::GasOutput, BlockExecutionError> {
+            unreachable!()
+        }
+
+        fn finish_with_state_root(
             self,
             _state_provider: impl StateProvider,
-            _state_root_precomputed: Option<(B256, reth_trie_common::updates::TrieUpdates)>,
+            _state_root: impl FnOnce(
+                &BlockExecutionOutput<morph_primitives::MorphReceipt>,
+            ) -> Result<
+                Option<(B256, reth_trie_common::updates::TrieUpdates)>,
+                BlockExecutionError,
+            >,
         ) -> Result<BlockBuilderOutcome<Self::Primitives>, BlockExecutionError> {
             unreachable!()
         }
@@ -1634,14 +1621,6 @@ mod tests {
 
         fn executor(&self) -> &Self::Executor {
             unreachable!()
-        }
-
-        fn evm_mut(&mut self) -> &mut <Self::Executor as reth_evm::block::BlockExecutor>::Evm {
-            &mut self.evm
-        }
-
-        fn evm(&self) -> &<Self::Executor as reth_evm::block::BlockExecutor>::Evm {
-            &self.evm
         }
 
         fn into_executor(self) -> Self::Executor {
@@ -1992,48 +1971,48 @@ mod tests {
 
     #[test]
     fn test_is_evictable_token_fee_error_classification() {
-        use revm::context::result::InvalidTransaction;
+        let wrap = |err: HandlerError| TestInvalidTxError(err);
 
         // Deterministic token-fee failures MUST evict.
-        assert!(is_evictable_token_fee_error(
-            &MorphInvalidTransaction::TokenTransferFailed {
+        assert!(is_evictable_token_fee_error(&wrap(
+            MorphInvalidTransaction::TokenTransferFailed {
                 reason: "reverted".into(),
             }
-        ));
-        assert!(is_evictable_token_fee_error(
-            &MorphInvalidTransaction::TokenBalanceQueryFailed
-        ));
-        assert!(is_evictable_token_fee_error(
-            &MorphInvalidTransaction::TokenNotRegistered(1)
-        ));
-        assert!(is_evictable_token_fee_error(
-            &MorphInvalidTransaction::TokenNotActive(1)
-        ));
-        assert!(is_evictable_token_fee_error(
-            &MorphInvalidTransaction::InvalidTokenConfig(1)
-        ));
+            .into(),
+        )));
+        assert!(is_evictable_token_fee_error(&wrap(
+            MorphInvalidTransaction::TokenBalanceQueryFailed.into(),
+        )));
+        assert!(is_evictable_token_fee_error(&wrap(
+            MorphInvalidTransaction::TokenNotRegistered(1).into(),
+        )));
+        assert!(is_evictable_token_fee_error(&wrap(
+            MorphInvalidTransaction::TokenNotActive(1).into(),
+        )));
+        assert!(is_evictable_token_fee_error(&wrap(
+            MorphInvalidTransaction::InvalidTokenConfig(1).into(),
+        )));
 
         // InsufficientTokenBalance and standard ETH errors MUST NOT evict.
-        assert!(!is_evictable_token_fee_error(
-            &MorphInvalidTransaction::InsufficientTokenBalance {
+        assert!(!is_evictable_token_fee_error(&wrap(
+            MorphInvalidTransaction::InsufficientTokenBalance {
                 required: U256::from(100),
                 available: U256::from(50),
             }
-        ));
-        assert!(!is_evictable_token_fee_error(
-            &MorphInvalidTransaction::EthInvalidTransaction(InvalidTransaction::NonceTooLow {
-                tx: 0,
-                state: 1,
-            })
-        ));
-        assert!(!is_evictable_token_fee_error(
-            &MorphInvalidTransaction::EthInvalidTransaction(
-                InvalidTransaction::LackOfFundForMaxFee {
-                    fee: Box::new(U256::from(100)),
-                    balance: Box::new(U256::ZERO),
-                }
-            )
-        ));
+            .into(),
+        )));
+        assert!(!is_evictable_token_fee_error(&wrap(
+            HandlerError::InvalidNonce {
+                expected: 1,
+                got: 0,
+            },
+        )));
+        assert!(!is_evictable_token_fee_error(&wrap(
+            HandlerError::InsufficientFunds {
+                fee: U256::from(100),
+                balance: U256::ZERO,
+            },
+        )));
     }
 
     #[test]
@@ -2045,10 +2024,10 @@ mod tests {
         use reth_primitives_traits::Recovered;
         use std::collections::{HashMap, VecDeque};
 
-        let make_morph_tx = |signer: Address, nonce: u64, tag: u8| {
+        let make_morph_tx = |signer: Address, tx_seq: u64, tag: u8| {
             let tx = TxMorph {
                 chain_id: 2818,
-                nonce,
+                nonce: tx_seq,
                 gas_limit: 50_000,
                 max_fee_per_gas: 100,
                 max_priority_fee_per_gas: 10,
@@ -2104,23 +2083,29 @@ mod tests {
             h_transfer_fail,
             Err(MorphInvalidTransaction::TokenTransferFailed {
                 reason: "blacklisted".into(),
-            }),
+            }
+            .into()),
         );
         outcomes.insert(
             h_low_bal,
             Err(MorphInvalidTransaction::InsufficientTokenBalance {
                 required: U256::from(100),
                 available: U256::from(10),
-            }),
+            }
+            .into()),
         );
         outcomes.insert(h_exec_ok, Ok(21_000));
         outcomes.insert(
             h_exec_then_fail,
             Err(MorphInvalidTransaction::TokenTransferFailed {
                 reason: "post-tx state change".into(),
-            }),
+            }
+            .into()),
         );
-        outcomes.insert(h_inactive, Err(MorphInvalidTransaction::TokenNotActive(1)));
+        outcomes.insert(
+            h_inactive,
+            Err(MorphInvalidTransaction::TokenNotActive(1).into()),
+        );
 
         let mut builder = ScriptedBlockBuilder::new(outcomes);
         let mut info = ExecutionInfo::default();
@@ -2168,10 +2153,10 @@ mod tests {
         use reth_primitives_traits::Recovered;
         use std::collections::{HashMap, VecDeque};
 
-        let make_morph_tx = |signer: Address, nonce: u64, tag: u8| {
+        let make_morph_tx = |signer: Address, tx_seq: u64, tag: u8| {
             let tx = TxMorph {
                 chain_id: 2818,
-                nonce,
+                nonce: tx_seq,
                 gas_limit: 50_000,
                 max_fee_per_gas: 100,
                 max_priority_fee_per_gas: 10,
@@ -2196,7 +2181,7 @@ mod tests {
         let mut outcomes = HashMap::new();
         outcomes.insert(
             h_stale_inactive,
-            Err(MorphInvalidTransaction::TokenNotActive(1)),
+            Err(MorphInvalidTransaction::TokenNotActive(1).into()),
         );
         let mut builder = ScriptedBlockBuilder::new(outcomes);
         let mut info = ExecutionInfo::default();
@@ -2246,7 +2231,8 @@ mod tests {
             h_l1_sender_pool_tx,
             Err(MorphInvalidTransaction::TokenTransferFailed {
                 reason: "l1 msg changed sender state".into(),
-            }),
+            }
+            .into()),
         );
         let mut builder = ScriptedBlockBuilder::new(outcomes);
         let mut info = ExecutionInfo::default();
@@ -2280,7 +2266,10 @@ mod tests {
         let sender_race = Address::repeat_byte(0x40);
         let (h_race, tx_race) = make_morph_tx(sender_race, 0, 0xd1);
         let mut outcomes = HashMap::new();
-        outcomes.insert(h_race, Err(MorphInvalidTransaction::TokenNotRegistered(99)));
+        outcomes.insert(
+            h_race,
+            Err(MorphInvalidTransaction::TokenNotRegistered(99).into()),
+        );
         let mut builder = ScriptedBlockBuilder::new(outcomes);
         let mut info = ExecutionInfo::default();
         let mut executed_txs = Vec::new();

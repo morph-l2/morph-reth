@@ -1419,7 +1419,6 @@ async fn morph_tx_v2_without_authorizations_executes_like_v1() -> eyre::Result<(
     reth_tracing::init_test_tracing();
     use alloy_consensus::TxReceipt;
     use alloy_consensus::transaction::TxHashRef;
-    use jsonrpsee::core::client::ClientT;
     use reth_provider::{ReceiptProvider, StateProviderFactory};
 
     let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
@@ -1654,11 +1653,7 @@ async fn assemble_on_non_canonical_parent_does_not_evict_canonical_valid_morph_t
     // 7-byte runtime on L2TokenRegistry: `SSTORE(CALLDATALOAD(0), CALLDATALOAD(32))` (`6020355f355500`).
     let (mut nodes, wallet) = TestNodeBuilder::new()
         .with_account_code(registry, "0x6020355f355500")
-        .with_account_storage(
-            registry,
-            U256::from_be_bytes(active_slot.0),
-            U256::from_be_bytes(inactive_word.0),
-        )
+        .with_account_storage(registry, active_slot, inactive_word)
         .build()
         .await?;
     let node = nodes.pop().unwrap();
@@ -1749,7 +1744,6 @@ async fn broken_token_morph_tx_evicted_only_when_pool_synced_to_canonical_head()
 {
     reth_tracing::init_test_tracing();
     use alloy_consensus::Sealable;
-    use jsonrpsee::core::client::ClientT;
     use morph_payload_types::{AssembleL2BlockV2Params, SafeL2Data};
     use morph_primitives::MorphHeader;
     use reth_transaction_pool::{TransactionPool, TransactionPoolExt};

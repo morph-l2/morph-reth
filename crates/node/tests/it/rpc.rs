@@ -7,7 +7,6 @@ use alloy_consensus::{BlockHeader, SignableTransaction, TxLegacy, transaction::T
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, Sealable, TxKind, U256};
 use alloy_signer::SignerSync;
-use jsonrpsee::core::client::ClientT;
 use morph_node::test_utils::{
     HardforkSchedule, MorphTestNode, MorphTxBuilder, TEST_TOKEN_ID, TestNodeBuilder, advance_chain,
     make_transfer_tx, sign_authorization, wallet_at_index,
@@ -949,10 +948,10 @@ async fn debug_trace_replay_apis_work_for_standard_jade_block() -> eyre::Result<
 
 /// `eth_estimateGas` rejects a request whose sender cannot cover the L1 data fee.
 ///
-/// Exercises the `MorphEthApi::caller_gas_allowance` override. In reth v2.0.0
-/// the upstream `estimate_gas_with` sets `cfg_env.disable_fee_charge = true`,
-/// so the EVM handler short-circuits and never checks balance — the L1 fee
-/// cap must instead be enforced in the gas-allowance pre-check.
+/// Exercises the `MorphEthApi::caller_gas_allowance` override. The upstream
+/// `estimate_gas_with` removes `EvmFeatures::FEE_CHARGE`, so the EVM handler
+/// short-circuits and never checks balance — the L1 fee cap must instead be
+/// enforced in the gas-allowance pre-check.
 ///
 /// Setup:
 /// - An unfunded random sender (`balance = 0`).
@@ -1311,6 +1310,499 @@ async fn native_get_proof_and_get_multi_proof_succeed_on_latest() -> eyre::Resul
     Ok(())
 }
 
+/// `eth_estimateGas` caps caller gas allowance using `maxFeePerGas` (not `effective_gas_price`).
+///
+/// With Morph's 0.001 Gwei `baseFee`, a request with `maxFeePerGas = 100 Gwei` and
+/// `maxPriorityFeePerGas = 0` has `effective_gas_price = 0.001 Gwei` (100,000x smaller).
+/// A sender holding 0.0001 ETH can only afford <= 1,000 gas at 100 Gwei (< 21,000), so
+/// estimation must reject instead of returning 21,000.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_caps_eip1559_allowance_by_max_fee_per_gas() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let sender = Address::random();
+    let recipient = Address::random();
+    // 0.0001 ETH = 100_000_000_000_000 wei:
+    // - at 100 Gwei maxFeePerGas: affords <= 1,000 gas (< 21,000) -> must fail
+    // - at 1 Gwei maxFeePerGas: affords ~100,000 gas (>= 21,000) -> must succeed
+    let state_overrides = serde_json::json!({
+        sender.to_string(): { "balance": "0x5af3107a4000" }
+    });
+
+    let high_max_fee_req = serde_json::json!({
+        "from": sender,
+        "to": recipient,
+        "value": "0x0",
+        "maxFeePerGas": "0x174876e800",        // 100 Gwei
+        "maxPriorityFeePerGas": "0x0",         // 0 tip -> effective = baseFee (0.001 Gwei)
+    });
+    let err = client
+        .request::<_, Value>(
+            "eth_estimateGas",
+            (high_max_fee_req, "latest", state_overrides.clone()),
+        )
+        .await
+        .expect_err("allowance must use maxFeePerGas, not effective_gas_price")
+        .to_string();
+    assert!(
+        err.contains("gas required exceeds allowance"),
+        "expected gas allowance error, got: {err}"
+    );
+
+    let affordable_req = serde_json::json!({
+        "from": sender,
+        "to": recipient,
+        "value": "0x0",
+        "maxFeePerGas": "0x3b9aca00",          // 1 Gwei
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let gas: U256 = client
+        .request(
+            "eth_estimateGas",
+            (affordable_req, "latest", state_overrides),
+        )
+        .await?;
+    assert_eq!(gas, U256::from(21_000u64));
+
+    Ok(())
+}
+
+/// `eth_estimateGas` must not short-circuit basic transfers to 21,000 gas when either
+/// an explicit `gas` limit or the caller's balance allowance is below 21,000.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_basic_transfer_respects_cap_below_21k() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    let rich_sender = wallet.inner.address();
+    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let recipient = Address::random();
+
+    // 1. Explicit gas < 21_000 must fail instead of returning 21_000.
+    let explicit_low_gas = serde_json::json!({
+        "from": rich_sender,
+        "to": recipient,
+        "value": "0x0",
+        "gas": "0x2710", // 10,000 < 21,000
+    });
+    let err = client
+        .request::<_, Value>("eth_estimateGas", (explicit_low_gas,))
+        .await
+        .expect_err("explicit gas < 21,000 must not short-circuit to 21,000")
+        .to_string();
+    assert!(
+        err.contains("gas required exceeds allowance (10000)"),
+        "expected allowance error for gas 10000, got: {err}"
+    );
+
+    // 2. Balance allowance in (0, 21_000) must also fail instead of returning 21,000.
+    let limited_sender = Address::random();
+    let state_overrides = serde_json::json!({
+        limited_sender.to_string(): { "balance": "0x5af3107a4000" } // 0.0001 ETH
+    });
+    let low_allowance_req = serde_json::json!({
+        "from": limited_sender,
+        "to": recipient,
+        "value": "0x0",
+        "gasPrice": "0x2540be400", // 10 Gwei -> allowance <= 10,000 < 21,000
+    });
+    let err = client
+        .request::<_, Value>(
+            "eth_estimateGas",
+            (low_allowance_req, "latest", state_overrides),
+        )
+        .await
+        .expect_err("balance allowance < 21,000 must not short-circuit to 21,000")
+        .to_string();
+    assert!(
+        err.contains("gas required exceeds allowance"),
+        "expected allowance error, got: {err}"
+    );
+
+    Ok(())
+}
+
+/// EIP-1559 `eth_estimateGas` requests whose execution reverts because balance capping
+/// starves the call of gas must report an out-of-gas error rather than `execution reverted`,
+/// while genuine unconditional reverts still report `execution reverted`.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_eip1559_inner_oog_revert_reports_out_of_gas() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    use super::helpers::init_code_for;
+    use morph_node::test_utils::make_deploy_tx;
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    let chain_id = wallet.chain_id;
+    let rich_sender = wallet.inner.address();
+
+    // Runtime 1: reverts if remaining `GAS < 65,536`, otherwise `STOP`.
+    //   0x00: PUSH3 0x010000 (65536)
+    //   0x04: GAS
+    //   0x05: LT               (remaining < 65536)
+    //   0x06: PUSH1 0x0a
+    //   0x08: JUMPI
+    //   0x09: STOP
+    //   0x0a: JUMPDEST
+    //   0x0b: PUSH0 PUSH0 REVERT
+    const GAS_GATED_REVERT_RUNTIME: &[u8] = &[
+        0x62, 0x01, 0x00, 0x00, 0x5a, 0x10, 0x60, 0x0a, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd,
+    ];
+    // Runtime 2: always reverts (`PUSH0 PUSH0 REVERT`).
+    const ALWAYS_REVERT_RUNTIME: &[u8] = &[0x5f, 0x5f, 0xfd];
+
+    let deploy_gated = make_deploy_tx(
+        chain_id,
+        wallet.inner.clone(),
+        0,
+        init_code_for(GAS_GATED_REVERT_RUNTIME),
+    )?;
+    let deploy_always = make_deploy_tx(
+        chain_id,
+        wallet.inner.clone(),
+        1,
+        init_code_for(ALWAYS_REVERT_RUNTIME),
+    )?;
+    node.rpc.inject_tx(deploy_gated).await?;
+    node.rpc.inject_tx(deploy_always).await?;
+    node.advance_block().await?;
+
+    let gas_gated_contract = Address::create(&rich_sender, 0);
+    let always_revert_contract = Address::create(&rich_sender, 1);
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    // Sender with 0.005 ETH (5e15 wei) at maxFeePerGas = 100 Gwei (1e11 wei) ->
+    // allowance is ~50,000 gas (>= 21,000 intrinsic, < 86,536 required to pass GAS check).
+    let limited_sender = Address::random();
+    let state_overrides = serde_json::json!({
+        limited_sender.to_string(): { "balance": "0x11c37937e08000" } // 0.005 ETH
+    });
+
+    // 1. EIP-1559 request (no legacy `gasPrice`, no explicit `gas`) starved by balance cap
+    //    must retry at `max_gas_limit` and report out-of-gas, NOT `execution reverted`.
+    let starved_req = serde_json::json!({
+        "from": limited_sender,
+        "to": gas_gated_contract,
+        "data": "0x",
+        "maxFeePerGas": "0x174876e800", // 100 Gwei
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let err = client
+        .request::<_, Value>(
+            "eth_estimateGas",
+            (starved_req, "latest", state_overrides.clone()),
+        )
+        .await
+        .expect_err("balance-starved EIP-1559 call must fail")
+        .to_string();
+    assert!(
+        err.contains("out of gas") || err.contains("gas required exceeds"),
+        "expected out-of-gas diagnostic instead of execution reverted, got: {err}"
+    );
+    assert!(
+        !err.contains("execution reverted"),
+        "gas-starved EIP-1559 call must not be misreported as execution reverted: {err}"
+    );
+
+    // 2. Same contract with a well-funded sender succeeds.
+    let funded_req = serde_json::json!({
+        "from": rich_sender,
+        "to": gas_gated_contract,
+        "data": "0x",
+        "maxFeePerGas": "0x174876e800",
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let gas: U256 = client.request("eth_estimateGas", (funded_req,)).await?;
+    assert!(
+        gas >= U256::from(86_536u64),
+        "funded call must estimate enough gas to clear the 65,536 threshold, got {gas}"
+    );
+
+    // 3. Genuine unconditional revert still reports `execution reverted` even when gas-constrained.
+    let always_revert_req = serde_json::json!({
+        "from": limited_sender,
+        "to": always_revert_contract,
+        "data": "0x",
+        "maxFeePerGas": "0x174876e800",
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let err = client
+        .request::<_, Value>(
+            "eth_estimateGas",
+            (always_revert_req, "latest", state_overrides),
+        )
+        .await
+        .expect_err("unconditional revert must fail")
+        .to_string();
+    assert!(
+        err.contains("execution reverted"),
+        "genuine contract revert must still report execution reverted, got: {err}"
+    );
+
+    Ok(())
+}
+
+/// `eth_sendRawTransactionSync` (EIP-7966) returns error code `4` with `data: "0x<txHash>"`
+/// on timeout, and returns the transaction receipt once a block includes the transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn send_raw_transaction_sync_timeout_includes_tx_hash_data_and_returns_receipt()
+-> eyre::Result<()> {
+    use alloy_json_rpc::RpcError;
+    use alloy_primitives::TxHash;
+    use morph_node::test_utils::make_transfer_tx;
+    use reth_transaction_pool::TransactionPool;
+
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    // 1. Submit nonce=0 with a short timeout and no block produced -> EIP-7966 timeout
+    //    with error code 4 and `error.data == "0x<txHash>"`.
+    let raw_tx0 = make_transfer_tx(wallet.chain_id, wallet.inner.clone(), 0).await;
+    let timeout_res = client
+        .request::<_, Value>("eth_sendRawTransactionSync", (raw_tx0, 100u64))
+        .await;
+    let err = timeout_res.expect_err("sync submit without a block must time out");
+    let RpcError::ErrorResp(err_obj) = err else {
+        panic!("expected JSON-RPC Call error, got: {err:?}");
+    };
+    assert_eq!(
+        err_obj.code, 4,
+        "EIP-7966 timeout must return JSON-RPC error code 4, got: {err_obj:?}"
+    );
+    let data = err_obj
+        .data
+        .as_ref()
+        .expect("EIP-7966 timeout must include tx hash in error.data");
+    let timed_out_hash: TxHash =
+        serde_json::from_str(data.get()).expect("error.data must be a 32-byte hex tx hash");
+
+    // Advance block to confirm nonce=0 and verify the hash reported in timeout error.data matches.
+    let payload0 = node.advance_block().await?;
+    assert_eq!(payload0.block().body().transactions.len(), 1);
+    let receipt0: Value = client
+        .request("eth_getTransactionReceipt", (timed_out_hash,))
+        .await?;
+    assert_eq!(
+        receipt0["transactionHash"].as_str(),
+        Some(timed_out_hash.to_string().as_str())
+    );
+
+    // 2. Submit nonce=1 via `eth_sendRawTransactionSync` while advancing a block -> returns receipt.
+    let raw_tx1 = make_transfer_tx(wallet.chain_id, wallet.inner.clone(), 1).await;
+    let sync_client = client.clone();
+    let sync_task = tokio::spawn(async move {
+        sync_client
+            .request::<_, Value>("eth_sendRawTransactionSync", (raw_tx1, 10_000u64))
+            .await
+    });
+
+    // Wait briefly until tx1 enters the pool, then seal the block.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while node.inner.pool.pool_size().total == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tx1 did not enter pool in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    node.advance_block().await?;
+
+    let receipt1 = sync_task.await??;
+    assert_eq!(receipt1["status"].as_str(), Some("0x1"));
+
+    Ok(())
+}
+
+/// `eth_maxPriorityFeePerGas` and `eth_gasPrice` must never collapse to zero on
+/// empty blocks, and must scale above the median tip when a block reaches capacity.
+#[tokio::test(flavor = "multi_thread")]
+async fn gas_price_oracle_returns_floor_on_empty_blocks_and_scales_at_capacity() -> eyre::Result<()>
+{
+    use alloy_consensus::TxEip1559;
+    use morph_chainspec::{MORPH_BASE_FEE, MORPH_DEFAULT_PRIORITY_FEE};
+
+    reth_tracing::init_test_tracing();
+
+    // 1. Genesis and consecutive empty blocks must return MORPH_DEFAULT_PRIORITY_FEE,
+    //    not 0x0 (which upstream `GasPriceOracle::suggest_tip_cap` produced).
+    let (mut nodes, _wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let expected_tip = U256::from(MORPH_DEFAULT_PRIORITY_FEE);
+    let expected_gas_price = U256::from(MORPH_BASE_FEE + MORPH_DEFAULT_PRIORITY_FEE);
+
+    let genesis_tip: U256 = client.request_noparams("eth_maxPriorityFeePerGas").await?;
+    let genesis_gas_price: U256 = client.request_noparams("eth_gasPrice").await?;
+    assert_eq!(genesis_tip, expected_tip);
+    assert_eq!(genesis_gas_price, expected_gas_price);
+
+    for _ in 0..3 {
+        let payload = node.advance_block().await?;
+        assert!(payload.block().body().transactions.is_empty());
+    }
+
+    let empty_tip: U256 = client.request_noparams("eth_maxPriorityFeePerGas").await?;
+    let empty_gas_price: U256 = client.request_noparams("eth_gasPrice").await?;
+    assert_eq!(empty_tip, expected_tip);
+    assert_eq!(empty_gas_price, expected_gas_price);
+
+    // 2. When a block reaches capacity (`gas_used + max_tx_gas_used > gas_limit`),
+    //    `eth_maxPriorityFeePerGas` scales up to 110% of the block's median tip.
+    let (mut cap_nodes, cap_wallet) = TestNodeBuilder::new()
+        .with_gas_limit(30_000)
+        .build()
+        .await?;
+    let mut cap_node = cap_nodes.pop().unwrap();
+    let cap_client = cap_node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let high_tip = 10_000_000u128;
+    let tx = TxEip1559 {
+        chain_id: cap_wallet.chain_id,
+        nonce: 0,
+        gas_limit: 21_000,
+        max_fee_per_gas: 20_000_000,
+        max_priority_fee_per_gas: high_tip,
+        to: TxKind::Call(Address::with_last_byte(0x42)),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: Bytes::new(),
+    };
+    let sig = cap_wallet
+        .inner
+        .sign_hash_sync(&tx.signature_hash())
+        .map_err(|e| eyre::eyre!("{e}"))?;
+    let raw: Bytes = MorphTxEnvelope::Eip1559(tx.into_signed(sig))
+        .encoded_2718()
+        .into();
+
+    cap_node.rpc.inject_tx(raw).await?;
+    let payload = cap_node.advance_block().await?;
+    assert_eq!(payload.block().body().transactions.len(), 1);
+    assert_eq!(payload.block().header().gas_used(), 21_000);
+    assert!(
+        payload.block().header().gas_used() + 21_000 > payload.block().header().gas_limit(),
+        "test block must be at capacity"
+    );
+
+    let congested_tip: U256 = cap_client
+        .request_noparams("eth_maxPriorityFeePerGas")
+        .await?;
+    let congested_gas_price: U256 = cap_client.request_noparams("eth_gasPrice").await?;
+    let expected_congested_tip = U256::from(high_tip + high_tip / 10);
+    assert_eq!(congested_tip, expected_congested_tip);
+    assert_eq!(
+        congested_gas_price,
+        expected_congested_tip + U256::from(MORPH_BASE_FEE)
+    );
+
+    cap_node.advance_block().await?;
+    let recovered_tip: U256 = cap_client
+        .request_noparams("eth_maxPriorityFeePerGas")
+        .await?;
+    assert_eq!(recovered_tip, expected_tip);
+
+    Ok(())
+}
+
+/// `eth_estimateGas` / `eth_call` with `maxPriorityFeePerGas: 0x0` and omitted
+/// `maxFeePerGas` must treat the call as zero-priced (matching `morph-geth`),
+/// rather than pricing it at `base_fee` and failing zero-balance senders with
+/// `insufficient funds for l1 fee`.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_allows_zero_priority_fee_without_max_fee_for_zero_balance_sender()
+-> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
+
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let zero_balance_sender = Address::random();
+    let recipient = Address::random();
+
+    // 1. Omitted maxFeePerGas + maxPriorityFeePerGas = 0 -> succeeds for 0-balance sender.
+    let zero_tip_req = serde_json::json!({
+        "from": zero_balance_sender,
+        "to": recipient,
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let gas: U256 = client
+        .request("eth_estimateGas", (zero_tip_req.clone(),))
+        .await?;
+    assert_eq!(gas, U256::from(21_000u64));
+
+    let call_res: Bytes = client.request("eth_call", (zero_tip_req, "latest")).await?;
+    assert!(call_res.is_empty());
+
+    // 2. Explicit non-zero maxFeePerGas + maxPriorityFeePerGas = 0 -> still checks balance/L1 fee.
+    let explicit_max_fee_req = serde_json::json!({
+        "from": zero_balance_sender,
+        "to": recipient,
+        "maxFeePerGas": "0x3b9aca00",
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let err = client
+        .request::<_, Value>("eth_estimateGas", (explicit_max_fee_req,))
+        .await
+        .expect_err("explicit non-zero maxFeePerGas must still enforce L1 fee / balance check")
+        .to_string();
+    assert!(
+        err.contains("insufficient funds for l1 fee"),
+        "expected insufficient funds for l1 fee, got: {err}"
+    );
+
+    // 3. Unregistered feeTokenID with maxPriorityFeePerGas = 0 -> still rejected.
+    let bad_token_req = serde_json::json!({
+        "from": zero_balance_sender,
+        "to": recipient,
+        "feeTokenID": "0xffff",
+        "maxPriorityFeePerGas": "0x0",
+    });
+    let err = client
+        .request::<_, Value>("eth_estimateGas", (bad_token_req,))
+        .await
+        .expect_err("unregistered fee token must still be rejected")
+        .to_string();
+    assert!(
+        err.contains("Token with ID 65535 is not registered"),
+        "expected unregistered fee token error, got: {err}"
+    );
+
+    Ok(())
+}
+
 /// Decodes a 32-byte hex string (with `0x` prefix) returned by EVM calls into a [`U256`].
 fn decode_u256_word(hex: &str) -> U256 {
     let bytes =
@@ -1612,7 +2104,7 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
             serde_json::json!({ "from": unfunded_caller, "to": recipient, "gasPrice": format!("{gas_price:#x}"), "input": calldata }),
         ] {
             let err = client
-                .request::<Value, _>(
+                .request::<_, Value>(
                     "eth_simulateV1",
                     (
                         serde_json::json!({
@@ -1718,7 +2210,7 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
 
         // Balance omitting the 64B placeholder signature L1 fee must fail.
         let err = client
-            .request::<Value, _>(
+            .request::<_, Value>(
                 "eth_simulateV1",
                 (
                     serde_json::json!({
@@ -1808,7 +2300,7 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
             + commit_only_l1_fee
             + (full_l1_fee - commit_only_l1_fee) / U256::from(2u64);
         client
-            .request::<Value, _>(
+            .request::<_, Value>(
                 "eth_simulateV1",
                 (
                     serde_json::json!({
@@ -1832,32 +2324,41 @@ async fn eth_simulate_v1_morph_l1_fee_and_token_semantics() -> eyre::Result<()> 
             .await
             .expect_err("token-fee MorphTx must fail when feeLimit omits Curie blob L1 fee");
 
+        let mut token_fee_request = serde_json::json!({
+            "blockStateCalls": [{
+                "calls": [{
+                    "from": funded,
+                    "to": recipient,
+                    "gas": format!("{gas_limit:#x}"),
+                    "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
+                    "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
+                    "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
+                    "feeLimit": format!("{:#x}", l2_max_fee + full_l1_fee * U256::from(2u64)),
+                    "input": calldata.to_string(),
+                }],
+            }],
+            "validation": true,
+        });
         let morph_blocks: Value = client
-            .request(
-                "eth_simulateV1",
-                (
-                    serde_json::json!({
-                        "blockStateCalls": [{
-                            "calls": [{
-                                "from": funded,
-                                "to": recipient,
-                                "gas": format!("{gas_limit:#x}"),
-                                "maxFeePerGas": format!("{max_fee_per_gas:#x}"),
-                                "maxPriorityFeePerGas": format!("{max_priority_fee_per_gas:#x}"),
-                                "feeTokenID": format!("{TEST_TOKEN_ID:#x}"),
-                                "feeLimit": format!("{:#x}", l2_max_fee + full_l1_fee * U256::from(2u64)),
-                                "input": calldata.to_string(),
-                            }],
-                        }],
-                        "validation": true,
-                    }),
-                    "latest",
-                ),
-            )
+            .request("eth_simulateV1", (token_fee_request.clone(), "latest"))
             .await?;
         let morph_call = &morph_blocks[0]["calls"][0];
         assert_eq!(morph_call["status"].as_str(), Some("0x1"));
         assert!(has_transfer_log(morph_call));
+
+        // With `traceTransfers`, upstream replaces the call's logs with the ones its transfer
+        // tracer collected. That tracer must still see the fee token's `Transfer` logs: the call
+        // moves no ETH, so the traced logs are exactly the untraced ones.
+        token_fee_request["traceTransfers"] = Value::Bool(true);
+        let traced_blocks: Value = client
+            .request("eth_simulateV1", (token_fee_request, "latest"))
+            .await?;
+        let traced_call = &traced_blocks[0]["calls"][0];
+        assert_eq!(traced_call["status"].as_str(), Some("0x1"));
+        assert_eq!(
+            traced_call["logs"], morph_call["logs"],
+            "traceTransfers must keep the fee token's Transfer logs"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -2260,12 +2761,13 @@ async fn launch_node_with_rpc_gas_cap(
         serde_json::from_str(include_str!("../assets/test-genesis.json"))?;
     let chain_spec = std::sync::Arc::new(morph_chainspec::MorphChainSpec::from_genesis(genesis));
     let (mut nodes, wallet) =
-        reth_e2e_test_utils::E2ETestSetupBuilder::<morph_node::MorphNode, _>::new(
+        reth_e2e_test_utils::E2ETestSetupBuilder::<morph_node::MorphNode>::new_with_attributes_generator(
             1,
             chain_spec,
             morph_node::test_utils::morph_payload_attributes,
         )
         .with_node_config_modifier(move |mut config| {
+            config.txpool.minimal_protocol_basefee = morph_chainspec::MORPH_BASE_FEE;
             config.rpc.rpc_gas_cap = gas_cap;
             config
         })
@@ -2323,7 +2825,7 @@ async fn estimate_gas_respects_block_gas_limit_override_above_header_and_rpc_gas
 
     // 1. Without `blockOverrides.gasLimit`, the 30M header ceiling rejects a 35M contract.
     client
-        .request::<U256, _>(
+        .request::<_, U256>(
             "eth_estimateGas",
             (
                 serde_json::json!({ "from": zero_eth_slot_sender, "to": contract_35m }),
@@ -2383,7 +2885,7 @@ async fn estimate_gas_respects_block_gas_limit_override_above_header_and_rpc_gas
     );
 
     client
-        .request::<U256, _>(
+        .request::<_, U256>(
             "eth_estimateGas",
             (
                 serde_json::json!({ "from": zero_eth_slot_sender, "to": contract_35m }),
@@ -2425,7 +2927,7 @@ async fn estimate_gas_respects_block_gas_limit_override_above_header_and_rpc_gas
     ));
     for (label, req) in capped_60m_requests {
         let err = client
-            .request::<U256, _>(
+            .request::<_, U256>(
                 "eth_estimateGas",
                 (
                     req,
@@ -2563,7 +3065,7 @@ async fn estimate_gas_custom_rpc_gas_cap_clamps_below_header_and_zero_disables_c
             SLOT_TOKEN_ID,
         ) {
             let err_str = client
-                .request::<U256, _>("eth_estimateGas", (req, "latest", state_overrides.clone()))
+                .request::<_, U256>("eth_estimateGas", (req, "latest", state_overrides.clone()))
                 .await
                 .expect_err(&format!("{label}: infinite loop must fail at 500k cap"))
                 .to_string();
@@ -2584,7 +3086,7 @@ async fn estimate_gas_custom_rpc_gas_cap_clamps_below_header_and_zero_disables_c
             .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
 
         let err_str = client
-            .request::<U256, _>(
+            .request::<_, U256>(
                 "eth_estimateGas",
                 (serde_json::json!({
                     "from": sender,
@@ -2660,189 +3162,6 @@ async fn estimate_gas_custom_rpc_gas_cap_clamps_below_header_and_zero_disables_c
             );
         }
     }
-
-    Ok(())
-}
-
-/// `eth_maxPriorityFeePerGas` and `eth_gasPrice` must never collapse to zero on
-/// empty blocks, and must scale above the median tip when a block reaches capacity.
-#[tokio::test(flavor = "multi_thread")]
-async fn gas_price_oracle_returns_floor_on_empty_blocks_and_scales_at_capacity() -> eyre::Result<()>
-{
-    use alloy_consensus::TxEip1559;
-    use morph_chainspec::{MORPH_BASE_FEE, MORPH_DEFAULT_PRIORITY_FEE};
-
-    reth_tracing::init_test_tracing();
-
-    // 1. Genesis and consecutive empty blocks must return MORPH_DEFAULT_PRIORITY_FEE,
-    //    not 0x0 (which upstream `GasPriceOracle::suggest_tip_cap` produced).
-    let (mut nodes, _wallet) = TestNodeBuilder::new().build().await?;
-    let mut node = nodes.pop().unwrap();
-    let client = node
-        .rpc_client()
-        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
-
-    let expected_tip = U256::from(MORPH_DEFAULT_PRIORITY_FEE);
-    let expected_gas_price = U256::from(MORPH_BASE_FEE + MORPH_DEFAULT_PRIORITY_FEE);
-
-    // Block 0 (genesis)
-    let genesis_tip: U256 = client
-        .request("eth_maxPriorityFeePerGas", jsonrpsee::rpc_params![])
-        .await?;
-    let genesis_gas_price: U256 = client
-        .request("eth_gasPrice", jsonrpsee::rpc_params![])
-        .await?;
-    assert_eq!(genesis_tip, expected_tip);
-    assert_eq!(genesis_gas_price, expected_gas_price);
-
-    // Advance 3 consecutive empty blocks.
-    for _ in 0..3 {
-        let payload = node.advance_block().await?;
-        assert!(payload.block().body().transactions.is_empty());
-    }
-
-    let empty_tip: U256 = client
-        .request("eth_maxPriorityFeePerGas", jsonrpsee::rpc_params![])
-        .await?;
-    let empty_gas_price: U256 = client
-        .request("eth_gasPrice", jsonrpsee::rpc_params![])
-        .await?;
-    assert_eq!(
-        empty_tip, expected_tip,
-        "empty blocks must keep MORPH_DEFAULT_PRIORITY_FEE floor"
-    );
-    assert_eq!(empty_gas_price, expected_gas_price);
-
-    // 2. When a block reaches capacity (`gas_used + max_tx_gas_used > gas_limit`),
-    //    `eth_maxPriorityFeePerGas` scales up to 110% of the block's median tip.
-    let (mut cap_nodes, cap_wallet) = TestNodeBuilder::new()
-        .with_gas_limit(30_000)
-        .build()
-        .await?;
-    let mut cap_node = cap_nodes.pop().unwrap();
-    let cap_client = cap_node
-        .rpc_client()
-        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
-
-    let high_tip = 10_000_000u128; // 0.01 Gwei > MORPH_DEFAULT_PRIORITY_FEE
-    let tx = TxEip1559 {
-        chain_id: cap_wallet.chain_id,
-        nonce: 0,
-        gas_limit: 21_000,
-        max_fee_per_gas: 20_000_000,
-        max_priority_fee_per_gas: high_tip,
-        to: TxKind::Call(Address::with_last_byte(0x42)),
-        value: U256::ZERO,
-        access_list: Default::default(),
-        input: Bytes::new(),
-    };
-    let sig = cap_wallet
-        .inner
-        .sign_hash_sync(&tx.signature_hash())
-        .map_err(|e| eyre::eyre!("{e}"))?;
-    let raw: Bytes = MorphTxEnvelope::Eip1559(tx.into_signed(sig))
-        .encoded_2718()
-        .into();
-
-    cap_node.rpc.inject_tx(raw).await?;
-    let payload = cap_node.advance_block().await?;
-    assert_eq!(payload.block().body().transactions.len(), 1);
-    assert_eq!(payload.block().header().gas_used(), 21_000);
-    assert!(
-        payload.block().header().gas_used() + 21_000 > payload.block().header().gas_limit(),
-        "test block must be at capacity"
-    );
-
-    let congested_tip: U256 = cap_client
-        .request("eth_maxPriorityFeePerGas", jsonrpsee::rpc_params![])
-        .await?;
-    let congested_gas_price: U256 = cap_client
-        .request("eth_gasPrice", jsonrpsee::rpc_params![])
-        .await?;
-    let expected_congested_tip = U256::from(high_tip + high_tip / 10);
-    assert_eq!(congested_tip, expected_congested_tip);
-    assert_eq!(
-        congested_gas_price,
-        expected_congested_tip + U256::from(MORPH_BASE_FEE)
-    );
-
-    // Next empty block immediately returns to the floor.
-    cap_node.advance_block().await?;
-    let recovered_tip: U256 = cap_client
-        .request("eth_maxPriorityFeePerGas", jsonrpsee::rpc_params![])
-        .await?;
-    assert_eq!(recovered_tip, expected_tip);
-
-    Ok(())
-}
-
-/// `eth_estimateGas` / `eth_call` with `maxPriorityFeePerGas: 0x0` and omitted
-/// `maxFeePerGas` must treat the call as zero-priced (matching `morph-geth`),
-/// rather than pricing it at `base_fee` and failing zero-balance senders with
-/// `insufficient funds for l1 fee`.
-#[tokio::test(flavor = "multi_thread")]
-async fn estimate_gas_allows_zero_priority_fee_without_max_fee_for_zero_balance_sender()
--> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-
-    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
-    let mut node = nodes.pop().unwrap();
-    advance_chain(1, &mut node, wallet_to_arc(wallet)).await?;
-
-    let client = node
-        .rpc_client()
-        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
-
-    let zero_balance_sender = Address::random();
-    let recipient = Address::random();
-
-    // 1. Omitted maxFeePerGas + maxPriorityFeePerGas = 0 -> succeeds for 0-balance sender.
-    let zero_tip_req = serde_json::json!({
-        "from": zero_balance_sender,
-        "to": recipient,
-        "maxPriorityFeePerGas": "0x0",
-    });
-    let gas: U256 = client
-        .request("eth_estimateGas", (zero_tip_req.clone(),))
-        .await?;
-    assert_eq!(gas, U256::from(21_000u64));
-
-    let call_res: Bytes = client.request("eth_call", (zero_tip_req, "latest")).await?;
-    assert!(call_res.is_empty());
-
-    // 2. Explicit non-zero maxFeePerGas + maxPriorityFeePerGas = 0 -> still checks balance/L1 fee.
-    let explicit_max_fee_req = serde_json::json!({
-        "from": zero_balance_sender,
-        "to": recipient,
-        "maxFeePerGas": "0x3b9aca00",
-        "maxPriorityFeePerGas": "0x0",
-    });
-    let err = client
-        .request::<Value, _>("eth_estimateGas", (explicit_max_fee_req,))
-        .await
-        .expect_err("explicit non-zero maxFeePerGas must still enforce L1 fee / balance check")
-        .to_string();
-    assert!(
-        err.contains("insufficient funds for l1 fee"),
-        "expected insufficient funds for l1 fee, got: {err}"
-    );
-
-    // 3. Unregistered feeTokenID with maxPriorityFeePerGas = 0 -> still rejected.
-    let bad_token_req = serde_json::json!({
-        "from": zero_balance_sender,
-        "to": recipient,
-        "feeTokenID": "0xffff",
-        "maxPriorityFeePerGas": "0x0",
-    });
-    let err = client
-        .request::<Value, _>("eth_estimateGas", (bad_token_req,))
-        .await
-        .expect_err("unregistered fee token must still be rejected")
-        .to_string();
-    assert!(
-        err.contains("Token with ID 65535 is not registered"),
-        "expected unregistered fee token error, got: {err}"
-    );
 
     Ok(())
 }

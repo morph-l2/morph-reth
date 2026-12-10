@@ -7,20 +7,22 @@
 
 use std::{sync::Arc, time::Duration};
 
-use alloy_consensus::{SignableTransaction, TxEip1559, constants::KECCAK_EMPTY};
+use alloy_consensus::{SignableTransaction, TxEip1559};
 use alloy_eips::{Encodable2718, NumHash, eip1898::BlockWithParent};
 use alloy_genesis::Genesis;
+use alloy_json_rpc::RpcSend;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
+use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_eth::{Block, EIP1186AccountProofResponse};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use jsonrpsee::{core::client::ClientT, http_client::HttpClient, rpc_params};
 use morph_chainspec::MorphChainSpec;
 use morph_node::{
     MorphAddOns, MorphNode,
     test_utils::{
-        MorphTestNode, MorphTxBuilder, make_deploy_tx, morph_payload_attributes, wallet_at_index,
+        MorphTestNode, MorphTxBuilder, TEST_TOKEN_ID, make_deploy_tx, morph_payload_attributes,
+        wallet_at_index,
     },
 };
 use morph_payload_types::ExecutableL2Data;
@@ -44,7 +46,6 @@ use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
 use reth_tasks::Runtime;
 use reth_transaction_pool::TransactionPool;
 use reth_trie::{AccountProof, EMPTY_ROOT_HASH};
-use serde::Serialize;
 
 const CHAIN_ID: u64 = 2910;
 const ACCOUNT0: Address = alloy_primitives::address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
@@ -221,13 +222,13 @@ async fn setup(opts: LaunchOpts) -> eyre::Result<ProofHistoryHarness> {
     })
 }
 
-fn rpc_client(node: &MorphTestNode) -> eyre::Result<HttpClient> {
+fn rpc_client(node: &MorphTestNode) -> eyre::Result<RpcClient> {
     node.rpc_client()
         .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))
 }
 
 async fn wait_for_proof_status(
-    client: &HttpClient,
+    client: &RpcClient,
     expected: impl Fn(&ProofsSyncStatus) -> bool,
     context: &str,
 ) -> eyre::Result<ProofsSyncStatus> {
@@ -235,7 +236,7 @@ async fn wait_for_proof_status(
     let mut last_status = None;
     while tokio::time::Instant::now() < deadline {
         if let Ok(status) = client
-            .request::<ProofsSyncStatus, _>("debug_proofsSyncStatus", rpc_params![])
+            .request_noparams::<ProofsSyncStatus>("debug_proofsSyncStatus")
             .await
         {
             if expected(&status) {
@@ -250,7 +251,7 @@ async fn wait_for_proof_status(
     ))
 }
 
-async fn wait_for_proof_tip(client: &HttpClient, expected: u64) -> eyre::Result<ProofsSyncStatus> {
+async fn wait_for_proof_tip(client: &RpcClient, expected: u64) -> eyre::Result<ProofsSyncStatus> {
     wait_for_proof_status(
         client,
         |status| status.latest == Some(expected),
@@ -260,7 +261,7 @@ async fn wait_for_proof_tip(client: &HttpClient, expected: u64) -> eyre::Result<
 }
 
 async fn wait_for_window(
-    client: &HttpClient,
+    client: &RpcClient,
     earliest: u64,
     latest: u64,
 ) -> eyre::Result<ProofsSyncStatus> {
@@ -296,84 +297,81 @@ async fn wait_for_proof_latest(
     ))
 }
 
-async fn get_block<B: Serialize>(client: &HttpClient, block: B) -> eyre::Result<Block> {
+async fn get_block<B: RpcSend>(client: &RpcClient, block: B) -> eyre::Result<Block> {
     client
-        .request("eth_getBlockByNumber", rpc_params![block, false])
+        .request("eth_getBlockByNumber", (block, false))
         .await
         .map_err(|error| eyre::eyre!("eth_getBlockByNumber failed: {error}"))
 }
 
-async fn get_proof<B: Serialize>(
-    client: &HttpClient,
+async fn get_proof<B: RpcSend>(
+    client: &RpcClient,
     address: Address,
     slots: Vec<B256>,
     block: B,
 ) -> eyre::Result<EIP1186AccountProofResponse> {
     client
-        .request("eth_getProof", rpc_params![address, slots, block])
+        .request("eth_getProof", (address, slots, block))
         .await
         .map_err(|error| eyre::eyre!("eth_getProof failed: {error}"))
 }
 
-async fn get_multi_proof<B: Serialize>(
-    client: &HttpClient,
+async fn get_multi_proof<B: RpcSend>(
+    client: &RpcClient,
     targets: Vec<(Address, Vec<B256>)>,
     block: B,
 ) -> eyre::Result<Vec<EIP1186AccountProofResponse>> {
     client
-        .request("eth_getMultiProof", rpc_params![targets, block])
+        .request("eth_getMultiProof", (targets, block))
         .await
         .map_err(|error| eyre::eyre!("eth_getMultiProof failed: {error}"))
 }
 
-async fn execution_witness<B: Serialize>(
-    client: &HttpClient,
+async fn execution_witness<B: RpcSend>(
+    client: &RpcClient,
     block: B,
 ) -> eyre::Result<ExecutionWitness> {
     client
-        .request("debug_executionWitness", rpc_params![block])
+        .request("debug_executionWitness", (block,))
         .await
         .map_err(|error| eyre::eyre!("debug_executionWitness failed: {error}"))
 }
 
-async fn execution_witness_with_mode<B: Serialize>(
-    client: &HttpClient,
+async fn execution_witness_with_mode<B: RpcSend>(
+    client: &RpcClient,
     block: B,
     mode: &str,
 ) -> eyre::Result<ExecutionWitness> {
     client
-        .request("debug_executionWitness", rpc_params![block, mode])
+        .request("debug_executionWitness", (block, mode))
         .await
         .map_err(|error| eyre::eyre!("debug_executionWitness({mode}) failed: {error}"))
 }
 
 async fn execution_witness_by_hash(
-    client: &HttpClient,
+    client: &RpcClient,
     hash: B256,
 ) -> eyre::Result<ExecutionWitness> {
     client
-        .request("debug_executionWitnessByBlockHash", rpc_params![hash])
+        .request("debug_executionWitnessByBlockHash", (hash,))
         .await
         .map_err(|error| eyre::eyre!("debug_executionWitnessByBlockHash failed: {error}"))
 }
 
 async fn execution_witness_by_hash_with_mode(
-    client: &HttpClient,
+    client: &RpcClient,
     hash: B256,
     mode: &str,
 ) -> eyre::Result<ExecutionWitness> {
     client
-        .request("debug_executionWitnessByBlockHash", rpc_params![hash, mode])
+        .request("debug_executionWitnessByBlockHash", (hash, mode))
         .await
         .map_err(|error| eyre::eyre!("debug_executionWitnessByBlockHash({mode}) failed: {error}"))
 }
 
-async fn execution_witness_error<B: Serialize>(
-    client: &HttpClient,
-    block: B,
-) -> eyre::Result<String> {
+async fn execution_witness_error<B: RpcSend>(client: &RpcClient, block: B) -> eyre::Result<String> {
     match client
-        .request::<ExecutionWitness, _>("debug_executionWitness", rpc_params![block])
+        .request::<_, ExecutionWitness>("debug_executionWitness", (block,))
         .await
     {
         Ok(witness) => Err(eyre::eyre!(
@@ -415,8 +413,8 @@ fn verify_against_state_root(
         })
 }
 
-async fn get_verified_proof<B: Serialize + Clone>(
-    client: &HttpClient,
+async fn get_verified_proof<B: RpcSend>(
+    client: &RpcClient,
     address: Address,
     slots: Vec<B256>,
     block: B,
@@ -427,15 +425,15 @@ async fn get_verified_proof<B: Serialize + Clone>(
     Ok(proof)
 }
 
-async fn proof_error<B: Serialize>(
-    client: &HttpClient,
+async fn proof_error<B: RpcSend>(
+    client: &RpcClient,
     address: Address,
     block: B,
 ) -> eyre::Result<String> {
     match client
-        .request::<EIP1186AccountProofResponse, _>(
+        .request::<_, EIP1186AccountProofResponse>(
             "eth_getProof",
-            rpc_params![address, Vec::<B256>::new(), block],
+            (address, Vec::<B256>::new(), block),
         )
         .await
     {
@@ -447,16 +445,13 @@ async fn proof_error<B: Serialize>(
     }
 }
 
-async fn multi_proof_error<B: Serialize>(
-    client: &HttpClient,
+async fn multi_proof_error<B: RpcSend>(
+    client: &RpcClient,
     targets: Vec<(Address, Vec<B256>)>,
     block: B,
 ) -> eyre::Result<String> {
     match client
-        .request::<Vec<EIP1186AccountProofResponse>, _>(
-            "eth_getMultiProof",
-            rpc_params![targets, block],
-        )
+        .request::<_, Vec<EIP1186AccountProofResponse>>("eth_getMultiProof", (targets, block))
         .await
     {
         Ok(proofs) => Err(eyre::eyre!(
@@ -474,11 +469,11 @@ fn assert_outside_window(error: &str, requested: u64) {
         "expected window error for block {requested}, got: {error}"
     );
     // The window conditions are client conditions, so they must not arrive as internal server
-    // errors. `MorphEthApiError::STATE_NOT_AVAILABLE_CODE`, kept as a literal here because the test
-    // asserts the wire contract rather than the constant.
+    // errors. They use the pruned-history code, kept as a literal here because the test asserts
+    // the wire contract rather than the constant.
     assert!(
-        error.contains("-32005"),
-        "expected error code -32005 for block {requested}, got: {error}"
+        error.contains("4444"),
+        "expected error code 4444 for block {requested}, got: {error}"
     );
 }
 
@@ -616,7 +611,7 @@ async fn proof_history_respects_debug_namespace_configuration() -> eyre::Result<
 
     for method in ["debug_proofsSyncStatus", "debug_executionWitness"] {
         let error = client
-            .request::<serde_json::Value, _>(method, rpc_params![])
+            .request_noparams::<serde_json::Value>(method)
             .await
             .expect_err("debug method must not be exposed when debug is disabled");
         assert!(
@@ -782,10 +777,8 @@ async fn proof_history_multi_proof_uses_one_historical_state() -> eyre::Result<(
 /// is `None` **and** `storage_root` is the empty root. A response that invented either field, or
 /// an implementation that returned an existing neighbour's leaf, would fail verification here.
 ///
-/// `KECCAK_EMPTY` / `EMPTY_ROOT_HASH` are asserted because they are the values the absent account
-/// *would* hash to, which is what keeps the response self-consistent: a verifier can recompute the
-/// leaf that must be missing. Zero hashes would carry no such meaning, and only signal absence
-/// out-of-band.
+/// `codeHash` and `storageHash` are zero, as for the default `eth_getProof`: the account has no leaf
+/// in the trie, which is what separates it from an existing account with empty code and storage.
 #[tokio::test(flavor = "multi_thread")]
 async fn proof_history_proves_absent_accounts() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -805,8 +798,8 @@ async fn proof_history_proves_absent_accounts() -> eyre::Result<()> {
     verify_against_state_root(&single, block_1.header.state_root)?;
     assert_eq!(single.nonce, 0);
     assert_eq!(single.balance, U256::ZERO);
-    assert_eq!(single.code_hash, KECCAK_EMPTY);
-    assert_eq!(single.storage_hash, EMPTY_ROOT_HASH);
+    assert_eq!(single.code_hash, B256::ZERO);
+    assert_eq!(single.storage_hash, B256::ZERO);
     // A slot on a missing account still gets an entry, proving zero rather than omitting it.
     assert_eq!(storage_entry(&single, absent_slot), U256::ZERO);
 
@@ -1198,9 +1191,9 @@ async fn proof_history_reorg_replaces_old_branch() -> eyre::Result<()> {
     );
 
     match auth
-        .request::<EIP1186AccountProofResponse, _>(
+        .request::<_, EIP1186AccountProofResponse>(
             "eth_getProof",
-            rpc_params![ACCOUNT1, Vec::<B256>::new(), block2a_hash],
+            (ACCOUNT1, Vec::<B256>::new(), block2a_hash),
         )
         .await
     {
@@ -1482,6 +1475,49 @@ async fn proof_history_execution_witness_is_bounded_by_the_proof_window() -> eyr
     assert!(
         future.contains("not found") || future.contains("outside the historical proof window"),
         "expected a not-found or window error for a future block, got: {future}"
+    );
+
+    Ok(())
+}
+
+/// A token-fee MorphTx prices its fee from the fee token's `L2TokenRegistry` entry, which the
+/// handler reads outside the EVM. The witness must still carry the registry account and the
+/// slots read from it, or a stateless re-execution of the block cannot charge the fee.
+#[tokio::test(flavor = "multi_thread")]
+async fn execution_witness_covers_the_token_registry_of_a_token_fee_morph_tx() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut env = setup(LaunchOpts::default()).await?;
+    let client = rpc_client(&env.node)?;
+
+    let nonce = sender_nonce(&env.node)?;
+    let raw_tx = MorphTxBuilder::new(CHAIN_ID, signer(0), nonce)
+        .with_v0_token_fee(TEST_TOKEN_ID)
+        .build_signed()?;
+    let block_hash = include_tx(&mut env.node, raw_tx).await?;
+    wait_for_proof_tip(&client, 1).await?;
+
+    let witness = execution_witness_by_hash(&client, block_hash).await?;
+
+    let registry = alloy_primitives::address!("5300000000000000000000000000000000000021");
+    assert!(
+        witness
+            .keys
+            .contains(&Bytes::copy_from_slice(registry.as_slice())),
+        "witness must carry the token registry account"
+    );
+
+    // `tokenRegistry[TEST_TOKEN_ID]` starts at keccak256(token_id ‖ 151) and holds the token
+    // address; the handler reads it first.
+    let mut preimage = [0u8; 64];
+    preimage[30..32].copy_from_slice(&TEST_TOKEN_ID.to_be_bytes());
+    preimage[32..].copy_from_slice(&U256::from(151).to_be_bytes::<32>());
+    let token_info_slot = alloy_primitives::keccak256(preimage);
+    assert!(
+        witness
+            .keys
+            .contains(&Bytes::copy_from_slice(token_info_slot.as_slice())),
+        "witness must carry the registry slots the fee was priced from"
     );
 
     Ok(())

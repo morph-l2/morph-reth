@@ -13,6 +13,7 @@ use morph_node::test_utils::{
     L1MessageBuilder, TestNodeBuilder, advance_chain, make_eip4844_tx, make_transfer_tx,
 };
 use morph_primitives::MorphTxEnvelope;
+use reth_e2e_test_utils::wallet::Wallet;
 use reth_payload_primitives::BuiltPayload;
 
 use super::helpers::wallet_to_arc;
@@ -270,11 +271,79 @@ async fn tx_gas_limit_exceeds_block_limit_rejected() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Signs an EIP-1559 call to an account without code.
+fn signed_call(wallet: &Wallet, gas_limit: u64, input: Bytes) -> eyre::Result<Bytes> {
+    use alloy_consensus::{SignableTransaction, TxEip1559};
+    use alloy_signer::SignerSync;
+
+    let tx = TxEip1559 {
+        chain_id: wallet.chain_id,
+        nonce: 0,
+        gas_limit,
+        max_fee_per_gas: 20_000_000_000u128,
+        max_priority_fee_per_gas: 20_000_000_000u128,
+        to: TxKind::Call(Address::with_last_byte(0x42)),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input,
+    };
+    let sig = wallet
+        .inner
+        .sign_hash_sync(&tx.signature_hash())
+        .map_err(|e| eyre::eyre!("{e}"))?;
+    Ok(MorphTxEnvelope::Eip1559(tx.into_signed(sig))
+        .encoded_2718()
+        .into())
+}
+
+/// A transaction above the EIP-7825 gas cap is admitted and mined.
+///
+/// Morph caps a transaction at the block gas limit only, while the upstream default for a recent
+/// spec is 2^24. Historical transactions exceed that, so losing the override would reject blocks
+/// as well as pool transactions.
+#[tokio::test(flavor = "multi_thread")]
+async fn tx_gas_limit_above_eip7825_cap_is_mined() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+
+    node.rpc
+        .inject_tx(signed_call(&wallet, (1 << 24) + 1, Bytes::new())?)
+        .await?;
+    let payload = node.advance_block().await?;
+
+    assert_eq!(payload.block().body().transactions.len(), 1);
+    Ok(())
+}
+
+/// A transaction with a gas limit below the EIP-7623 calldata floor is admitted and mined.
+///
+/// Morph does not adopt EIP-7623, so regular intrinsic gas is the only lower bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn tx_gas_limit_below_eip7623_floor_is_mined() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+
+    // 1000 non-zero bytes: intrinsic gas is 37_000, the EIP-7623 floor would be 61_000.
+    node.rpc
+        .inject_tx(signed_call(
+            &wallet,
+            40_000,
+            Bytes::from(vec![0xff; 1_000]),
+        )?)
+        .await?;
+    let payload = node.advance_block().await?;
+
+    assert_eq!(payload.block().body().transactions.len(), 1);
+    Ok(())
+}
+
 /// Helper to sign and 2718-encode a simple EIP-1559 transfer with custom fees.
 fn sign_eip1559_transfer(
     chain_id: u64,
     signer: &alloy_signer_local::PrivateKeySigner,
-    nonce: u64,
+    tx_seq: u64,
     max_fee_per_gas: u128,
     max_priority_fee_per_gas: u128,
 ) -> eyre::Result<Bytes> {
@@ -283,7 +352,7 @@ fn sign_eip1559_transfer(
 
     let tx = TxEip1559 {
         chain_id,
-        nonce,
+        nonce: tx_seq,
         gas_limit: 21_000,
         max_fee_per_gas,
         max_priority_fee_per_gas,
@@ -301,8 +370,6 @@ fn sign_eip1559_transfer(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tx_max_fee_below_morph_base_fee_rejected_by_default() -> eyre::Result<()> {
-    use jsonrpsee::core::client::ClientT;
-
     reth_tracing::init_test_tracing();
     let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
     let mut node = nodes.pop().unwrap();
@@ -403,6 +470,73 @@ async fn morph_tx_v1_zero_eth_balance_rejected() -> eyre::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn txpool_replacement_enforces_priority_fee_or_price_bump() -> eyre::Result<()> {
+    use alloy_consensus::{SignableTransaction, TxLegacy};
+    use alloy_signer::SignerSync;
+    use morph_node::test_utils::MorphTxBuilder;
+
+    reth_tracing::init_test_tracing();
+    let (mut nodes, wallet) = TestNodeBuilder::new().build().await?;
+    let mut node = nodes.pop().unwrap();
+
+    // 1. Seed nonce 0 with a Legacy tx at gasPrice = 10_000_000 wei.
+    let legacy_tx = TxLegacy {
+        chain_id: Some(wallet.chain_id),
+        nonce: 0,
+        gas_price: 10_000_000,
+        gas_limit: 21_000,
+        to: TxKind::Call(Address::with_last_byte(0x42)),
+        value: U256::from(100),
+        input: Bytes::new(),
+    };
+    let legacy_sig = wallet
+        .inner
+        .sign_hash_sync(&legacy_tx.signature_hash())
+        .map_err(|e| eyre::eyre!("{e}"))?;
+    let legacy_raw: Bytes = MorphTxEnvelope::Legacy(legacy_tx.into_signed(legacy_sig))
+        .encoded_2718()
+        .into();
+    node.rpc.inject_tx(legacy_raw).await?;
+
+    // Replacing Legacy(10M) with EIP-1559(maxFee = 12M, tip = 2M) must be rejected as underpriced
+    // because `priority_fee_or_price()` (2M) < 1.1 * 10M (11M).
+    let low_tip_1559 =
+        sign_eip1559_transfer(wallet.chain_id, &wallet.inner, 0, 12_000_000, 2_000_000)?;
+    let err = node
+        .rpc
+        .inject_tx(low_tip_1559)
+        .await
+        .expect_err("Legacy -> EIP-1559 without >=10% priority fee bump must be rejected");
+    assert!(
+        err.to_string().to_lowercase().contains("underpriced"),
+        "expected replacement transaction underpriced error, got: {err}"
+    );
+
+    // Replacing Legacy(10M) with EIP-1559(maxFee = 12M, tip = 11M) succeeds.
+    let bumped_1559 =
+        sign_eip1559_transfer(wallet.chain_id, &wallet.inner, 0, 12_000_000, 11_000_000)?;
+    node.rpc.inject_tx(bumped_1559).await?;
+
+    // Replacing EIP-1559(maxFee = 12M, tip = 11M) with MorphTx(maxFee = 20M, tip = 0) is rejected.
+    let zero_tip_morph = MorphTxBuilder::new(wallet.chain_id, wallet.inner.clone(), 0)
+        .with_v1_eth_fee()
+        .with_fees(20_000_000, 0)
+        .build_signed()?;
+    let err = node
+        .rpc
+        .inject_tx(zero_tip_morph)
+        .await
+        .expect_err("positive-tip EIP-1559 -> zero-tip MorphTx must be rejected");
+    assert!(
+        err.to_string().to_lowercase().contains("underpriced"),
+        "expected replacement transaction underpriced error, got: {err}"
+    );
+
+    let payload = node.advance_block().await?;
+    assert_eq!(payload.block().body().transactions.len(), 1);
+    Ok(())
+}
 /// M-H02: A post-Viridian calldata-heavy transaction whose gas limit covers Morph's
 /// standard intrinsic gas (EIP-7623 disabled) but is below the EIP-7623 floor gas
 /// must be accepted by the node's txpool and mined into a block.
@@ -444,7 +578,6 @@ async fn calldata_heavy_tx_below_eip7623_floor_accepted_and_mined() -> eyre::Res
     );
     Ok(())
 }
-
 /// M-M08: When the initial canonical block gas limit exceeds upstream `PoolConfig::default()`'s
 /// hardcoded 30M (e.g. 60M), both the validator and `AllTransactions` (`pool_config.gas_limit`)
 /// must initialize to 60M so a 45M-gas transaction is admitted and mined before the first new
