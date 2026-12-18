@@ -496,15 +496,19 @@ where
             return TransactionValidationOutcome::Invalid(transaction, err);
         }
 
-        // Token-fee MorphTx reports only its ETH value through cost(), so reth's
-        // cost() - value() fee-cap check sees zero. Preserve the configured local
-        // fee cap using the gas budget, independently of the pool's ETH budget.
-        if is_morph_tx
-            && self
-                .inner
-                .local_transactions_config()
-                .is_local(origin, transaction.sender_ref())
+        if let Err(err) = self.inner.validate_stateless(origin, &transaction) {
+            return TransactionValidationOutcome::Invalid(transaction, err);
+        }
+
+        // Reth applies rpc.txfeecap by submission origin, independently of local pool
+        // exemptions. Its cost() - value() check covers ETH fees but sees zero for
+        // token fees, so only those need a separate gas budget check.
+        if origin.is_local()
             && let Some(tx_fee_cap_wei) = self.inner.tx_fee_cap().filter(|cap| *cap != 0)
+            && transaction
+                .consensus_ref()
+                .fee_token_id()
+                .is_some_and(|id| id > 0)
         {
             let max_tx_fee_wei = U256::from(transaction.gas_limit())
                 .saturating_mul(U256::from(transaction.max_fee_per_gas()));
@@ -517,10 +521,6 @@ where
                     },
                 );
             }
-        }
-
-        if let Err(err) = self.inner.validate_stateless(origin, &transaction) {
-            return TransactionValidationOutcome::Invalid(transaction, err);
         }
 
         // Run MorphTx-specific structural checks (`TxMorph::validate`) AFTER
@@ -869,7 +869,10 @@ mod tests {
     const FEE_TOKEN: Address = address!("5300000000000000000000000000000000000042");
     const SIGNER: Address = address!("0000000000000000000000000000000000000001");
 
-    fn new_mock_provider() -> MockEthProvider<MorphPrimitives, MorphChainSpec> {
+    type TestClient = MockEthProvider<MorphPrimitives, MorphChainSpec>;
+    type TestValidator = MorphTransactionValidator<TestClient, MorphPooledTransaction>;
+
+    fn new_mock_provider() -> TestClient {
         MockEthProvider::<MorphPrimitives, _>::new()
             .with_chain_spec((**MORPH_MAINNET).clone())
             .with_genesis_block()
@@ -900,6 +903,21 @@ mod tests {
         ]
     }
 
+    fn call_mode_client(eth_balance: U256) -> TestClient {
+        let client = new_mock_provider();
+        for (addr, acc) in call_mode_token_accounts(
+            1,
+            FEE_TOKEN,
+            SIGNER,
+            U256::from(10u128.pow(18)),
+            BALANCE_OF_RUNTIME,
+        ) {
+            client.add_account(addr, acc);
+        }
+        client.add_account(SIGNER, ExtendedAccount::new(0, eth_balance));
+        client
+    }
+
     fn head_at(number: u64, timestamp: u64, gas_limit: u64) -> MorphHeader {
         MorphHeader {
             inner: alloy_consensus::Header {
@@ -914,14 +932,24 @@ mod tests {
     }
 
     fn validator_at_head(
-        client: MockEthProvider<MorphPrimitives, MorphChainSpec>,
+        client: TestClient,
         header: MorphHeader,
         tx_fee_cap: u128,
-    ) -> MorphTransactionValidator<
-        MockEthProvider<MorphPrimitives, MorphChainSpec>,
-        MorphPooledTransaction,
-        MorphEvmConfig,
-    > {
+    ) -> TestValidator {
+        validator_with_locals(
+            client,
+            header,
+            tx_fee_cap,
+            LocalTransactionConfig::default(),
+        )
+    }
+
+    fn validator_with_locals(
+        client: TestClient,
+        header: MorphHeader,
+        tx_fee_cap: u128,
+        locals: LocalTransactionConfig,
+    ) -> TestValidator {
         let hash = header.hash_slow();
         let block = morph_primitives::Block::new(header, Default::default());
         client.add_block(hash, block);
@@ -930,11 +958,26 @@ mod tests {
             .disable_balance_check()
             .with_custom_tx_type(morph_primitives::MORPH_TX_TYPE_ID)
             .set_tx_fee_cap(tx_fee_cap)
-            .with_local_transactions_config(LocalTransactionConfig::default())
+            .with_local_transactions_config(locals)
             .no_shanghai()
             .no_cancun()
             .build::<MorphPooledTransaction, _>(InMemoryBlobStore::default());
         MorphTransactionValidator::new(eth_validator)
+    }
+
+    fn pooled_eip1559(gas_limit: u64, max_fee_per_gas: u128) -> MorphPooledTransaction {
+        let tx = TxEip1559 {
+            chain_id: MORPH_MAINNET.chain().id(),
+            gas_limit,
+            max_fee_per_gas,
+            max_priority_fee_per_gas: max_fee_per_gas,
+            to: TxKind::Call(Address::with_last_byte(2)),
+            ..Default::default()
+        };
+        MorphPooledTransaction::from_pooled(Recovered::new_unchecked(
+            MorphTxEnvelope::Eip1559(Signed::new_unhashed(tx, Signature::test_signature())),
+            SIGNER,
+        ))
     }
 
     fn pooled_morph_tx(
@@ -1114,17 +1157,7 @@ mod tests {
 
     #[test]
     fn local_token_fee_morph_tx_still_enforces_tx_fee_cap() {
-        let client = new_mock_provider();
-        for (addr, acc) in call_mode_token_accounts(
-            1,
-            FEE_TOKEN,
-            SIGNER,
-            U256::from(10u128.pow(18)),
-            BALANCE_OF_RUNTIME,
-        ) {
-            client.add_account(addr, acc);
-        }
-        client.add_account(SIGNER, ExtendedAccount::new(0, U256::ZERO));
+        let client = call_mode_client(U256::ZERO);
 
         // Cap at 1_000_000 wei; tx budget is 21_000 * 100 = 2_100_000 wei > cap.
         let validator = validator_at_head(client, head_at(1, 2_000_000_000, 30_000_000), 1_000_000);
@@ -1137,6 +1170,70 @@ mod tests {
                 InvalidPoolTransactionError::ExceedsFeeCap { .. }
             )
         ));
+    }
+
+    #[test]
+    fn rpc_fee_cap_follows_origin_for_all_fee_assets() {
+        for locals in [
+            LocalTransactionConfig::default(),
+            LocalTransactionConfig {
+                no_exemptions: true,
+                ..Default::default()
+            },
+            LocalTransactionConfig {
+                local_addresses: [SIGNER].into_iter().collect(),
+                ..Default::default()
+            },
+        ] {
+            let validator = validator_with_locals(
+                call_mode_client(U256::from(10u128.pow(18))),
+                head_at(1, 2_000_000_000, 30_000_000),
+                1_000_000,
+                locals,
+            );
+            for origin in [
+                TransactionOrigin::Local,
+                TransactionOrigin::External,
+                TransactionOrigin::Private,
+            ] {
+                for tx in [
+                    pooled_eip1559(21_000, 100),
+                    pooled_morph_tx(2, 0, 21_000, 100, U256::ZERO, U256::ZERO),
+                    pooled_morph_tx(2, 1, 21_000, 100, U256::ZERO, U256::ZERO),
+                ] {
+                    let outcome = validator.validate_one(origin, tx);
+                    if origin.is_local() {
+                        assert!(
+                            matches!(
+                                outcome.as_invalid(),
+                                Some(InvalidPoolTransactionError::ExceedsFeeCap {
+                                    max_tx_fee_wei: 2_100_000,
+                                    tx_fee_cap_wei: 1_000_000,
+                                })
+                            ),
+                            "{outcome:?}"
+                        );
+                    } else {
+                        assert!(outcome.is_valid(), "{origin:?}: {outcome:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn token_fee_cap_accepts_disabled_or_exact_cap_and_excludes_value() {
+        for cap in [0, 2_100_000] {
+            let value = U256::from(7);
+            let validator = validator_at_head(
+                call_mode_client(value),
+                head_at(1, 2_000_000_000, 30_000_000),
+                cap,
+            );
+            let tx = pooled_morph_tx(2, 1, 21_000, 100, U256::ZERO, value);
+            let outcome = validator.validate_one(TransactionOrigin::Local, tx);
+            assert!(outcome.is_valid(), "cap={cap}, {outcome:?}");
+        }
     }
 
     #[test]
