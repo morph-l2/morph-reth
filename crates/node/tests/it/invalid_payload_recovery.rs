@@ -2,7 +2,6 @@
 
 use alloy_consensus::{BlockHeader, Sealable, transaction::TxHashRef};
 use alloy_primitives::B256;
-use jsonrpsee::core::client::ClientT;
 use morph_node::test_utils::{TestNodeBuilder, make_transfer_tx};
 use morph_payload_types::{AssembleL2BlockParams, AssembleL2BlockV2Params, GenericResponse};
 use morph_primitives::MorphHeader;
@@ -66,7 +65,7 @@ async fn invalid_receipts_root_preserves_canonical_state_then_recovers() -> eyre
 
     let client = node.auth_server_handle().http_client();
     let import_error = client
-        .request::<MorphHeader, _>("engine_newL2BlockV2", (invalid_data,))
+        .request::<_, MorphHeader>("engine_newL2BlockV2", (invalid_data,))
         .await
         .expect_err("newL2BlockV2 must reject the invalid execution result")
         .to_string();
@@ -322,7 +321,7 @@ async fn tampered_next_l1_msg_index_rejected_when_block_already_seen() -> eyre::
     );
 
     let err_v1 = client
-        .request::<(), _>("engine_newL2Block", (tampered.clone(),))
+        .request::<_, ()>("engine_newL2Block", (tampered.clone(),))
         .await
         .expect_err("engine_newL2Block must reject tampered next_l1_message_index")
         .to_string();
@@ -414,14 +413,13 @@ async fn safe_mode_still_rejects_structural_consensus_violations() -> eyre::Resu
 /// once the parent connects (`try_connect_buffered_blocks`). The `Safe` validation
 /// mode must survive buffering (and not be clobbered by `validate_block`), otherwise
 /// valid L1-derived blocks with future timestamps, >1/1024 gas-limit jumps, high base
-/// fees, or oversized DA payloads would be rejected.
+/// fees, or oversized DA payloads would be rejected and poison `invalid_headers`.
 #[tokio::test(flavor = "multi_thread")]
 async fn buffered_safe_payload_preserves_validation_mode_when_parent_connects() -> eyre::Result<()>
 {
     reth_tracing::init_test_tracing();
     use alloy_primitives::Address;
     use alloy_rpc_types_engine::ForkchoiceState;
-    use jsonrpsee::core::client::ClientT;
     use morph_node::test_utils::MorphTxBuilder;
     use morph_payload_types::{MorphPayloadTypes, SafeL2Data};
     use morph_primitives::MorphHeader;
@@ -524,7 +522,7 @@ async fn buffered_safe_payload_preserves_validation_mode_when_parent_connects() 
     );
 
     // 3. Forkchoice update to Block 2 must succeed (`Valid`), proving buffered Block 2
-    //    kept its `Safe` exemptions during `validate_block`.
+    //    kept its `Safe` exemptions during `validate_block` and did not poison `invalid_headers`.
     let fcu = follower_engine
         .fork_choice_updated(
             ForkchoiceState {
@@ -537,7 +535,7 @@ async fn buffered_safe_payload_preserves_validation_mode_when_parent_connects() 
         .await?;
     assert!(
         fcu.is_valid(),
-        "FCU to connected Safe block 2 must be Valid: {fcu:?}"
+        "FCU to connected Safe block 2 must be Valid (not LinksToRejectedPayload): {fcu:?}"
     );
     assert_eq!(canonical_snapshot(&follower)?.hash, b2_hash);
 

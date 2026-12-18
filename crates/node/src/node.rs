@@ -103,7 +103,7 @@ impl NodeTypes for MorphNode {
 impl<N> Node<N> for MorphNode
 where
     N: FullNodeTypes<Types = Self>,
-    N::Provider: CanonChainTracker<Header = MorphHeader> + DatabaseProviderFactory,
+    N::Provider: CanonChainTracker + DatabaseProviderFactory,
     <N::Provider as DatabaseProviderFactory>::ProviderRW:
         BlockWriter<Block = Block, Receipt = MorphReceipt> + DBProvider,
 {
@@ -138,7 +138,7 @@ where
 impl<N> DebugNode<N> for MorphNode
 where
     N: FullNodeComponents<Types = Self>,
-    N::Provider: CanonChainTracker<Header = MorphHeader> + DatabaseProviderFactory,
+    N::Provider: CanonChainTracker + DatabaseProviderFactory,
     <N::Provider as DatabaseProviderFactory>::ProviderRW:
         BlockWriter<Block = Block, Receipt = MorphReceipt> + DBProvider,
 {

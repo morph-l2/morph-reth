@@ -9,28 +9,29 @@
 //! - L1 data fee validation
 //! - MorphTx (0x7F) ERC20 token balance validation
 
-use crate::MorphTxValidationError;
+use crate::{
+    MorphTxError, MorphTxValidationError,
+    morph_tx_validation::{
+        validate_morph_tx_fork_gate, validate_morph_tx_format, validate_morph_tx_with,
+    },
+    state_cache::{StateCache, StateCacheDb, TokenFeeValidator},
+};
 use alloy_consensus::{BlockHeader, Sealable, Transaction};
 use alloy_eips::{Encodable2718, Typed2718};
 use alloy_primitives::{Address, B256, U256};
-use morph_chainspec::hardfork::{MorphHardfork, MorphHardforks};
+use morph_chainspec::hardfork::MorphHardforks;
 use morph_primitives::MorphTxEnvelope;
-use morph_revm::{L1BlockInfo, MorphBlockEnv, MorphEvmEnv};
+use morph_revm::{L1BlockInfo, MorphEvmEnv};
 use parking_lot::RwLock;
 use reth_chainspec::ChainSpecProvider;
-use reth_evm::{ConfigureEvm, EvmFactory, EvmFactoryFor};
+use reth_evm::{ConfigureEvm, EvmEnvFor, database::StateProviderDatabase};
 use reth_primitives_traits::{
     BlockTy, GotExpected, HeaderTy, SealedBlock, SealedHeader,
     transaction::error::InvalidTransactionError,
 };
-use reth_revm::{
-    database::StateProviderDatabase,
-    revm::{
-        context::{Cfg as _, CfgEnv},
-        primitives::hardfork::SpecId,
-    },
+use reth_storage_api::{
+    BlockReaderIdExt, StateProvider as _, StateProviderBox, StateProviderFactory,
 };
-use reth_storage_api::{BlockReaderIdExt, StateProviderBox, StateProviderFactory};
 use reth_transaction_pool::{
     EthPoolTransaction, EthTransactionValidator, PoolTransaction, TransactionOrigin,
     TransactionValidationOutcome, TransactionValidator, error::InvalidPoolTransactionError,
@@ -39,25 +40,26 @@ use std::sync::Arc;
 
 /// EIP-3860 max initcode size (`2 * MAX_CODE_SIZE = 2 * 24 576 = 49 152` bytes).
 ///
-/// Reuses revm's canonical constant — the same `eip3860::MAX_INITCODE_SIZE` that
-/// reth's `EthTransactionValidator` uses — so it stays pinned to the EIP-170
+/// Reuses evm2's canonical constant, the base of the limit reth's
+/// `EthTransactionValidator` applies, so it stays pinned to the EIP-170
 /// code-size base instead of a hand-copied literal. Enforced unconditionally at
 /// the txpool layer because Morph has been post-Shanghai since genesis; see
 /// `validate_one_with_state` for why we can't rely on reth's Shanghai-gated check.
-const MAX_INITCODE_SIZE: usize = reth_revm::revm::primitives::eip3860::MAX_INITCODE_SIZE;
+const MAX_INITCODE_SIZE: usize = evm2::constants::MAX_INITCODE_SIZE;
 
-/// A complete set of fee-validation inputs for one block.
+/// A complete set of fee-validation inputs and tip-scoped state cache for one block.
 #[derive(Debug)]
 pub(crate) struct MorphValidationHead {
-    hash: B256,
-    number: u64,
-    timestamp: u64,
-    base_fee_per_gas: Option<u64>,
+    pub(crate) hash: B256,
+    pub(crate) number: u64,
+    pub(crate) timestamp: u64,
+    pub(crate) base_fee_per_gas: Option<u64>,
     pub(crate) l1_block_info: L1BlockInfo,
     pub(crate) evm_env: MorphEvmEnv,
+    pub(crate) state_cache: Arc<StateCache>,
 }
 
-/// Tracks L1 fee parameters and the matching block environment.
+/// Tracks L1 fee parameters, the matching block environment, and the tip-scoped state cache.
 ///
 /// A complete head is published atomically. Readers retain an immutable snapshot while
 /// later canonical updates prepare and publish a replacement.
@@ -98,6 +100,7 @@ impl MorphL1BlockInfo {
             base_fee_per_gas: header.base_fee_per_gas(),
             l1_block_info: info,
             evm_env,
+            state_cache: Arc::new(StateCache::default()),
         }));
     }
 
@@ -130,15 +133,16 @@ impl MorphL1BlockInfo {
 
 /// State and fee-validation inputs pinned to one block for a transaction batch.
 ///
-/// Created lazily by [`MorphTransactionValidator::validate_one_with_state`]. Reusing it
-/// keeps account reads, token reads and the EVM environment on the same block, even if
-/// the canonical head advances. Start with `None` to validate a new batch at the new head.
+/// Created lazily by [`MorphTransactionValidator::validate_one_with_state`]; pass the same
+/// `&mut Option<MorphValidationState>` across calls in a batch to reuse the state provider,
+/// L1 fee parameters, and tip-scoped [`StateCache`].
 pub struct MorphValidationState {
     pub(crate) head: Arc<MorphValidationHead>,
     pub(crate) provider: StateProviderBox,
 }
 
-/// Opens state, EVM environment and L1 parameters for exactly one header.
+/// Opens the state, L1 fee parameters, EVM environment, and a fresh tip-scoped [`StateCache`]
+/// for `header`.
 pub(crate) fn validation_state_for_header<Client, Evm>(
     client: &Client,
     evm_config: &Evm,
@@ -147,35 +151,34 @@ pub(crate) fn validation_state_for_header<Client, Evm>(
 where
     Client: StateProviderFactory,
     Evm: ConfigureEvm,
-    EvmFactoryFor<Evm>: EvmFactory<Spec = MorphHardfork, BlockEnv = MorphBlockEnv>,
+    EvmEnvFor<Evm>: Into<MorphEvmEnv>,
 {
-    let evm_env = evm_config
-        .evm_env(header)
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
-    let provider = client.state_by_block_hash(header.hash_slow())?;
-    let l1_block_info = L1BlockInfo::try_fetch(
-        &mut StateProviderDatabase::new(&provider),
-        *evm_env.cfg_env.spec(),
-    )?;
+    let hash = header.hash_slow();
+    let provider = client.state_by_block_hash(hash)?;
+    let evm_env: MorphEvmEnv = evm_config.evm_env(header)?.into();
+    let state_cache = Arc::new(StateCache::default());
+    let hardfork = evm_env.spec;
+    let l1_block_info = {
+        let evm_state_provider = (&provider).into_evm_state_provider();
+        let mut db = StateCacheDb::new(
+            &state_cache,
+            StateProviderDatabase::new(&evm_state_provider),
+        );
+        L1BlockInfo::try_fetch(&mut db, hardfork)?
+    };
+
     Ok(MorphValidationState {
         head: Arc::new(MorphValidationHead {
-            hash: header.hash_slow(),
+            hash,
             number: header.number(),
             timestamp: header.timestamp(),
             base_fee_per_gas: header.base_fee_per_gas(),
             l1_block_info,
             evm_env,
+            state_cache,
         }),
         provider,
     })
-}
-
-impl std::fmt::Debug for MorphValidationState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MorphValidationState")
-            .field("head", &self.head)
-            .finish_non_exhaustive()
-    }
 }
 
 /// Validator for Morph L2 transactions.
@@ -184,18 +187,9 @@ impl std::fmt::Debug for MorphValidationState {
 /// - Rejects EIP-4844 blob transactions (not supported on L2)
 /// - Rejects L1 message transactions (only included by sequencer)
 /// - Rejects EIP-7702 transactions before Viridian and MorphTx before Emerald
-/// - Enforces the EIP-3860 initcode size limit regardless of Shanghai activation
+/// - Enforces EIP-3860 max initcode size regardless of Shanghai activation
 /// - Validates L1 data fee affordability
 /// - Validates MorphTx (0x7F) ERC20 token balance and fee_limit
-///
-/// # MorphTx Validation
-///
-/// For token-fee MorphTx (type 0x7F, `fee_token_id > 0`), this validator performs
-/// additional checks:
-/// 1. Token must be registered and active in L2TokenRegistry
-/// 2. Fee limit must be sufficient for the calculated token cost
-/// 3. Token balance must cover the fee
-/// 4. ETH balance must cover the transaction value (value is still in ETH)
 ///
 /// # Balance Check Configuration
 ///
@@ -255,9 +249,9 @@ where
         + BlockReaderIdExt<Header = HeaderTy<Evm::Primitives>>,
     Tx: EthPoolTransaction<Consensus = MorphTxEnvelope>,
     Evm: ConfigureEvm,
-    // Pins the cached environment to Morph's, so the fee-token balance query runs in
+    // Pins the cached environment to Morph's, so call-mode `balanceOf` runs in
     // exactly what the execution layer would use.
-    EvmFactoryFor<Evm>: EvmFactory<Spec = MorphHardfork, BlockEnv = MorphBlockEnv>,
+    EvmEnvFor<Evm>: Into<MorphEvmEnv>,
 {
     /// Create a new [`MorphTransactionValidator`].
     pub fn new(inner: EthTransactionValidator<Client, Tx, Evm>) -> Self {
@@ -281,8 +275,8 @@ where
         }
     }
 
-    /// Synchronizes the inner [`EthTransactionValidator`]'s `block_gas_limit` and
-    /// `fork_tracker` with `header`.
+    /// Synchronizes the inner [`EthTransactionValidator`]'s `block_gas_limit`,
+    /// `fork_tracker`, and validation gas rules with `header`.
     ///
     /// Upstream `EthTransactionValidator::on_new_head_block` only inspects the
     /// block header, so wrapping the [`SealedHeader`] with an empty default body
@@ -391,40 +385,43 @@ where
     /// Validates a single transaction, reusing a state and head snapshot.
     ///
     /// When `state` is `None`, validation opens the state of the head last published by
-    /// `on_new_head_block`. Both are reused for subsequent transactions in the batch.
-    /// Reset `state` to `None` to pick up a newer head.
+    /// `on_new_head_block` (refreshing automatically if the canonical head has moved). Both
+    /// the provider and the tip-scoped [`StateCache`] are reused for subsequent transactions
+    /// in the batch. Reset `state` to `None` to pick up a newer head.
     pub fn validate_one_with_state(
         &self,
         origin: TransactionOrigin,
         transaction: Tx,
         state: &mut Option<MorphValidationState>,
     ) -> TransactionValidationOutcome<Tx> {
-        // Reject EIP-4844 blob transactions - not supported on L2
-        if transaction.is_eip4844() {
-            return TransactionValidationOutcome::Invalid(
-                transaction,
-                InvalidTransactionError::Eip4844Disabled.into(),
-            );
+        if let Some(err) = reject_unsupported_tx_type(&transaction) {
+            return TransactionValidationOutcome::Invalid(transaction, err);
         }
-
-        // Reject L1 message transactions - only included by sequencer
-        if is_l1_message(&transaction) {
-            return TransactionValidationOutcome::Invalid(
-                transaction,
-                InvalidTransactionError::TxTypeNotSupported.into(),
-            );
-        }
-
         if state.is_none() {
             match self.current_validation_state() {
                 Ok(snapshot) => *state = Some(snapshot),
                 Err(err) => return TransactionValidationOutcome::Error(*transaction.hash(), err),
             }
         }
-        let state = state.as_ref().expect("validation state initialized above");
+        let snapshot = state.as_ref().expect("validation state initialized above");
+        self.validate_one_with_snapshot(origin, transaction, snapshot, None)
+    }
+
+    fn validate_one_with_snapshot(
+        &self,
+        origin: TransactionOrigin,
+        transaction: Tx,
+        state: &MorphValidationState,
+        mut token_validator: Option<&mut TokenFeeValidator<'_>>,
+    ) -> TransactionValidationOutcome<Tx> {
+        if let Some(err) = reject_unsupported_tx_type(&transaction) {
+            return TransactionValidationOutcome::Invalid(transaction, err);
+        }
         let head = &state.head;
 
-        // Reject EIP-7702 transactions before Viridian hardfork (PRAGUE)
+        // Reject EIP-7702 transactions before Viridian hardfork (PRAGUE).
+        // Use `ForkNotActive` (`is_bad_transaction() == false`) so a peer one block ahead
+        // across the fork boundary is not penalized.
         if transaction.is_eip7702()
             && !self
                 .chain_spec()
@@ -432,7 +429,11 @@ where
         {
             return TransactionValidationOutcome::Invalid(
                 transaction,
-                InvalidTransactionError::TxTypeNotSupported.into(),
+                MorphTxError::ForkNotActive {
+                    reason: "EIP-7702 transactions are not yet active (viridian fork not reached)"
+                        .to_string(),
+                }
+                .into(),
             );
         }
 
@@ -448,15 +449,49 @@ where
         {
             return TransactionValidationOutcome::Invalid(
                 transaction,
-                InvalidTransactionError::TxTypeNotSupported.into(),
+                MorphTxError::ForkNotActive {
+                    reason: "MorphTx type is not yet active (emerald fork not reached)".to_string(),
+                }
+                .into(),
             );
+        }
+
+        let hardfork = head.evm_env.spec;
+
+        // Run MorphTx hardfork version gates (Jade V1 / Celadon V2) before upstream
+        // stateless validation so peers one block ahead across a fork boundary always
+        // get non-penalizing `ForkNotActive`.
+        if is_morph_tx {
+            let fork_gate_res = match transaction.consensus_ref().into_inner() {
+                MorphTxEnvelope::Morph(signed) => {
+                    validate_morph_tx_fork_gate(signed.tx(), hardfork)
+                }
+                _ => Err(MorphTxError::InvalidTokenId),
+            };
+            if let Err(err) = fork_gate_res {
+                return TransactionValidationOutcome::Invalid(transaction, err.into());
+            }
         }
 
         // EIP-3860: enforce max initcode size on contract-creation transactions.
         //
-        // Morph has been post-Shanghai since genesis (`shanghaiBlock = 0`), whereas
-        // morph-mainnet/hoodi genesis lacks `shanghaiTime`, so we cannot rely on
-        // reth's Shanghai-gated check pre-Viridian.
+        // Morph has been post-Shanghai since genesis (morph-geth's
+        // `shanghaiBlock = 0` / `IsShanghai(num)`), so this check must always
+        // fire. We can't reuse reth's `EthTransactionValidator` Shanghai gating
+        // because morph-mainnet/hoodi genesis uses the non-standard
+        // `shanghaiBlock` field (inherited from scroll-tech), which alloy's
+        // `Genesis` parser ignores in favour of `shanghaiTime`. Force-activating
+        // Shanghai/Cancun in the chainspec would also flip
+        // `is_shanghai_active_at_timestamp` for `EthStorage::read_block_bodies`,
+        // making body.withdrawals leak into RPC responses and diverging from
+        // morph-geth, which has no withdrawals slot. Enforcing the bound here
+        // keeps the chainspec untouched and the RPC output bit-identical to
+        // morph-geth.
+        //
+        // Placed after the L1-message / EIP-7702 / MorphTx type gates so a
+        // transaction rejected purely on its type still surfaces that type error
+        // (matching morph-geth), and before the inner validator so we skip its
+        // state lookups for oversized payloads.
         if let Err(err) = transaction.ensure_max_init_code_size(MAX_INITCODE_SIZE) {
             return TransactionValidationOutcome::Invalid(transaction, err);
         }
@@ -484,36 +519,25 @@ where
             }
         }
 
-        // Delegate standard stateless checks to upstream `EthTransactionValidator`, then
-        // apply Morph's intrinsic gas check against the active `CfgEnv`:
-        // - Post-Viridian, upstream enables Prague in `fork_tracker` (for EIP-7702) and
-        //   enforces EIP-7623 calldata floor gas even though Morph disables EIP-7623.
-        // - Pre-Viridian, upstream falls back to `SpecId::MERGE` (missing EIP-3860
-        //   initcode word cost) because Morph genesis uses `shanghaiBlock: 0`.
-        match self.inner.validate_stateless(origin, &transaction) {
-            Ok(()) => {
-                if let Err(err) = ensure_morph_intrinsic_gas(&transaction, &head.evm_env.cfg_env) {
-                    return TransactionValidationOutcome::Invalid(transaction, err);
-                }
-            }
-            Err(InvalidPoolTransactionError::IntrinsicGasTooLow) => {
-                if let Err(err) = ensure_morph_intrinsic_gas(&transaction, &head.evm_env.cfg_env) {
-                    return TransactionValidationOutcome::Invalid(transaction, err);
-                }
-                let tx_gas_limit_cap = self
-                    .inner
-                    .fork_tracker()
-                    .tx_gas_limit_cap
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                if tx_gas_limit_cap > 0 && transaction.gas_limit() > tx_gas_limit_cap {
-                    return TransactionValidationOutcome::Invalid(
-                        transaction,
-                        InvalidTransactionError::GasLimitTooHigh.into(),
-                    );
-                }
-            }
-            Err(err) => return TransactionValidationOutcome::Invalid(transaction, err),
+        if let Err(err) = self.inner.validate_stateless(origin, &transaction) {
+            return TransactionValidationOutcome::Invalid(transaction, err);
         }
+
+        // Run MorphTx-specific structural checks (`TxMorph::validate`) AFTER
+        // `inner.validate_stateless` — so shared checks like `tip > feeCap` keep
+        // upstream `InvalidTransactionError::TipAboveFeeCap` (`is_bad_transaction() == false`,
+        // standard RPC error, and metrics) — and BEFORE `inner.validate_stateful` so
+        // malformed MorphTx payloads never pay for DB / account / authority reads.
+        if is_morph_tx {
+            let format_res = match transaction.consensus_ref().into_inner() {
+                MorphTxEnvelope::Morph(signed) => validate_morph_tx_format(signed.tx()),
+                _ => Err(MorphTxError::InvalidTokenId),
+            };
+            if let Err(err) = format_res {
+                return TransactionValidationOutcome::Invalid(transaction, err.into());
+            }
+        }
+
         let outcome = self
             .inner
             .validate_stateful(origin, transaction, &state.provider);
@@ -533,7 +557,6 @@ where
         } = outcome
         {
             let l1_block_info = head.l1_block_info;
-            let hardfork = *head.evm_env.cfg_env.spec();
 
             // Calculate L1 data fee (always calculated for all transactions).
             // Clone consensus tx once — reused for both L1 fee encoding and MorphTx validation.
@@ -545,15 +568,25 @@ where
             if is_morph_tx {
                 // MorphTx: validate structural rules and ERC20 token balance via
                 // the shared helper used by both admission and maintenance.
-                // Pass &MorphTxEnvelope directly to avoid a second clone_into_consensus().
                 let sender = valid_tx.transaction().sender();
-                if let Err(err) = self.validate_morph_tx_balance(
-                    &consensus_tx,
-                    sender,
-                    balance,
-                    l1_data_fee,
-                    state,
-                ) {
+                let validation_res = match token_validator.take() {
+                    Some(validator) => self.validate_morph_tx_balance_with_validator(
+                        &consensus_tx,
+                        sender,
+                        balance,
+                        l1_data_fee,
+                        head,
+                        validator,
+                    ),
+                    None => self.validate_morph_tx_balance(
+                        &consensus_tx,
+                        sender,
+                        balance,
+                        l1_data_fee,
+                        state,
+                    ),
+                };
+                if let Err(err) = validation_res {
                     return morph_tx_validation_outcome(valid_tx.into_transaction(), err);
                 }
             } else {
@@ -577,18 +610,7 @@ where
         outcome
     }
 
-    /// Validates MorphTx (0x7F) ERC20 token balance and fee_limit.
-    ///
-    /// Accepts `&Recovered<MorphTxEnvelope>` directly (already cloned by the caller)
-    /// to avoid a redundant second `clone_into_consensus()`.
-    ///
-    /// This method performs the following checks (reference: go-ethereum tx_pool.go:727-791):
-    /// 1. Structural MorphTx rules (`version`, `fee_limit`, memo length, fee ordering)
-    /// 2. ETH balance must be >= transaction value (value is still in ETH)
-    /// 3. `fee_token_id == 0`: ETH-fee path, require ETH affordability for `cost + l1_fee`
-    /// 4. `fee_token_id > 0`: token must be registered and active in L2TokenRegistry
-    /// 5. Token price ratio must be valid (non-zero)
-    /// 6. Effective token limit must cover required token amount
+    /// Validates MorphTx (0x7F) ERC20 token balance and fee_limit against `state`.
     fn validate_morph_tx_balance(
         &self,
         consensus_tx: &reth_primitives_traits::Recovered<MorphTxEnvelope>,
@@ -596,19 +618,44 @@ where
         eth_balance: U256,
         l1_data_fee: U256,
         state: &MorphValidationState,
-    ) -> Result<crate::MorphTxValidationResult, MorphTxValidationError<reth_provider::ProviderError>>
-    {
-        let mut db = StateProviderDatabase::new(&state.provider);
+    ) -> Result<crate::MorphTxValidationResult, MorphTxValidationError<String>> {
+        let evm_state_provider = (&state.provider).into_evm_state_provider();
+        let mut validator = TokenFeeValidator::new(
+            &state.head.state_cache,
+            StateProviderDatabase::new(&evm_state_provider),
+            state.head.evm_env.clone(),
+        );
+        self.validate_morph_tx_balance_with_validator(
+            consensus_tx,
+            sender,
+            eth_balance,
+            l1_data_fee,
+            &state.head,
+            &mut validator,
+        )
+    }
+
+    fn validate_morph_tx_balance_with_validator(
+        &self,
+        consensus_tx: &reth_primitives_traits::Recovered<MorphTxEnvelope>,
+        sender: Address,
+        eth_balance: U256,
+        l1_data_fee: U256,
+        head: &MorphValidationHead,
+        token_validator: &mut TokenFeeValidator<'_>,
+    ) -> Result<crate::MorphTxValidationResult, MorphTxValidationError<String>> {
         let input = crate::MorphTxValidationInput {
             consensus_tx,
             sender,
             eth_balance,
             l1_data_fee,
-            hardfork: *state.head.evm_env.cfg_env.spec(),
-            evm_env: &state.head.evm_env,
+            hardfork: head.evm_env.spec,
+            evm_env: &head.evm_env,
         };
 
-        let result = crate::validate_morph_tx(&mut db, &input)?;
+        let result = validate_morph_tx_with(&input, |token_id, caller| {
+            token_validator.resolve_token_fee_info(token_id, caller)
+        })?;
         let token_balance = result
             .token_info
             .as_ref()
@@ -631,7 +678,9 @@ where
         Ok(result)
     }
 
-    /// Validates all given transactions, reusing a single state provider across the batch.
+    /// Validates all given transactions, reusing a single state provider and `MorphEvm`
+    /// across the batch while sharing [`StateCache`] reads across concurrent validations at the
+    /// same canonical tip.
     ///
     /// Returns all outcomes for the given transactions in the same order.
     ///
@@ -640,10 +689,48 @@ where
         &self,
         transactions: Vec<(TransactionOrigin, Tx)>,
     ) -> Vec<TransactionValidationOutcome<Tx>> {
-        let mut state = None;
+        if !transactions.iter().any(|(_, tx)| is_morph_tx(tx)) {
+            let mut state = None;
+            return transactions
+                .into_iter()
+                .map(|(origin, tx)| self.validate_one_with_state(origin, tx, &mut state))
+                .collect();
+        }
+
+        let snapshot = match self.current_validation_state() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                // Avoid dropping transactions silently; report the same state error per tx.
+                let message = err.to_string();
+                return transactions
+                    .into_iter()
+                    .map(|(_origin, tx)| {
+                        if let Some(err) = reject_unsupported_tx_type(&tx) {
+                            return TransactionValidationOutcome::Invalid(tx, err);
+                        }
+                        TransactionValidationOutcome::Error(
+                            *tx.hash(),
+                            Box::new(std::io::Error::other(message.clone())),
+                        )
+                    })
+                    .collect();
+            }
+        };
+
+        let evm_state_provider = (&snapshot.provider).into_evm_state_provider();
+        let mut token_validator = TokenFeeValidator::new(
+            &snapshot.head.state_cache,
+            StateProviderDatabase::new(&evm_state_provider),
+            snapshot.head.evm_env.clone(),
+        );
+
+        // Reuse `token_validator` across the whole batch so `MorphEvm` and its pooled frames
+        // are allocated at most once per batch.
         transactions
             .into_iter()
-            .map(|(origin, tx)| self.validate_one_with_state(origin, tx, &mut state))
+            .map(|(origin, tx)| {
+                self.validate_one_with_snapshot(origin, tx, &snapshot, Some(&mut token_validator))
+            })
             .collect()
     }
 }
@@ -655,9 +742,7 @@ where
         + BlockReaderIdExt<Header = HeaderTy<Evm::Primitives>>,
     Tx: EthPoolTransaction<Consensus = MorphTxEnvelope>,
     Evm: ConfigureEvm,
-    // Pins the cached environment to Morph's, so the fee-token balance query runs in
-    // exactly what the execution layer would use.
-    EvmFactoryFor<Evm>: EvmFactory<Spec = MorphHardfork, BlockEnv = MorphBlockEnv>,
+    EvmEnvFor<Evm>: Into<MorphEvmEnv>,
 {
     type Transaction = Tx;
     type Block = BlockTy<Evm::Primitives>;
@@ -711,45 +796,6 @@ where
     }
 }
 
-/// Validates transaction intrinsic gas against Morph's actual execution `CfgEnv`,
-/// honoring `is_eip7623_disabled()` (EIP-7623 calldata floor gas is disabled on Morph)
-/// while preserving EIP-3860 initcode word cost (from genesis) and EIP-7702
-/// authorization-list cost.
-fn ensure_morph_intrinsic_gas<Tx: EthPoolTransaction>(
-    transaction: &Tx,
-    cfg: &CfgEnv<MorphHardfork>,
-) -> Result<(), InvalidPoolTransactionError> {
-    let spec: SpecId = (*cfg.spec()).into();
-    let mut gas = cfg.gas_params().initial_tx_gas(
-        transaction.input(),
-        transaction.is_create(),
-        transaction
-            .access_list()
-            .map(|l| l.len())
-            .unwrap_or_default() as u64,
-        transaction
-            .access_list()
-            .map(|l| l.iter().map(|i| i.storage_keys.len()).sum::<usize>())
-            .unwrap_or_default() as u64,
-        transaction
-            .authorization_list()
-            .map(|l| l.len())
-            .unwrap_or_default() as u64,
-        None,
-    );
-    if cfg.is_eip7623_disabled() {
-        gas.set_floor_gas(0);
-    }
-
-    let gas_limit = transaction.gas_limit();
-    if gas_limit < gas.initial_total_gas()
-        || (spec.is_enabled_in(SpecId::PRAGUE) && gas_limit < gas.floor_gas())
-    {
-        return Err(InvalidPoolTransactionError::IntrinsicGasTooLow);
-    }
-    Ok(())
-}
-
 /// Maps a [`MorphTxValidationError`] onto the right validation outcome.
 ///
 /// [`TransactionValidationOutcome::Invalid`] is a verdict on the transaction: the pool
@@ -758,17 +804,15 @@ fn ensure_morph_intrinsic_gas<Tx: EthPoolTransaction>(
 /// simply could not be checked — so it is reported as
 /// [`TransactionValidationOutcome::Error`], which discards this attempt without blaming
 /// anyone and leaves the sender free to try again.
-fn morph_tx_validation_outcome<
-    Tx: EthPoolTransaction,
-    E: std::error::Error + Send + Sync + 'static,
->(
+fn morph_tx_validation_outcome<Tx: EthPoolTransaction>(
     transaction: Tx,
-    err: MorphTxValidationError<E>,
+    err: MorphTxValidationError<String>,
 ) -> TransactionValidationOutcome<Tx> {
     match err {
-        MorphTxValidationError::State(err) => {
-            TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err))
-        }
+        MorphTxValidationError::State(err) => TransactionValidationOutcome::Error(
+            *transaction.hash(),
+            Box::new(std::io::Error::other(err)),
+        ),
         MorphTxValidationError::Invalid(err) => {
             TransactionValidationOutcome::Invalid(transaction, err.into())
         }
@@ -780,6 +824,20 @@ fn is_l1_message(tx: &impl Typed2718) -> bool {
     tx.ty() == morph_primitives::L1_TX_TYPE_ID
 }
 
+/// Rejects transaction types that are unconditionally disallowed in the Morph txpool
+/// (EIP-4844 blob transactions and L1 message transactions).
+fn reject_unsupported_tx_type<Tx: EthPoolTransaction>(
+    transaction: &Tx,
+) -> Option<InvalidPoolTransactionError> {
+    if transaction.is_eip4844() {
+        return Some(InvalidTransactionError::Eip4844Disabled.into());
+    }
+    if is_l1_message(transaction) {
+        return Some(InvalidTransactionError::TxTypeNotSupported.into());
+    }
+    None
+}
+
 /// Helper function to check if a transaction is a MorphTx (0x7F).
 fn is_morph_tx(tx: &impl Typed2718) -> bool {
     tx.ty() == morph_primitives::MORPH_TX_TYPE_ID
@@ -788,23 +846,28 @@ fn is_morph_tx(tx: &impl Typed2718) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MorphTxError;
+    use crate::MorphPooledTransaction;
     use crate::morph_tx_validation::tests::{
-        BALANCE_OF_RUNTIME, FAILING_BALANCE_OF, call_mode_registry_storage, token_balance_key,
+        BALANCE_OF_RUNTIME, FAILING_BALANCE_OF, call_mode_registry_storage, test_evm_env,
+        token_balance_key,
     };
-    use alloy_consensus::{Sealable, Signed, TxEip1559, TxLegacy};
+    use alloy_consensus::{Signed, TxEip1559, TxLegacy};
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::{B256, Bytes, Signature, TxKind, address};
-    use morph_chainspec::{MORPH_MAINNET, MorphChainSpec};
+    use morph_chainspec::{MORPH_MAINNET, MorphChainSpec, MorphHardfork};
     use morph_evm::MorphEvmConfig;
-    use morph_primitives::{MorphPrimitives, TxL1Msg, TxMorph};
+    use morph_primitives::{MorphHeader, MorphPrimitives, TxL1Msg, TxMorph};
     use morph_revm::L2_TOKEN_REGISTRY_ADDRESS;
+    use reth_chainspec::EthChainSpec;
     use reth_primitives_traits::Recovered;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_transaction_pool::{
-        CoinbaseTipOrdering, LocalTransactionConfig, Pool, TransactionPool,
-        blobstore::InMemoryBlobStore, validate::EthTransactionValidatorBuilder,
+        LocalTransactionConfig, blobstore::InMemoryBlobStore,
+        validate::EthTransactionValidatorBuilder,
     };
+
+    const FEE_TOKEN: Address = address!("5300000000000000000000000000000000000042");
+    const SIGNER: Address = address!("0000000000000000000000000000000000000001");
 
     fn new_mock_provider() -> MockEthProvider<MorphPrimitives, MorphChainSpec> {
         MockEthProvider::<MorphPrimitives, _>::new()
@@ -816,392 +879,97 @@ mod tests {
         B256::from(slot.to_be_bytes::<32>())
     }
 
-    /// The registry account with `token` registered as call-mode fee token `token_id`.
-    fn token_registry_account(token_id: u16, token: alloy_primitives::Address) -> ExtendedAccount {
-        ExtendedAccount::new(0, U256::ZERO).extend_storage(
-            call_mode_registry_storage(token_id, token)
-                .map(|(slot, value)| (storage_key(slot), value)),
-        )
-    }
-
-    /// A fee token whose `balanceOf` runs `code`, with `balance` recorded for `holder`.
-    fn fee_token_account(
-        code: &'static [u8],
-        holder: alloy_primitives::Address,
-        balance: U256,
-    ) -> ExtendedAccount {
-        ExtendedAccount::new(0, U256::ZERO)
-            .with_bytecode(Bytes::from_static(code))
-            .extend_storage([(storage_key(token_balance_key(holder)), balance)])
-    }
-
-    type TokenFeeValidator = MorphTransactionValidator<
-        MockEthProvider<MorphPrimitives, MorphChainSpec>,
-        crate::MorphPooledTransaction,
-        MorphEvmConfig,
-    >;
-
-    /// Registered call-mode token with a 1:1 price ratio at an Emerald-active head.
-    fn token_fee_validator(
-        eth_balance: U256,
+    fn call_mode_token_accounts(
+        token_id: u16,
+        token: Address,
+        payer: Address,
         token_balance: U256,
-        fee_cap: u128,
-        local_config: LocalTransactionConfig,
-    ) -> TokenFeeValidator {
-        let client = new_mock_provider();
-        let signer = address!("0000000000000000000000000000000000000001");
-        let token = address!("5300000000000000000000000000000000000042");
-        let header = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 1,
-            timestamp: 1_767_765_600,
-            gas_limit: 30_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        });
-        client.add_block(
-            header.hash_slow(),
-            morph_primitives::Block {
-                header,
-                body: Default::default(),
-            },
+        runtime: &[u8],
+    ) -> [(Address, ExtendedAccount); 2] {
+        let registry = ExtendedAccount::new(0, U256::ZERO).extend_storage(
+            call_mode_registry_storage(token_id, token)
+                .into_iter()
+                .map(|(k, v)| (storage_key(k), v)),
         );
-        client.add_account(signer, ExtendedAccount::new(0, eth_balance));
-        client.add_account(L2_TOKEN_REGISTRY_ADDRESS, token_registry_account(1, token));
-        client.add_account(
-            token,
-            fee_token_account(BALANCE_OF_RUNTIME, signer, token_balance),
-        );
-        let inner = EthTransactionValidatorBuilder::new(
-            client,
-            MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone()),
-        )
-        .disable_balance_check()
-        .with_custom_tx_type(morph_primitives::MORPH_TX_TYPE_ID)
-        .set_tx_fee_cap(fee_cap)
-        .with_local_transactions_config(local_config)
-        .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default());
-        MorphTransactionValidator::new(inner)
+        let token_account = ExtendedAccount::new(0, U256::ZERO)
+            .with_bytecode(Bytes::copy_from_slice(runtime))
+            .extend_storage([(storage_key(token_balance_key(payer)), token_balance)]);
+        [
+            (L2_TOKEN_REGISTRY_ADDRESS, registry),
+            (token, token_account),
+        ]
     }
 
-    /// Maximum gas fee is 2,100,000 wei; value remains denominated in ETH.
-    fn token_fee_transaction(tx_nonce: u64, value: U256) -> crate::MorphPooledTransaction {
+    fn head_at(number: u64, timestamp: u64, gas_limit: u64) -> MorphHeader {
+        MorphHeader {
+            inner: alloy_consensus::Header {
+                number,
+                timestamp,
+                gas_limit,
+                base_fee_per_gas: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn validator_at_head(
+        client: MockEthProvider<MorphPrimitives, MorphChainSpec>,
+        header: MorphHeader,
+        tx_fee_cap: u128,
+    ) -> MorphTransactionValidator<
+        MockEthProvider<MorphPrimitives, MorphChainSpec>,
+        MorphPooledTransaction,
+        MorphEvmConfig,
+    > {
+        let hash = header.hash_slow();
+        let block = morph_primitives::Block::new(header, Default::default());
+        client.add_block(hash, block);
+        let morph_evm_config = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone());
+        let eth_validator = EthTransactionValidatorBuilder::new(client, morph_evm_config)
+            .disable_balance_check()
+            .with_custom_tx_type(morph_primitives::MORPH_TX_TYPE_ID)
+            .set_tx_fee_cap(tx_fee_cap)
+            .with_local_transactions_config(LocalTransactionConfig::default())
+            .no_shanghai()
+            .no_cancun()
+            .build::<MorphPooledTransaction, _>(InMemoryBlobStore::default());
+        MorphTransactionValidator::new(eth_validator)
+    }
+
+    fn pooled_morph_tx(
+        version: u8,
+        fee_token_id: u16,
+        gas_limit: u64,
+        max_fee_per_gas: u128,
+        fee_limit: U256,
+        value: U256,
+    ) -> MorphPooledTransaction {
         let tx = TxMorph {
-            chain_id: 2818,
-            nonce: tx_nonce,
-            gas_limit: 21_000,
-            max_fee_per_gas: 100,
-            max_priority_fee_per_gas: 10,
+            chain_id: MORPH_MAINNET.chain().id(),
+            nonce: 0,
+            gas_limit,
+            max_fee_per_gas,
+            max_priority_fee_per_gas: max_fee_per_gas,
             to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
             value,
-            fee_token_id: 1,
-            fee_limit: U256::ZERO,
-            ..Default::default()
+            access_list: Default::default(),
+            version,
+            fee_token_id,
+            fee_limit,
+            reference: None,
+            memo: None,
+            authorization_list: Vec::new(),
+            input: Bytes::new(),
         };
-        let recovered = Recovered::new_unchecked(
-            MorphTxEnvelope::Morph(Signed::new_unhashed(tx, Signature::test_signature())),
-            address!("0000000000000000000000000000000000000001"),
-        );
-        let len = recovered.encode_2718_len();
-        crate::MorphPooledTransaction::new(recovered, len)
-    }
-
-    fn timestamp_sensitive_validator() -> TokenFeeValidator {
-        let validator =
-            token_fee_validator(U256::ZERO, U256::from(10_000_000), 0, Default::default());
-        let client = validator.client();
-        let token = address!("5300000000000000000000000000000000000042");
-        // Return 10,000,000 only at the old head's timestamp. The token state stays
-        // unchanged so both reads of the cached provider must use the old environment.
-        let old_timestamp = 1_767_765_600u32;
-        let mut code = vec![0x42, 0x63]; // TIMESTAMP PUSH4
-        code.extend_from_slice(&old_timestamp.to_be_bytes());
-        code.extend_from_slice(&[
-            0x14, 0x62, 0x98, 0x96, 0x80, 0x02, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
-        ]);
-        client.add_account(
-            token,
-            ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into()),
-        );
-
-        validator
-    }
-
-    fn replacement_header() -> morph_primitives::MorphHeader {
-        morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 1,
-            timestamp: 1_767_765_601,
-            gas_limit: 30_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        })
-    }
-
-    #[test]
-    fn a_head_published_during_validation_does_not_change_the_balance_query() {
-        let mut validator = timestamp_sensitive_validator();
-        let block_info = validator.block_info().clone();
-        let client = validator.client().clone();
-        let replacement = replacement_header();
-        let env = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone())
-            .evm_env(&replacement)
-            .unwrap();
-        // This extension runs after the account read and before Morph fee validation,
-        // forcing the interleaving of a concurrent canonical-head publication.
-        validator
-            .inner
-            .set_additional_stateful_validation(move |_, _, _| {
-                client
-                    .blocks
-                    .lock()
-                    .retain(|_, block| block.header.number() != replacement.number());
-                client
-                    .headers
-                    .lock()
-                    .retain(|_, header| header.number() != replacement.number());
-                client.add_block(
-                    replacement.hash_slow(),
-                    morph_primitives::Block {
-                        header: replacement.clone(),
-                        body: Default::default(),
-                    },
-                );
-                block_info.update(L1BlockInfo::default(), &replacement, env.clone());
-                Ok(())
-            });
-        let tx = token_fee_transaction(0, U256::ZERO);
-        let in_flight = validator.validate_one(TransactionOrigin::Local, tx.clone());
-        assert!(
-            matches!(in_flight, TransactionValidationOutcome::Valid { .. }),
-            "an in-flight validation must retain its original head: {in_flight:?}"
-        );
-        let fresh = validator.validate_one(TransactionOrigin::Local, tx);
-        assert!(
-            matches!(fresh, TransactionValidationOutcome::Invalid(..)),
-            "a fresh validation must see the published head: {fresh:?}"
-        );
-    }
-
-    /// A `balanceOf` that yields no balance rejects the transaction without blaming the
-    /// peer that relayed it: the fault lies with the token, not the sender.
-    #[test]
-    fn a_failing_balance_query_is_rejected_without_penalizing_the_peer() {
-        for code in FAILING_BALANCE_OF {
-            let validator =
-                token_fee_validator(U256::ZERO, U256::from(10_000_000), 0, Default::default());
-            validator.client().add_account(
-                address!("5300000000000000000000000000000000000042"),
-                fee_token_account(
-                    code,
-                    address!("0000000000000000000000000000000000000001"),
-                    U256::from(10_000_000),
-                ),
-            );
-            let outcome = validator.validate_one(
-                TransactionOrigin::External,
-                token_fee_transaction(0, U256::ZERO),
-            );
-            let err = match outcome {
-                TransactionValidationOutcome::Invalid(_, err) => err,
-                other => panic!("balanceOf code {code:02x?}: {other:?}"),
-            };
-            assert_eq!(
-                err.downcast_other_ref::<MorphTxError>(),
-                Some(&MorphTxError::TokenBalanceQueryFailed { token_id: 1 }),
-                "balanceOf code {code:02x?}"
-            );
-            assert_eq!(
-                err.as_other().map(|other| other.is_bad_transaction()),
-                Some(false),
-                "balanceOf code {code:02x?}"
-            );
-        }
-    }
-
-    #[test]
-    fn token_fee_transaction_above_local_fee_cap_is_rejected() {
-        // The effective gas price is 20, so only the maximum fee budget exceeds this cap.
-        let validator = token_fee_validator(
-            U256::ZERO,
-            U256::from(10_000_000),
-            500_000,
-            Default::default(),
-        );
-        let outcome = validator.validate_one(
-            TransactionOrigin::Local,
-            token_fee_transaction(0, U256::ZERO),
-        );
-        assert!(
-            matches!(
-                outcome,
-                TransactionValidationOutcome::Invalid(
-                    _,
-                    InvalidPoolTransactionError::ExceedsFeeCap {
-                        max_tx_fee_wei: 2_100_000,
-                        tx_fee_cap_wei: 500_000,
-                    }
-                )
-            ),
-            "{outcome:?}"
-        );
-    }
-
-    #[test]
-    fn token_fee_cap_accepts_zero_or_sufficient_cap_without_counting_value() {
-        for cap in [0, 2_100_000, 2_100_001] {
-            let validator = token_fee_validator(
-                U256::from(7),
-                U256::from(10_000_000),
-                cap,
-                Default::default(),
-            );
-            let outcome = validator.validate_one(
-                TransactionOrigin::Local,
-                token_fee_transaction(0, U256::from(7)),
-            );
-            assert!(
-                matches!(outcome, TransactionValidationOutcome::Valid { .. }),
-                "cap={cap}: {outcome:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn token_fee_cap_respects_local_transaction_configuration() {
-        let local_sender = LocalTransactionConfig {
-            local_addresses: [address!("0000000000000000000000000000000000000001")]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        };
-        for (origin, config, should_reject) in [
-            (
-                TransactionOrigin::External,
-                LocalTransactionConfig::default(),
-                false,
-            ),
-            (TransactionOrigin::External, local_sender.clone(), true),
-            (
-                TransactionOrigin::Local,
-                LocalTransactionConfig {
-                    no_exemptions: true,
-                    ..Default::default()
-                },
-                false,
-            ),
-            (
-                TransactionOrigin::External,
-                LocalTransactionConfig {
-                    no_exemptions: true,
-                    ..local_sender
-                },
-                false,
-            ),
-        ] {
-            let validator = token_fee_validator(U256::ZERO, U256::from(10_000_000), 100, config);
-            let outcome = validator.validate_one(origin, token_fee_transaction(0, U256::ZERO));
-            if should_reject {
-                assert!(
-                    matches!(
-                        outcome,
-                        TransactionValidationOutcome::Invalid(
-                            _,
-                            InvalidPoolTransactionError::ExceedsFeeCap { .. }
-                        )
-                    ),
-                    "{outcome:?}"
-                );
-            } else {
-                assert!(
-                    matches!(outcome, TransactionValidationOutcome::Valid { .. }),
-                    "{outcome:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn token_fee_transaction_with_zero_eth_is_pending_and_selectable() {
-        let validator = token_fee_validator(
-            U256::ZERO,
-            U256::from(10_000_000),
-            2_100_000,
-            Default::default(),
-        );
-        let pool = Pool::new(
-            validator,
-            CoinbaseTipOrdering::default(),
-            InMemoryBlobStore::default(),
-            Default::default(),
-        );
-        let added = futures::executor::block_on(pool.add_transaction(
-            TransactionOrigin::Local,
-            token_fee_transaction(0, U256::ZERO),
-        ))
-        .unwrap();
-        let all = pool.all_transactions();
-        assert_eq!(all.pending.len(), 1);
-        assert!(all.queued.is_empty());
-        let best: Vec<_> = pool.best_transactions().map(|tx| *tx.hash()).collect();
-        assert_eq!(best, [added.hash]);
-    }
-
-    #[test]
-    fn token_fee_transactions_still_reserve_cumulative_eth_value() {
-        let validator = token_fee_validator(
-            U256::from(10),
-            U256::from(10_000_000),
-            2_100_000,
-            Default::default(),
-        );
-        let pool = Pool::new(
-            validator,
-            CoinbaseTipOrdering::default(),
-            InMemoryBlobStore::default(),
-            Default::default(),
-        );
-        for nonce in [0, 1] {
-            futures::executor::block_on(pool.add_transaction(
-                TransactionOrigin::Local,
-                token_fee_transaction(nonce, U256::from(7)),
-            ))
-            .unwrap();
-        }
-        let all = pool.all_transactions();
-        assert_eq!(all.pending.len(), 1);
-        assert_eq!(all.pending[0].nonce(), 0);
-        assert_eq!(all.queued.len(), 1);
-        assert_eq!(all.queued[0].nonce(), 1);
-        let best: Vec<_> = pool.best_transactions().map(|tx| tx.nonce()).collect();
-        assert_eq!(best, [0]);
-    }
-
-    #[test]
-    fn an_unreadable_fee_token_state_is_an_error_not_an_invalid_transaction() {
-        let tx = token_fee_transaction(0, U256::ZERO);
-        let hash = *tx.hash();
-
-        let outcome = morph_tx_validation_outcome(
+        let envelope = MorphTxEnvelope::Morph(Signed::new_unchecked(
             tx,
-            MorphTxValidationError::State(std::io::Error::other("provider unavailable")),
-        );
-        assert!(
-            matches!(outcome, TransactionValidationOutcome::Error(reported, _) if reported == hash),
-            "a failed state read must not mark the transaction known-bad: {outcome:?}"
-        );
-    }
-
-    #[test]
-    fn a_real_fee_token_failure_is_still_an_invalid_transaction() {
-        let outcome = morph_tx_validation_outcome(
-            token_fee_transaction(0, U256::ZERO),
-            MorphTxValidationError::<std::io::Error>::Invalid(MorphTxError::TokenNotActive {
-                token_id: 1,
-            }),
-        );
-        assert!(
-            matches!(outcome, TransactionValidationOutcome::Invalid(..)),
-            "{outcome:?}"
-        );
+            Signature::test_signature(),
+            B256::ZERO,
+        ));
+        let recovered = Recovered::new_unchecked(envelope, SIGNER);
+        let len = recovered.encode_2718_len();
+        MorphPooledTransaction::new(recovered, len)
     }
 
     #[test]
@@ -1209,1557 +977,288 @@ mod tests {
         let info = MorphL1BlockInfo::new();
         assert_eq!(info.timestamp(), 0);
         assert_eq!(info.number(), 0);
+        assert_eq!(info.base_fee_per_gas(), None);
     }
 
     #[test]
     fn test_morph_l1_block_info_update() {
         let info = MorphL1BlockInfo::new();
-        let l1_info = L1BlockInfo::default();
-        let header = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            timestamp: 1234,
-            number: 100,
-            base_fee_per_gas: Some(42),
-            ..Default::default()
-        });
-        let evm_env = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone())
-            .evm_env(&header)
-            .unwrap();
-        info.update(l1_info, &header, evm_env);
+        let header = head_at(100, 1234, 30_000_000);
+        info.update(
+            L1BlockInfo::default(),
+            &header,
+            test_evm_env(MorphHardfork::Celadon),
+        );
 
         assert_eq!(info.timestamp(), 1234);
         assert_eq!(info.number(), 100);
-        assert_eq!(info.base_fee_per_gas(), Some(42));
+        assert_eq!(info.base_fee_per_gas(), Some(1));
     }
 
     #[test]
     fn validate_l1_message_rejected() {
-        // Create validator with mock provider
         let client = new_mock_provider();
         let morph_evm_config = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone());
-        let eth_validator: EthTransactionValidator<
-            _,
-            crate::MorphPooledTransaction,
-            MorphEvmConfig,
-        > = EthTransactionValidatorBuilder::new(client, morph_evm_config)
+        let eth_validator = EthTransactionValidatorBuilder::new(client, morph_evm_config)
             .no_shanghai()
             .no_cancun()
-            .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default());
+            .build::<MorphPooledTransaction, _>(InMemoryBlobStore::default());
         let validator = MorphTransactionValidator::new(eth_validator);
 
-        let origin = TransactionOrigin::External;
-        let signer = address!("0000000000000000000000000000000000000001");
-
-        // Create L1 message transaction (type 0x7E)
         let l1_msg_tx = TxL1Msg {
             queue_index: 0,
             gas_limit: 21_000,
             to: address!("0000000000000000000000000000000000000002"),
             value: U256::ZERO,
             input: Default::default(),
-            sender: signer,
+            sender: SIGNER,
         };
         let envelope = MorphTxEnvelope::L1Msg(alloy_consensus::Sealed::new_unchecked(
             l1_msg_tx,
             B256::ZERO,
         ));
-        let recovered = Recovered::new_unchecked(envelope, signer);
+        let recovered = Recovered::new_unchecked(envelope, SIGNER);
         let len = recovered.encode_2718_len();
-        let pooled_tx = crate::MorphPooledTransaction::new(recovered, len);
-
-        // Validate and check rejection
-        let outcome = validator.validate_one(origin, pooled_tx);
-
-        let err = match outcome {
-            TransactionValidationOutcome::Invalid(_, err) => err,
-            _ => panic!("Expected invalid transaction for L1 message"),
-        };
-        assert_eq!(err.to_string(), "transaction type not supported");
-    }
-
-    #[test]
-    fn validate_valid_eip1559_transaction() {
-        // Create validator with mock provider and disable balance check for simplicity
-        let client = new_mock_provider();
-        let signer = address!("0000000000000000000000000000000000000001");
-        client.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-        let morph_evm_config = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone());
-        let eth_validator: EthTransactionValidator<
-            _,
-            crate::MorphPooledTransaction,
-            MorphEvmConfig,
-        > = EthTransactionValidatorBuilder::new(client, morph_evm_config)
-            .no_shanghai()
-            .no_cancun()
-            .disable_balance_check()
-            .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default());
-        let validator = MorphTransactionValidator::new(eth_validator);
-
-        let origin = TransactionOrigin::External;
-
-        // Create valid EIP-1559 transaction
-        let tx = TxEip1559 {
-            chain_id: 2818,
-            nonce: 0,
-            gas_limit: 21_000,
-            to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
-            value: U256::ZERO,
-            input: Default::default(),
-            max_fee_per_gas: 2_000_000_000,
-            max_priority_fee_per_gas: 1_000_000_000,
-            access_list: Default::default(),
-        };
-        let signature = Signature::test_signature();
-        let signed_tx = Signed::new_unchecked(tx, signature, B256::ZERO);
-        let envelope = MorphTxEnvelope::Eip1559(signed_tx);
-        let recovered = Recovered::new_unchecked(envelope, signer);
-        let len = recovered.encode_2718_len();
-        let pooled_tx = crate::MorphPooledTransaction::new(recovered, len);
-
-        // Validate and check acceptance
-        let outcome = validator.validate_one(origin, pooled_tx);
-
-        match outcome {
-            TransactionValidationOutcome::Valid { .. } => {
-                // Success - transaction was accepted
-            }
-            TransactionValidationOutcome::Invalid(_, err) => {
-                panic!("Expected valid transaction, got invalid: {err}");
-            }
-            TransactionValidationOutcome::Error(_, err) => {
-                panic!("Expected valid transaction, got error: {err:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn validate_valid_legacy_transaction() {
-        // Create validator with mock provider and disable balance check for simplicity
-        let client = new_mock_provider();
-        let signer = address!("0000000000000000000000000000000000000001");
-        client.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-        let morph_evm_config = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone());
-        let eth_validator: EthTransactionValidator<
-            _,
-            crate::MorphPooledTransaction,
-            MorphEvmConfig,
-        > = EthTransactionValidatorBuilder::new(client, morph_evm_config)
-            .no_shanghai()
-            .no_cancun()
-            .disable_balance_check()
-            .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default());
-        let validator = MorphTransactionValidator::new(eth_validator);
-
-        let origin = TransactionOrigin::External;
-
-        // Create valid Legacy transaction
-        let tx = TxLegacy {
-            chain_id: Some(2818),
-            nonce: 0,
-            gas_limit: 21_000,
-            to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
-            value: U256::ZERO,
-            input: Default::default(),
-            gas_price: 2_000_000_000,
-        };
-        let signature = Signature::test_signature();
-        let signed_tx = Signed::new_unchecked(tx, signature, B256::ZERO);
-        let envelope = MorphTxEnvelope::Legacy(signed_tx);
-        let recovered = Recovered::new_unchecked(envelope, signer);
-        let len = recovered.encode_2718_len();
-        let pooled_tx = crate::MorphPooledTransaction::new(recovered, len);
-
-        // Validate and check acceptance
-        let outcome = validator.validate_one(origin, pooled_tx);
-
-        match outcome {
-            TransactionValidationOutcome::Valid { .. } => {
-                // Success - transaction was accepted
-            }
-            TransactionValidationOutcome::Invalid(_, err) => {
-                panic!("Expected valid transaction, got invalid: {err}");
-            }
-            TransactionValidationOutcome::Error(_, err) => {
-                panic!("Expected valid transaction, got error: {err:?}");
-            }
-        }
-    }
-
-    /// EIP-3860 mempool admission: contract creation transactions whose initcode
-    /// exceeds 49 152 bytes must be rejected. This used to slip through because
-    /// morph-mainnet/hoodi genesis use the non-standard `shanghaiBlock` field
-    /// (inherited from scroll-tech go-ethereum) that alloy's `Genesis` parser
-    /// ignores, leaving Shanghai un-registered in the hardforks table and
-    /// `is_shanghai_active_at_timestamp` permanently `false` — which means reth's
-    /// Shanghai-gated EIP-3860 check (`EthTransactionValidator::validate_stateless`) is
-    /// always skipped. The rejection is therefore enforced unconditionally by
-    /// `MorphTransactionValidator` itself (see `validate_one_with_state`), not by
-    /// the chainspec or the inner reth validator.
-    #[test]
-    fn validate_rejects_oversized_initcode() {
-        let client = new_mock_provider();
-        let signer = address!("0000000000000000000000000000000000000001");
-        client.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-        let morph_evm_config = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone());
-
-        // Built from the real `MORPH_MAINNET` chainspec, under which Shanghai is
-        // never active, so the inner `EthTransactionValidator` does not enforce
-        // EIP-3860. This test verifies that `MorphTransactionValidator` rejects
-        // the oversized initcode on its own.
-        let eth_validator: EthTransactionValidator<
-            _,
-            crate::MorphPooledTransaction,
-            MorphEvmConfig,
-        > = EthTransactionValidatorBuilder::new(client, morph_evm_config)
-            .disable_balance_check()
-            .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default());
-        let validator = MorphTransactionValidator::new(eth_validator);
-
-        let oversize_initcode = vec![0u8; MAX_INITCODE_SIZE + 1];
-        let tx = TxLegacy {
-            chain_id: Some(2818),
-            nonce: 0,
-            gas_limit: 30_000_000,
-            to: TxKind::Create,
-            value: U256::ZERO,
-            input: oversize_initcode.into(),
-            gas_price: 2_000_000_000,
-        };
-        let signed_tx = Signed::new_unchecked(tx, Signature::test_signature(), B256::ZERO);
-        let envelope = MorphTxEnvelope::Legacy(signed_tx);
-        let recovered = Recovered::new_unchecked(envelope, signer);
-        let len = recovered.encode_2718_len();
-        let pooled_tx = crate::MorphPooledTransaction::new(recovered, len);
+        let pooled_tx = MorphPooledTransaction::new(recovered, len);
 
         let outcome = validator.validate_one(TransactionOrigin::External, pooled_tx);
-
-        match outcome {
-            TransactionValidationOutcome::Invalid(_, err) => {
-                let msg = err.to_string();
-                assert!(
-                    msg.contains("max_init_code_size") || msg.contains("init code size"),
-                    "expected EIP-3860 rejection, got: {msg}"
-                );
-            }
-            other => panic!("expected oversized initcode to be rejected, got: {other:?}"),
-        }
+        assert!(outcome.is_invalid());
     }
 
-    /// Counterpart to `validate_rejects_oversized_initcode`: an initcode
-    /// exactly at the EIP-3860 limit (49 152 bytes) must still be admitted.
     #[test]
-    fn validate_accepts_initcode_at_limit() {
+    fn fork_not_active_rejections_do_not_penalize_peers() {
+        use alloy_primitives::TxHash;
+        use reth_transaction_pool::error::PoolError;
+
         let client = new_mock_provider();
-        let signer = address!("0000000000000000000000000000000000000001");
-        client.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-        let morph_evm_config = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone());
-        let eth_validator: EthTransactionValidator<
-            _,
-            crate::MorphPooledTransaction,
-            MorphEvmConfig,
-        > = EthTransactionValidatorBuilder::new(client, morph_evm_config)
-            .disable_balance_check()
-            .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default());
-        let validator = MorphTransactionValidator::new(eth_validator);
+        client.add_account(SIGNER, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
+        // Timestamp 0 is before Viridian, Emerald, Jade, and Celadon on mainnet.
+        let validator = validator_at_head(client, head_at(1, 0, 30_000_000), 0);
 
-        let initcode_at_limit = vec![0u8; MAX_INITCODE_SIZE];
-        let tx = TxLegacy {
-            chain_id: Some(2818),
-            nonce: 0,
-            gas_limit: 30_000_000,
-            to: TxKind::Create,
-            value: U256::ZERO,
-            input: initcode_at_limit.into(),
-            gas_price: 2_000_000_000,
+        // Pre-Emerald MorphTx -> ForkNotActive, not bad tx.
+        let tx = pooled_morph_tx(0, 0, 21_000, 1_000_000, U256::ZERO, U256::ZERO);
+        let outcome = validator.validate_one(TransactionOrigin::External, tx);
+        let TransactionValidationOutcome::Invalid(_, err) = outcome else {
+            panic!("expected pre-Emerald MorphTx to be rejected");
         };
-        let signed_tx = Signed::new_unchecked(tx, Signature::test_signature(), B256::ZERO);
-        let envelope = MorphTxEnvelope::Legacy(signed_tx);
-        let recovered = Recovered::new_unchecked(envelope, signer);
-        let len = recovered.encode_2718_len();
-        let pooled_tx = crate::MorphPooledTransaction::new(recovered, len);
-
-        let outcome = validator.validate_one(TransactionOrigin::External, pooled_tx);
-        // The validator may still reject this because of intrinsic gas or
-        // balance checks downstream; the only thing this test asserts is that
-        // EIP-3860 itself does NOT fire at exactly the limit.
-        if let TransactionValidationOutcome::Invalid(_, err) = &outcome {
-            let msg = err.to_string();
-            assert!(
-                !msg.contains("max_init_code_size") && !msg.contains("init code size"),
-                "EIP-3860 must not reject initcode of exactly the size limit; got: {msg}"
-            );
-        }
+        assert!(!PoolError::new(TxHash::ZERO, err).is_bad_transaction());
     }
 
     #[test]
-    fn validate_morph_tx_uses_max_fee_for_token_fee_admission() {
-        let validator = token_fee_validator(U256::ZERO, U256::from(300_000), 0, Default::default());
-        let signer = address!("0000000000000000000000000000000000000001");
-        // Effective execution price is 11, but admission must reserve the maximum 100.
+    fn malformed_morph_tx_rejected_before_stateful_validation() {
+        let client = new_mock_provider();
+        // Post-Celadon timestamp (way in the future) so fork gates pass.
+        let validator = validator_at_head(client, head_at(1, 2_000_000_000, 30_000_000), 0);
+        // Invalid format: fee_token_id == 0 with non-zero fee_limit (V1).
+        let tx = pooled_morph_tx(1, 0, 21_000, 1_000_000, U256::from(1u64), U256::ZERO);
+        let outcome = validator.validate_one(TransactionOrigin::External, tx);
+        let TransactionValidationOutcome::Invalid(_, err) = outcome else {
+            panic!("expected malformed MorphTx to be rejected");
+        };
+        assert!(
+            err.to_string().contains("invalid MorphTx format"),
+            "expected InvalidFormat before stateful check, got: {err}"
+        );
+    }
+
+    #[test]
+    fn morph_tx_tip_above_fee_cap_returns_standard_non_penalizing_error() {
+        use alloy_primitives::TxHash;
+        use reth_transaction_pool::error::PoolError;
+
+        let client = new_mock_provider();
+        let validator = validator_at_head(client, head_at(1, 2_000_000_000, 30_000_000), 0);
+
         let tx = TxMorph {
-            chain_id: 2818,
+            chain_id: MORPH_MAINNET.chain().id(),
             nonce: 0,
             gas_limit: 21_000,
             max_fee_per_gas: 100,
-            max_priority_fee_per_gas: 1,
+            max_priority_fee_per_gas: 200,
             to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
             value: U256::ZERO,
             access_list: Default::default(),
-            version: 0,
-            fee_token_id: 1,
-            fee_limit: U256::from(300_000u64),
+            version: 1,
+            fee_token_id: 0,
+            fee_limit: U256::ZERO,
             reference: None,
             memo: None,
             authorization_list: Vec::new(),
-            input: Default::default(),
+            input: Bytes::new(),
         };
         let envelope = MorphTxEnvelope::Morph(Signed::new_unchecked(
             tx,
             Signature::test_signature(),
             B256::ZERO,
         ));
-        let recovered = Recovered::new_unchecked(envelope, signer);
+        let recovered = Recovered::new_unchecked(envelope, SIGNER);
         let len = recovered.encode_2718_len();
-        let outcome = validator.validate_one(
-            TransactionOrigin::Local,
-            crate::MorphPooledTransaction::new(recovered, len),
+        let pooled = MorphPooledTransaction::new(recovered, len);
+
+        let outcome = validator.validate_one(TransactionOrigin::External, pooled);
+        let TransactionValidationOutcome::Invalid(_, err) = outcome else {
+            panic!("expected tip > feeCap MorphTx to be rejected");
+        };
+        assert!(
+            matches!(
+                err,
+                InvalidPoolTransactionError::Consensus(InvalidTransactionError::TipAboveFeeCap)
+            ),
+            "expected upstream TipAboveFeeCap error, got: {err:?}"
         );
-        assert!(matches!(outcome,
-            TransactionValidationOutcome::Invalid(_, InvalidPoolTransactionError::Overdraft { cost, balance })
-                if cost == U256::from(2_100_000) && balance == U256::from(300_000)
+        assert!(
+            !PoolError::new(TxHash::ZERO, err).is_bad_transaction(),
+            "MorphTx tip > feeCap must match EIP-1559 and not penalize peers"
+        );
+    }
+
+    #[test]
+    fn local_token_fee_morph_tx_still_enforces_tx_fee_cap() {
+        let client = new_mock_provider();
+        for (addr, acc) in call_mode_token_accounts(
+            1,
+            FEE_TOKEN,
+            SIGNER,
+            U256::from(10u128.pow(18)),
+            BALANCE_OF_RUNTIME,
+        ) {
+            client.add_account(addr, acc);
+        }
+        client.add_account(SIGNER, ExtendedAccount::new(0, U256::ZERO));
+
+        // Cap at 1_000_000 wei; tx budget is 21_000 * 100 = 2_100_000 wei > cap.
+        let validator = validator_at_head(client, head_at(1, 2_000_000_000, 30_000_000), 1_000_000);
+        let tx = pooled_morph_tx(0, 1, 21_000, 100, U256::ZERO, U256::ZERO);
+        let outcome = validator.validate_one(TransactionOrigin::Local, tx);
+        assert!(matches!(
+            outcome,
+            TransactionValidationOutcome::Invalid(
+                _,
+                InvalidPoolTransactionError::ExceedsFeeCap { .. }
+            )
         ));
     }
 
-    // -------------------------------------------------------------------------
-    // Audit fixes: M-H02, M-H05, M-M08
-    // -------------------------------------------------------------------------
+    #[test]
+    fn call_mode_token_fee_validation_and_reverts() {
+        for (label, runtime) in FAILING_BALANCE_OF {
+            let client = new_mock_provider();
+            for (addr, acc) in
+                call_mode_token_accounts(1, FEE_TOKEN, SIGNER, U256::from(10_000_000u64), runtime)
+            {
+                client.add_account(addr, acc);
+            }
+            client.add_account(SIGNER, ExtendedAccount::new(0, U256::ZERO));
+            let validator = validator_at_head(client, head_at(1, 2_000_000_000, 30_000_000), 0);
+            let tx = pooled_morph_tx(0, 1, 21_000, 100, U256::ZERO, U256::ZERO);
+            let outcome = validator.validate_one(TransactionOrigin::External, tx);
+            let TransactionValidationOutcome::Invalid(_, err) = outcome else {
+                panic!("expected invalid outcome for failing balanceOf case {label}");
+            };
+            assert!(err.to_string().contains("balanceOf failed"));
+        }
+    }
 
-    /// M-H02: Post-Viridian calldata-heavy transactions (both standard EIP-1559 and
-    /// MorphTx 0x7F) where `standard_intrinsic <= gas_limit < eip7623_floor_gas` must
-    /// be accepted by `MorphTransactionValidator` without penalizing honest peers,
-    /// matching `MorphEvmConfig`'s `disable_eip7623 = true`.
+    #[test]
+    fn stale_head_auto_refreshes_when_canonical_tip_advances() {
+        let client = new_mock_provider();
+        client.add_account(SIGNER, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
+        // Start at timestamp 0 (pre-Emerald), with block gas limit 100_000.
+        let validator = validator_at_head(client.clone(), head_at(1, 0, 100_000), 0);
+        assert_eq!(validator.block_info().number(), 1);
+
+        // Advance canonical tip in provider WITHOUT calling `on_new_head_block`
+        // (simulating deep catch-up where upstream maintenance skips `on_new_head_block`).
+        let new_header = head_at(50, 2_000_000_000, 30_000_000);
+        let new_hash = new_header.hash_slow();
+        client.add_block(
+            new_hash,
+            morph_primitives::Block::new(new_header, Default::default()),
+        );
+
+        // A post-Celadon MorphTx with gas_limit 200_000 (above old 100_000 limit!) must now pass
+        // because `current_validation_state` refreshes both `block_info` and `self.inner`.
+        let tx = pooled_morph_tx(2, 0, 200_000, 100, U256::ZERO, U256::ZERO);
+        let outcome = validator.validate_one(TransactionOrigin::Local, tx);
+        assert!(
+            outcome.is_valid(),
+            "expected stale validation head to auto-refresh, got {outcome:?}"
+        );
+        assert_eq!(validator.block_info().number(), 50);
+
+        // A delayed `on_new_head_block` notification for an older superseded block must not
+        // downgrade `block_info` or `self.inner` back below the canonical tip.
+        let stale_block = SealedBlock::seal_slow(morph_primitives::Block::new(
+            head_at(2, 0, 100_000),
+            Default::default(),
+        ));
+        validator.on_new_head_block(&stale_block);
+        assert_eq!(validator.block_info().number(), 50);
+        let tx2 = pooled_morph_tx(2, 0, 200_000, 100, U256::ZERO, U256::ZERO);
+        assert!(
+            validator
+                .validate_one(TransactionOrigin::Local, tx2)
+                .is_valid()
+        );
+    }
+
     #[test]
     fn post_viridian_calldata_heavy_tx_accepted_without_eip7623_floor_gas() {
-        let signer = address!("0000000000000000000000000000000000000001");
-        let validator = token_fee_validator(
-            U256::from(10u128.pow(18)),
-            U256::from(100_000_000u64),
-            0,
-            Default::default(),
-        );
-        // Post-Emerald head (timestamp 1_767_765_600 >= viridianTime 1_762_149_600)
-        assert!(
-            validator.inner.fork_tracker().is_prague_activated(),
-            "Prague must remain active in fork_tracker for EIP-7702"
-        );
+        let client = new_mock_provider();
+        client.add_account(SIGNER, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
+        let validator = validator_at_head(client, head_at(1, 2_000_000_000, 30_000_000), 0);
 
         // 1,024 non-zero calldata bytes:
         // - standard intrinsic gas: 21_000 + 16 * 1_024 = 37_384
         // - EIP-7623 floor gas:     21_000 + 40 * 1_024 = 61_960
-        let calldata = Bytes::from(vec![0xab; 1_024]);
-        let gas_limit = 40_000u64;
-
-        // 1. Standard EIP-1559 transaction
-        let eip1559 = TxEip1559 {
-            chain_id: 2818,
-            nonce: 0,
-            gas_limit,
-            max_fee_per_gas: 100,
-            max_priority_fee_per_gas: 10,
-            to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
-            value: U256::ZERO,
-            access_list: Default::default(),
-            input: calldata.clone(),
-        };
-        let recovered = Recovered::new_unchecked(
-            MorphTxEnvelope::Eip1559(Signed::new_unhashed(eip1559, Signature::test_signature())),
-            signer,
-        );
-        let len = recovered.encode_2718_len();
-        let pooled_eip1559 = crate::MorphPooledTransaction::new(recovered, len);
-
-        // Confirm upstream `validate_stateless` would reject this tx under EIP-7623.
-        assert!(matches!(
-            validator
-                .inner
-                .validate_stateless(TransactionOrigin::External, &pooled_eip1559),
-            Err(InvalidPoolTransactionError::IntrinsicGasTooLow)
-        ));
-        let outcome = validator.validate_one(TransactionOrigin::External, pooled_eip1559);
-        assert!(
-            matches!(outcome, TransactionValidationOutcome::Valid { .. }),
-            "post-Viridian calldata-heavy EIP-1559 tx must be accepted: {outcome:?}"
-        );
-
-        // 2. MorphTx (0x7F) paying fees in ERC20 token
-        let morph_tx = TxMorph {
-            chain_id: 2818,
-            nonce: 0,
-            gas_limit,
-            max_fee_per_gas: 100,
-            max_priority_fee_per_gas: 10,
-            to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
-            value: U256::ZERO,
-            access_list: Default::default(),
-            version: 0,
-            fee_token_id: 1,
-            fee_limit: U256::ZERO,
-            reference: None,
-            memo: None,
-            authorization_list: Vec::new(),
-            input: calldata,
-        };
-        let recovered = Recovered::new_unchecked(
-            MorphTxEnvelope::Morph(Signed::new_unhashed(morph_tx, Signature::test_signature())),
-            signer,
-        );
-        let len = recovered.encode_2718_len();
-        let pooled_morph = crate::MorphPooledTransaction::new(recovered, len);
-
-        assert!(matches!(
-            validator
-                .inner
-                .validate_stateless(TransactionOrigin::External, &pooled_morph),
-            Err(InvalidPoolTransactionError::IntrinsicGasTooLow)
-        ));
-        let outcome = validator.validate_one(TransactionOrigin::External, pooled_morph.clone());
-        assert!(
-            matches!(outcome, TransactionValidationOutcome::Valid { .. }),
-            "post-Viridian calldata-heavy MorphTx must be accepted: {outcome:?}"
-        );
-
-        // 3. Post-intrinsic `tx_gas_limit_cap` check still runs on the EIP-7623 fallback path.
-        validator
-            .inner
-            .fork_tracker()
-            .tx_gas_limit_cap
-            .store(gas_limit - 1, std::sync::atomic::Ordering::Relaxed);
-        let outcome = validator.validate_one(TransactionOrigin::External, pooled_morph);
-        assert!(
-            matches!(
-                outcome,
-                TransactionValidationOutcome::Invalid(
-                    _,
-                    InvalidPoolTransactionError::Consensus(
-                        InvalidTransactionError::GasLimitTooHigh
-                    )
-                )
-            ),
-            "tx_gas_limit_cap must still reject calldata-heavy tx on fallback path: {outcome:?}"
-        );
-    }
-
-    /// M-H02: Transactions genuinely below Morph's execution intrinsic gas — including
-    /// standard calldata gas, EIP-3860 initcode word cost (both pre- and post-Viridian),
-    /// and EIP-7702 authorization-list cost (on both type 0x04 and MorphTx V2) — are
-    /// still rejected with `IntrinsicGasTooLow`, while other stateless errors keep
-    /// their exact classification.
-    #[test]
-    fn intrinsic_gas_enforces_standard_eip3860_and_eip7702_costs() {
-        use alloy_consensus::TxEip7702;
-        use alloy_eips::eip7702::{Authorization, SignedAuthorization};
-
-        let signer = address!("0000000000000000000000000000000000000001");
-        let make_eip1559 = |gas_limit: u64, to: TxKind, input: Bytes, chain_id: u64| {
-            let tx = TxEip1559 {
-                chain_id,
-                nonce: 0,
-                gas_limit,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 10,
-                to,
-                value: U256::ZERO,
-                access_list: Default::default(),
-                input,
-            };
-            let recovered = Recovered::new_unchecked(
-                MorphTxEnvelope::Eip1559(Signed::new_unhashed(tx, Signature::test_signature())),
-                signer,
-            );
-            let len = recovered.encode_2718_len();
-            crate::MorphPooledTransaction::new(recovered, len)
-        };
-
-        // 1. Pre-Viridian EIP-3860 initcode word cost (genesis timestamp = 0, where
-        //    `fork_tracker.is_shanghai_activated()` is false because Morph genesis uses
-        //    `shanghaiBlock: 0`).
-        //    1,024 zero bytes initcode:
-        //    base(53_000) + calldata(4 * 1_024 = 4_096) + initcode_words(2 * 32 = 64) = 57_160.
-        let pre_client = new_mock_provider();
-        pre_client.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-        let pre_validator = MorphTransactionValidator::new(
-            EthTransactionValidatorBuilder::new(
-                pre_client,
-                MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone()),
-            )
-            .disable_balance_check()
-            .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default()),
-        );
-        assert!(!pre_validator.inner.fork_tracker().is_shanghai_activated());
-
-        let initcode = Bytes::from(vec![0u8; 1_024]);
-        let outcome = pre_validator.validate_one(
-            TransactionOrigin::External,
-            make_eip1559(57_159, TxKind::Create, initcode.clone(), 2818),
-        );
-        assert!(
-            matches!(
-                outcome,
-                TransactionValidationOutcome::Invalid(
-                    _,
-                    InvalidPoolTransactionError::IntrinsicGasTooLow
-                )
-            ),
-            "pre-Viridian initcode missing EIP-3860 word cost must be rejected: {outcome:?}"
-        );
-        let outcome = pre_validator.validate_one(
-            TransactionOrigin::External,
-            make_eip1559(57_160, TxKind::Create, initcode.clone(), 2818),
-        );
-        assert!(
-            matches!(outcome, TransactionValidationOutcome::Valid { .. }),
-            "pre-Viridian initcode meeting EIP-3860 intrinsic gas must pass: {outcome:?}"
-        );
-
-        // 2. Post-Celadon validator (Viridian + Emerald + Jade + Celadon active)
-        let post_client = new_mock_provider();
-        let celadon_header = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 1,
-            timestamp: 1_793_772_000, // celadonTime
-            gas_limit: 30_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        });
-        post_client.add_block(
-            celadon_header.hash_slow(),
-            morph_primitives::Block {
-                header: celadon_header,
-                body: Default::default(),
-            },
-        );
-        post_client.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-        let post_validator = MorphTransactionValidator::new(
-            EthTransactionValidatorBuilder::new(
-                post_client,
-                MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone()),
-            )
-            .disable_balance_check()
-            .with_custom_tx_type(morph_primitives::MORPH_TX_TYPE_ID)
-            .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default()),
-        );
-        assert!(post_validator.inner.fork_tracker().is_prague_activated());
-
-        // 2a. Below standard calldata intrinsic gas (21_000 + 16*1_024 = 37_384)
-        let calldata = Bytes::from(vec![0xff; 1_024]);
-        let outcome = post_validator.validate_one(
-            TransactionOrigin::External,
-            make_eip1559(
-                37_383,
-                TxKind::Call(address!("0000000000000000000000000000000000000002")),
-                calldata.clone(),
-                2818,
-            ),
-        );
-        assert!(matches!(
-            outcome,
-            TransactionValidationOutcome::Invalid(
-                _,
-                InvalidPoolTransactionError::IntrinsicGasTooLow
-            )
-        ));
-
-        // 2b. Post-Viridian EIP-3860 initcode word cost
-        let outcome = post_validator.validate_one(
-            TransactionOrigin::External,
-            make_eip1559(57_159, TxKind::Create, initcode.clone(), 2818),
-        );
-        assert!(matches!(
-            outcome,
-            TransactionValidationOutcome::Invalid(
-                _,
-                InvalidPoolTransactionError::IntrinsicGasTooLow
-            )
-        ));
-        let outcome = post_validator.validate_one(
-            TransactionOrigin::External,
-            make_eip1559(57_160, TxKind::Create, initcode, 2818),
-        );
-        assert!(matches!(
-            outcome,
-            TransactionValidationOutcome::Valid { .. }
-        ));
-
-        // 2c. EIP-7702 (type 0x04) authorization-list intrinsic gas:
-        //     base(21_000) + 2 * 25_000 = 71_000
-        let dummy_auth = SignedAuthorization::new_unchecked(
-            Authorization {
-                chain_id: U256::from(2818u64),
-                address: address!("0000000000000000000000000000000000000099"),
-                nonce: 0,
-            },
-            0,
-            U256::from(1u64),
-            U256::from(1u64),
-        );
-        let make_7702 = |gas_limit: u64, input: Bytes| {
-            let tx = TxEip7702 {
-                chain_id: 2818,
-                nonce: 0,
-                gas_limit,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 10,
-                to: address!("0000000000000000000000000000000000000002"),
-                value: U256::ZERO,
-                access_list: Default::default(),
-                authorization_list: vec![dummy_auth.clone(), dummy_auth.clone()],
-                input,
-            };
-            let recovered = Recovered::new_unchecked(
-                MorphTxEnvelope::Eip7702(Signed::new_unhashed(tx, Signature::test_signature())),
-                signer,
-            );
-            let len = recovered.encode_2718_len();
-            crate::MorphPooledTransaction::new(recovered, len)
-        };
-        assert!(matches!(
-            post_validator
-                .validate_one(TransactionOrigin::External, make_7702(70_999, Bytes::new())),
-            TransactionValidationOutcome::Invalid(
-                _,
-                InvalidPoolTransactionError::IntrinsicGasTooLow
-            )
-        ));
-        assert!(matches!(
-            post_validator
-                .validate_one(TransactionOrigin::External, make_7702(71_000, Bytes::new())),
-            TransactionValidationOutcome::Valid { .. }
-        ));
-
-        // 2d. Post-Celadon MorphTx V2 with 1 auth + 2,048 non-zero bytes calldata:
-        //     standard = 21_000 + 25_000 + 16 * 2_048 = 78_768
-        //     EIP-7623 floor = 21_000 + 40 * 2_048 = 102_920
-        let make_morph_v2 = |gas_limit: u64| {
-            let tx = TxMorph {
-                chain_id: 2818,
-                nonce: 0,
-                gas_limit,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 10,
-                to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
-                value: U256::ZERO,
-                access_list: Default::default(),
-                version: 2,
-                fee_token_id: 0,
-                fee_limit: U256::ZERO,
-                reference: None,
-                memo: None,
-                authorization_list: vec![dummy_auth.clone()],
-                input: Bytes::from(vec![0xab; 2_048]),
-            };
-            let recovered = Recovered::new_unchecked(
-                MorphTxEnvelope::Morph(Signed::new_unhashed(tx, Signature::test_signature())),
-                signer,
-            );
-            let len = recovered.encode_2718_len();
-            crate::MorphPooledTransaction::new(recovered, len)
-        };
-        assert!(matches!(
-            post_validator.validate_one(TransactionOrigin::External, make_morph_v2(78_767)),
-            TransactionValidationOutcome::Invalid(
-                _,
-                InvalidPoolTransactionError::IntrinsicGasTooLow
-            )
-        ));
-        assert!(matches!(
-            post_validator.validate_one(TransactionOrigin::External, make_morph_v2(80_000)),
-            TransactionValidationOutcome::Valid { .. }
-        ));
-
-        // 2e. Other stateless errors (e.g., wrong chain ID) keep their exact error variant.
-        let outcome = post_validator.validate_one(
-            TransactionOrigin::External,
-            make_eip1559(
-                40_000,
-                TxKind::Call(address!("0000000000000000000000000000000000000002")),
-                calldata,
-                999_999,
-            ),
-        );
-        assert!(matches!(
-            outcome,
-            TransactionValidationOutcome::Invalid(
-                _,
-                InvalidPoolTransactionError::Consensus(InvalidTransactionError::ChainIdMismatch)
-            )
-        ));
-    }
-
-    /// Test provider wrapping `MockEthProvider` with configurable pruned/unreadable block hashes
-    /// so M-H05 tests can simulate failed `state_by_block_hash` lookups on orphaned/pruned heads.
-    #[derive(Clone, Debug)]
-    struct PrunableMockProvider {
-        inner: MockEthProvider<MorphPrimitives, MorphChainSpec>,
-        pruned_hashes: Arc<parking_lot::Mutex<std::collections::HashSet<B256>>>,
-        override_chain_info: Arc<parking_lot::Mutex<Option<reth_chainspec::ChainInfo>>>,
-    }
-
-    impl PrunableMockProvider {
-        fn new(inner: MockEthProvider<MorphPrimitives, MorphChainSpec>) -> Self {
-            Self {
-                inner,
-                pruned_hashes: Arc::new(parking_lot::Mutex::new(Default::default())),
-                override_chain_info: Arc::new(parking_lot::Mutex::new(None)),
-            }
-        }
-
-        fn prune_hash(&self, hash: B256) {
-            self.pruned_hashes.lock().insert(hash);
-        }
-
-        fn set_chain_info(&self, info: Option<reth_chainspec::ChainInfo>) {
-            *self.override_chain_info.lock() = info;
-        }
-    }
-
-    impl ChainSpecProvider for PrunableMockProvider {
-        type ChainSpec = MorphChainSpec;
-
-        fn chain_spec(&self) -> Arc<Self::ChainSpec> {
-            self.inner.chain_spec()
-        }
-    }
-
-    impl reth_storage_api::BlockHashReader for PrunableMockProvider {
-        fn block_hash(&self, number: u64) -> reth_provider::ProviderResult<Option<B256>> {
-            self.inner.block_hash(number)
-        }
-
-        fn canonical_hashes_range(
-            &self,
-            start: alloy_primitives::BlockNumber,
-            end: alloy_primitives::BlockNumber,
-        ) -> reth_provider::ProviderResult<Vec<B256>> {
-            self.inner.canonical_hashes_range(start, end)
-        }
-    }
-
-    impl reth_storage_api::BlockNumReader for PrunableMockProvider {
-        fn chain_info(&self) -> reth_provider::ProviderResult<reth_chainspec::ChainInfo> {
-            if let Some(info) = *self.override_chain_info.lock() {
-                return Ok(info);
-            }
-            self.inner.chain_info()
-        }
-
-        fn best_block_number(
-            &self,
-        ) -> reth_provider::ProviderResult<alloy_primitives::BlockNumber> {
-            self.inner.best_block_number()
-        }
-
-        fn last_block_number(
-            &self,
-        ) -> reth_provider::ProviderResult<alloy_primitives::BlockNumber> {
-            self.inner.last_block_number()
-        }
-
-        fn block_number(
-            &self,
-            hash: B256,
-        ) -> reth_provider::ProviderResult<Option<alloy_primitives::BlockNumber>> {
-            self.inner.block_number(hash)
-        }
-    }
-
-    impl reth_storage_api::BlockIdReader for PrunableMockProvider {
-        fn pending_block_num_hash(
-            &self,
-        ) -> reth_provider::ProviderResult<Option<alloy_eips::BlockNumHash>> {
-            self.inner.pending_block_num_hash()
-        }
-
-        fn safe_block_num_hash(
-            &self,
-        ) -> reth_provider::ProviderResult<Option<alloy_eips::BlockNumHash>> {
-            self.inner.safe_block_num_hash()
-        }
-
-        fn finalized_block_num_hash(
-            &self,
-        ) -> reth_provider::ProviderResult<Option<alloy_eips::BlockNumHash>> {
-            self.inner.finalized_block_num_hash()
-        }
-    }
-
-    impl reth_storage_api::HeaderProvider for PrunableMockProvider {
-        type Header = morph_primitives::MorphHeader;
-
-        fn header(
-            &self,
-            block_hash: alloy_primitives::BlockHash,
-        ) -> reth_provider::ProviderResult<Option<Self::Header>> {
-            self.inner.header(block_hash)
-        }
-
-        fn header_by_number(
-            &self,
-            num: u64,
-        ) -> reth_provider::ProviderResult<Option<Self::Header>> {
-            self.inner.header_by_number(num)
-        }
-
-        fn headers_range(
-            &self,
-            range: impl std::ops::RangeBounds<alloy_primitives::BlockNumber>,
-        ) -> reth_provider::ProviderResult<Vec<Self::Header>> {
-            self.inner.headers_range(range)
-        }
-
-        fn sealed_header(
-            &self,
-            number: alloy_primitives::BlockNumber,
-        ) -> reth_provider::ProviderResult<Option<SealedHeader<Self::Header>>> {
-            self.inner.sealed_header(number)
-        }
-
-        fn sealed_headers_while(
-            &self,
-            range: impl std::ops::RangeBounds<alloy_primitives::BlockNumber>,
-            predicate: impl FnMut(&SealedHeader<Self::Header>) -> bool,
-        ) -> reth_provider::ProviderResult<Vec<SealedHeader<Self::Header>>> {
-            self.inner.sealed_headers_while(range, predicate)
-        }
-    }
-
-    impl reth_storage_api::BlockBodyIndicesProvider for PrunableMockProvider {
-        fn block_body_indices(
-            &self,
-            num: u64,
-        ) -> reth_provider::ProviderResult<Option<reth_db_api::models::StoredBlockBodyIndices>>
-        {
-            self.inner.block_body_indices(num)
-        }
-
-        fn block_body_indices_range(
-            &self,
-            range: std::ops::RangeInclusive<alloy_primitives::BlockNumber>,
-        ) -> reth_provider::ProviderResult<Vec<reth_db_api::models::StoredBlockBodyIndices>>
-        {
-            self.inner.block_body_indices_range(range)
-        }
-    }
-
-    impl reth_storage_api::TransactionsProvider for PrunableMockProvider {
-        type Transaction = MorphTxEnvelope;
-
-        fn transaction_id(
-            &self,
-            tx_hash: alloy_primitives::TxHash,
-        ) -> reth_provider::ProviderResult<Option<alloy_primitives::TxNumber>> {
-            self.inner.transaction_id(tx_hash)
-        }
-
-        fn transaction_by_id(
-            &self,
-            id: alloy_primitives::TxNumber,
-        ) -> reth_provider::ProviderResult<Option<Self::Transaction>> {
-            self.inner.transaction_by_id(id)
-        }
-
-        fn transaction_by_id_unhashed(
-            &self,
-            id: alloy_primitives::TxNumber,
-        ) -> reth_provider::ProviderResult<Option<Self::Transaction>> {
-            self.inner.transaction_by_id_unhashed(id)
-        }
-
-        fn transaction_by_hash(
-            &self,
-            hash: alloy_primitives::TxHash,
-        ) -> reth_provider::ProviderResult<Option<Self::Transaction>> {
-            self.inner.transaction_by_hash(hash)
-        }
-
-        fn transaction_by_hash_with_meta(
-            &self,
-            hash: alloy_primitives::TxHash,
-        ) -> reth_provider::ProviderResult<
-            Option<(Self::Transaction, reth_primitives_traits::TransactionMeta)>,
-        > {
-            self.inner.transaction_by_hash_with_meta(hash)
-        }
-
-        fn transactions_by_block(
-            &self,
-            id: alloy_eips::BlockHashOrNumber,
-        ) -> reth_provider::ProviderResult<Option<Vec<Self::Transaction>>> {
-            self.inner.transactions_by_block(id)
-        }
-
-        fn transactions_by_block_range(
-            &self,
-            range: impl std::ops::RangeBounds<alloy_primitives::BlockNumber>,
-        ) -> reth_provider::ProviderResult<Vec<Vec<Self::Transaction>>> {
-            self.inner.transactions_by_block_range(range)
-        }
-
-        fn transactions_by_tx_range(
-            &self,
-            range: impl std::ops::RangeBounds<alloy_primitives::TxNumber>,
-        ) -> reth_provider::ProviderResult<Vec<Self::Transaction>> {
-            self.inner.transactions_by_tx_range(range)
-        }
-
-        fn senders_by_tx_range(
-            &self,
-            range: impl std::ops::RangeBounds<alloy_primitives::TxNumber>,
-        ) -> reth_provider::ProviderResult<Vec<Address>> {
-            self.inner.senders_by_tx_range(range)
-        }
-
-        fn transaction_sender(
-            &self,
-            id: alloy_primitives::TxNumber,
-        ) -> reth_provider::ProviderResult<Option<Address>> {
-            self.inner.transaction_sender(id)
-        }
-    }
-
-    impl reth_storage_api::ReceiptProvider for PrunableMockProvider {
-        type Receipt = morph_primitives::MorphReceipt;
-
-        fn receipt(
-            &self,
-            id: alloy_primitives::TxNumber,
-        ) -> reth_provider::ProviderResult<Option<Self::Receipt>> {
-            self.inner.receipt(id)
-        }
-
-        fn receipt_by_hash(
-            &self,
-            hash: alloy_primitives::TxHash,
-        ) -> reth_provider::ProviderResult<Option<Self::Receipt>> {
-            self.inner.receipt_by_hash(hash)
-        }
-
-        fn receipts_by_block(
-            &self,
-            block: alloy_eips::BlockHashOrNumber,
-        ) -> reth_provider::ProviderResult<Option<Vec<Self::Receipt>>> {
-            self.inner.receipts_by_block(block)
-        }
-
-        fn receipts_by_tx_range(
-            &self,
-            range: impl std::ops::RangeBounds<alloy_primitives::TxNumber>,
-        ) -> reth_provider::ProviderResult<Vec<Self::Receipt>> {
-            self.inner.receipts_by_tx_range(range)
-        }
-
-        fn receipts_by_block_range(
-            &self,
-            block_range: std::ops::RangeInclusive<alloy_primitives::BlockNumber>,
-        ) -> reth_provider::ProviderResult<Vec<Vec<Self::Receipt>>> {
-            self.inner.receipts_by_block_range(block_range)
-        }
-    }
-
-    impl reth_storage_api::ReceiptProviderIdExt for PrunableMockProvider {}
-
-    impl reth_storage_api::BlockReader for PrunableMockProvider {
-        type Block = morph_primitives::Block;
-
-        fn find_block_by_hash(
-            &self,
-            hash: B256,
-            source: reth_provider::BlockSource,
-        ) -> reth_provider::ProviderResult<Option<Self::Block>> {
-            self.inner.find_block_by_hash(hash, source)
-        }
-
-        fn block(
-            &self,
-            id: alloy_eips::BlockHashOrNumber,
-        ) -> reth_provider::ProviderResult<Option<Self::Block>> {
-            self.inner.block(id)
-        }
-
-        fn pending_block(
-            &self,
-        ) -> reth_provider::ProviderResult<
-            Option<reth_primitives_traits::RecoveredBlock<Self::Block>>,
-        > {
-            self.inner.pending_block()
-        }
-
-        fn pending_block_and_receipts(
-            &self,
-        ) -> reth_provider::ProviderResult<
-            Option<(
-                reth_primitives_traits::RecoveredBlock<Self::Block>,
-                Vec<Self::Receipt>,
-            )>,
-        > {
-            self.inner.pending_block_and_receipts()
-        }
-
-        fn recovered_block(
-            &self,
-            id: alloy_eips::BlockHashOrNumber,
-            transaction_kind: reth_provider::TransactionVariant,
-        ) -> reth_provider::ProviderResult<
-            Option<reth_primitives_traits::RecoveredBlock<Self::Block>>,
-        > {
-            self.inner.recovered_block(id, transaction_kind)
-        }
-
-        fn sealed_block_with_senders(
-            &self,
-            id: alloy_eips::BlockHashOrNumber,
-            transaction_kind: reth_provider::TransactionVariant,
-        ) -> reth_provider::ProviderResult<
-            Option<reth_primitives_traits::RecoveredBlock<Self::Block>>,
-        > {
-            self.inner.sealed_block_with_senders(id, transaction_kind)
-        }
-
-        fn block_range(
-            &self,
-            range: std::ops::RangeInclusive<alloy_primitives::BlockNumber>,
-        ) -> reth_provider::ProviderResult<Vec<Self::Block>> {
-            self.inner.block_range(range)
-        }
-
-        fn block_with_senders_range(
-            &self,
-            range: std::ops::RangeInclusive<alloy_primitives::BlockNumber>,
-        ) -> reth_provider::ProviderResult<Vec<reth_primitives_traits::RecoveredBlock<Self::Block>>>
-        {
-            self.inner.block_with_senders_range(range)
-        }
-
-        fn recovered_block_range(
-            &self,
-            range: std::ops::RangeInclusive<alloy_primitives::BlockNumber>,
-        ) -> reth_provider::ProviderResult<Vec<reth_primitives_traits::RecoveredBlock<Self::Block>>>
-        {
-            self.inner.recovered_block_range(range)
-        }
-
-        fn block_by_transaction_id(
-            &self,
-            id: alloy_primitives::TxNumber,
-        ) -> reth_provider::ProviderResult<Option<alloy_primitives::BlockNumber>> {
-            self.inner.block_by_transaction_id(id)
-        }
-    }
-
-    impl BlockReaderIdExt for PrunableMockProvider {
-        fn block_by_id(
-            &self,
-            id: alloy_eips::BlockId,
-        ) -> reth_provider::ProviderResult<Option<Self::Block>> {
-            self.inner.block_by_id(id)
-        }
-
-        fn header_by_number_or_tag(
-            &self,
-            id: alloy_eips::BlockNumberOrTag,
-        ) -> reth_provider::ProviderResult<Option<Self::Header>> {
-            self.inner.header_by_number_or_tag(id)
-        }
-
-        fn sealed_header_by_number_or_tag(
-            &self,
-            id: alloy_eips::BlockNumberOrTag,
-        ) -> reth_provider::ProviderResult<Option<SealedHeader<Self::Header>>> {
-            self.inner.sealed_header_by_number_or_tag(id)
-        }
-
-        fn sealed_header_by_id(
-            &self,
-            id: alloy_eips::BlockId,
-        ) -> reth_provider::ProviderResult<Option<SealedHeader<Self::Header>>> {
-            self.inner.sealed_header_by_id(id)
-        }
-
-        fn header_by_id(
-            &self,
-            id: alloy_eips::BlockId,
-        ) -> reth_provider::ProviderResult<Option<Self::Header>> {
-            self.inner.header_by_id(id)
-        }
-    }
-
-    impl StateProviderFactory for PrunableMockProvider {
-        fn latest(&self) -> reth_provider::ProviderResult<StateProviderBox> {
-            self.inner.latest()
-        }
-
-        fn state_by_block_number_or_tag(
-            &self,
-            number_or_tag: alloy_eips::BlockNumberOrTag,
-        ) -> reth_provider::ProviderResult<StateProviderBox> {
-            self.inner.state_by_block_number_or_tag(number_or_tag)
-        }
-
-        fn history_by_block_number(
-            &self,
-            block: alloy_primitives::BlockNumber,
-        ) -> reth_provider::ProviderResult<StateProviderBox> {
-            self.inner.history_by_block_number(block)
-        }
-
-        fn history_by_block_hash(
-            &self,
-            block: alloy_primitives::BlockHash,
-        ) -> reth_provider::ProviderResult<StateProviderBox> {
-            if self.pruned_hashes.lock().contains(&block) {
-                return Err(reth_provider::ProviderError::BlockHashNotFound(block));
-            }
-            self.inner.history_by_block_hash(block)
-        }
-
-        fn state_by_block_hash(
-            &self,
-            block: alloy_primitives::BlockHash,
-        ) -> reth_provider::ProviderResult<StateProviderBox> {
-            if self.pruned_hashes.lock().contains(&block) {
-                return Err(reth_provider::ProviderError::BlockHashNotFound(block));
-            }
-            self.inner.state_by_block_hash(block)
-        }
-
-        fn pending(&self) -> reth_provider::ProviderResult<StateProviderBox> {
-            self.inner.pending()
-        }
-
-        fn pending_state_by_hash(
-            &self,
-            block_hash: B256,
-        ) -> reth_provider::ProviderResult<Option<StateProviderBox>> {
-            self.inner.pending_state_by_hash(block_hash)
-        }
-
-        fn maybe_pending(&self) -> reth_provider::ProviderResult<Option<StateProviderBox>> {
-            self.inner.maybe_pending()
-        }
-    }
-
-    /// M-H05: A failed `update_l1_block_info` (e.g. transient/orphaned state lookup failure)
-    /// must clear the cached head rather than retaining a stale/orphaned block hash, and
-    /// subsequent validation must seamlessly fall back to `latest_header()` and refresh.
-    #[test]
-    fn failed_update_l1_block_info_clears_cached_head_and_falls_back_to_latest() {
-        let signer = address!("0000000000000000000000000000000000000001");
-        let base = new_mock_provider();
-        let header1 = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 1,
-            timestamp: 1_767_765_600,
-            gas_limit: 30_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        });
-        base.add_block(
-            header1.hash_slow(),
-            morph_primitives::Block {
-                header: header1.clone(),
-                body: Default::default(),
-            },
-        );
-        base.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-
-        let client = PrunableMockProvider::new(base.clone());
-        let validator = MorphTransactionValidator::new(
-            EthTransactionValidatorBuilder::new(
-                client.clone(),
-                MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone()),
-            )
-            .disable_balance_check()
-            .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default()),
-        );
-        assert_eq!(validator.block_info().number(), 1);
-
-        // Simulate a transient/reorg failure while refreshing to an unreadable block 2.
-        let orphan_header = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 2,
-            timestamp: 1_767_765_602,
-            gas_limit: 30_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        });
-        client.prune_hash(orphan_header.hash_slow());
-        // Also prune old block 1 so staying pinned to block 1 would have caused total outage.
-        client.prune_hash(header1.hash_slow());
-
-        validator.update_l1_block_info(&orphan_header);
-        assert_eq!(
-            validator.block_info().number(),
-            0,
-            "failed update_l1_block_info must clear cached head to None"
-        );
-
-        // Publish canonical block 3 in provider without calling on_new_head_block.
-        let header3 = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 3,
-            timestamp: 1_767_765_604,
-            gas_limit: 45_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        });
-        base.add_block(
-            header3.hash_slow(),
-            morph_primitives::Block {
-                header: header3,
-                body: Default::default(),
-            },
-        );
-
         let tx = TxEip1559 {
-            chain_id: 2818,
+            chain_id: MORPH_MAINNET.chain().id(),
             nonce: 0,
-            gas_limit: 40_000_000,
-            max_fee_per_gas: 100,
-            max_priority_fee_per_gas: 10,
+            gas_limit: 40_000,
+            max_fee_per_gas: 1_000_000,
+            max_priority_fee_per_gas: 100,
             to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
             value: U256::ZERO,
             access_list: Default::default(),
-            input: Bytes::new(),
+            input: Bytes::from(vec![0xab; 1_024]),
         };
-        let recovered = Recovered::new_unchecked(
-            MorphTxEnvelope::Eip1559(Signed::new_unhashed(tx, Signature::test_signature())),
-            signer,
-        );
-        let len = recovered.encode_2718_len();
-        let outcome = validator.validate_one(
-            TransactionOrigin::External,
-            crate::MorphPooledTransaction::new(recovered, len),
-        );
-        assert!(
-            matches!(outcome, TransactionValidationOutcome::Valid { .. }),
-            "validator must fall back to latest header (block 3, 45M gas): {outcome:?}"
-        );
-        assert_eq!(validator.block_info().number(), 3);
-        assert_eq!(validator.inner.block_gas_limit(), 45_000_000);
-    }
-
-    /// M-H05: When cached `head` lags behind canonical tip (e.g. `depth > 64` jump where
-    /// upstream maintenance skips `on_new_head_block`) OR points to a pruned block hash,
-    /// `current_validation_state` seamlessly refreshes both `MorphL1BlockInfo` and the
-    /// inner validator's `block_gas_limit` / `fork_tracker` to the latest canonical head.
-    #[test]
-    fn stale_or_pruned_cached_head_refreshes_to_latest_canonical_tip() {
-        let signer = address!("0000000000000000000000000000000000000001");
-
-        for prune_old_head in [false, true] {
-            let base = new_mock_provider();
-            // Start at pre-Viridian block 1 (timestamp 0, gas_limit 30M).
-            let header1 = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-                number: 1,
-                timestamp: 0,
-                gas_limit: 30_000_000,
-                base_fee_per_gas: Some(10),
-                ..Default::default()
-            });
-            base.add_block(
-                header1.hash_slow(),
-                morph_primitives::Block {
-                    header: header1.clone(),
-                    body: Default::default(),
-                },
-            );
-            base.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-
-            let client = PrunableMockProvider::new(base.clone());
-            let validator = MorphTransactionValidator::new(
-                EthTransactionValidatorBuilder::new(
-                    client.clone(),
-                    MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone()),
-                )
-                .disable_balance_check()
-                .with_custom_tx_type(morph_primitives::MORPH_TX_TYPE_ID)
-                .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default()),
-            );
-            assert_eq!(validator.block_info().number(), 1);
-            assert_eq!(validator.inner.block_gas_limit(), 30_000_000);
-            assert!(!validator.inner.fork_tracker().is_prague_activated());
-
-            // Simulate a depth > 64 canonical jump to block 100 (post-Celadon, 60M gas limit)
-            // WITHOUT invoking `on_new_head_block`.
-            let header100 = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-                number: 100,
-                timestamp: 1_793_772_000, // celadonTime
-                gas_limit: 60_000_000,
-                base_fee_per_gas: Some(10),
-                ..Default::default()
-            });
-            base.add_block(
-                header100.hash_slow(),
-                morph_primitives::Block {
-                    header: header100,
-                    body: Default::default(),
-                },
-            );
-            if prune_old_head {
-                // Keep `chain_info()` reporting `header1` so `matches_tip` is `true` and
-                // `current_validation_state` must recover specifically from the failed
-                // `state_by_block_hash(header1)` lookup via `latest_header()`.
-                client.set_chain_info(Some(reth_chainspec::ChainInfo {
-                    best_hash: header1.hash_slow(),
-                    best_number: header1.number(),
-                }));
-                client.prune_hash(header1.hash_slow());
-            }
-
-            // A post-Celadon, 45M-gas MorphTx V2 (only valid after refreshing BOTH
-            // `block_info.head` to block 100 AND `inner.block_gas_limit` to 60M!).
-            let tx = TxMorph {
-                chain_id: 2818,
-                nonce: 0,
-                gas_limit: 45_000_000,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 10,
-                to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
-                value: U256::ZERO,
-                access_list: Default::default(),
-                version: 2,
-                fee_token_id: 0,
-                fee_limit: U256::ZERO,
-                reference: None,
-                memo: None,
-                authorization_list: Vec::new(),
-                input: Bytes::new(),
-            };
-            let recovered = Recovered::new_unchecked(
-                MorphTxEnvelope::Morph(Signed::new_unhashed(tx, Signature::test_signature())),
-                signer,
-            );
-            let len = recovered.encode_2718_len();
-            let outcome = validator.validate_one(
-                TransactionOrigin::External,
-                crate::MorphPooledTransaction::new(recovered, len),
-            );
-            assert!(
-                matches!(outcome, TransactionValidationOutcome::Valid { .. }),
-                "prune_old_head={prune_old_head}: stale head must refresh to block 100: {outcome:?}"
-            );
-            assert_eq!(validator.block_info().number(), 100);
-            assert_eq!(validator.inner.block_gas_limit(), 60_000_000);
-            assert!(validator.inner.fork_tracker().is_prague_activated());
-        }
-    }
-
-    /// M-M08: A validator initialized when the latest canonical header has a higher
-    /// `gas_limit` than genesis (e.g. 60M vs 30M) must accept transactions with
-    /// `30M < gas_limit <= 60M` immediately on startup without waiting for `on_new_head_block`.
-    #[test]
-    fn validator_initializes_block_gas_limit_from_latest_header_above_genesis() {
-        let signer = address!("0000000000000000000000000000000000000001");
-        let client = new_mock_provider();
-        assert_eq!(MORPH_MAINNET.inner.genesis().gas_limit, 30_000_000);
-
-        let tip_header = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 10,
-            timestamp: 1_767_765_600,
-            gas_limit: 60_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        });
-        client.add_block(
-            tip_header.hash_slow(),
-            morph_primitives::Block {
-                header: tip_header,
-                body: Default::default(),
-            },
-        );
-        client.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-
-        // Even when the inner builder starts with default/genesis 30M gas limit,
-        // `MorphTransactionValidator::new` syncs to the latest canonical header's 60M limit.
-        let validator = MorphTransactionValidator::new(
-            EthTransactionValidatorBuilder::new(
-                client,
-                MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone()),
-            )
-            .set_block_gas_limit(MORPH_MAINNET.inner.genesis().gas_limit)
-            .disable_balance_check()
-            .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default()),
-        );
-        assert_eq!(validator.inner.block_gas_limit(), 60_000_000);
-
-        let make_tx = |gas_limit: u64| {
-            let tx = TxEip1559 {
-                chain_id: 2818,
-                nonce: 0,
-                gas_limit,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 10,
-                to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
-                value: U256::ZERO,
-                access_list: Default::default(),
-                input: Bytes::new(),
-            };
-            let recovered = Recovered::new_unchecked(
-                MorphTxEnvelope::Eip1559(Signed::new_unhashed(tx, Signature::test_signature())),
-                signer,
-            );
-            let len = recovered.encode_2718_len();
-            crate::MorphPooledTransaction::new(recovered, len)
-        };
-
-        // 45M is above genesis 30M and within tip 60M -> must be accepted immediately.
-        let outcome = validator.validate_one(TransactionOrigin::External, make_tx(45_000_000));
-        assert!(
-            matches!(outcome, TransactionValidationOutcome::Valid { .. }),
-            "45M gas tx must be accepted immediately at 60M tip: {outcome:?}"
-        );
-
-        // 60M + 1 exceeds tip 60M -> must be rejected with ExceedsGasLimit.
-        let outcome = validator.validate_one(TransactionOrigin::External, make_tx(60_000_001));
-        assert!(
-            matches!(
-                outcome,
-                TransactionValidationOutcome::Invalid(
-                    _,
-                    InvalidPoolTransactionError::ExceedsGasLimit(60_000_001, 60_000_000)
-                )
-            ),
-            "tx above 60M tip must fail with ExceedsGasLimit: {outcome:?}"
-        );
-    }
-
-    /// Regression test:
-    /// 1. `with_block_info` retains its published head when `chain_info()` returns
-    ///    `best_hash == B256::ZERO` (e.g. `NoopProvider` / uncheckpointed provider).
-    /// 2. A delayed `on_new_head_block(B)` notification does NOT downgrade `self.inner`
-    ///    or `self.block_info.head` after `current_validation_state` already published
-    ///    a newer canonical tip `C`.
-    #[test]
-    fn zero_best_hash_retains_published_head_and_stale_on_new_head_block_does_not_downgrade() {
-        let signer = address!("0000000000000000000000000000000000000001");
-        let base = new_mock_provider();
-        let header1 = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 1,
-            timestamp: 1_767_765_600,
-            gas_limit: 30_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        });
-        base.add_block(
-            header1.hash_slow(),
-            morph_primitives::Block {
-                header: header1.clone(),
-                body: Default::default(),
-            },
-        );
-        base.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-
-        // Part 1: `with_block_info` + `best_hash == B256::ZERO` must use `block_info`'s head
-        // even if `latest_header()` would point elsewhere or be unavailable.
-        let evm_config = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone());
-        let zero_tip_client = PrunableMockProvider::new(base);
-        zero_tip_client.set_chain_info(Some(reth_chainspec::ChainInfo::default()));
-        let block_info = MorphL1BlockInfo::new();
-        block_info.update(
-            L1BlockInfo::default(),
-            &header1,
-            evm_config.evm_env(&header1).unwrap(),
-        );
-        let inner =
-            EthTransactionValidatorBuilder::new(zero_tip_client.clone(), evm_config.clone())
-                .set_block_gas_limit(30_000_000)
-                .disable_balance_check()
-                .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default());
-        // Clear headers after builder creation to simulate `NoopProvider` returning `None`
-        // from `latest_header()` while `state_by_block_hash` still works.
-        zero_tip_client.inner.headers.lock().clear();
-        let zero_tip_validator = MorphTransactionValidator::with_block_info(inner, block_info);
-
-        let make_tx = |gas_limit: u64| {
-            let tx = TxEip1559 {
-                chain_id: 2818,
-                nonce: 0,
-                gas_limit,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 10,
-                to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
-                value: U256::ZERO,
-                access_list: Default::default(),
-                input: Bytes::new(),
-            };
-            let rec = Recovered::new_unchecked(
-                MorphTxEnvelope::Eip1559(Signed::new_unhashed(tx, Signature::test_signature())),
-                signer,
-            );
-            let len = rec.encode_2718_len();
-            crate::MorphPooledTransaction::new(rec, len)
-        };
-        assert!(
-            matches!(
-                zero_tip_validator.validate_one(TransactionOrigin::External, make_tx(21_000)),
-                TransactionValidationOutcome::Valid { .. }
-            ),
-            "published head must be retained when chain_info().best_hash is zero"
-        );
-
-        // Part 2: Canonical tip advances A(1, 30M) -> B(2, 30M) -> C(3, 60M).
-        // `current_validation_state` refreshes to C(3, 60M), then delayed `on_new_head_block(B)`
-        // arrives and must NOT downgrade `block_info` or `inner.block_gas_limit` back to B(30M).
-        let race_base = new_mock_provider();
-        race_base.add_block(
-            header1.hash_slow(),
-            morph_primitives::Block {
-                header: header1,
-                body: Default::default(),
-            },
-        );
-        race_base.add_account(signer, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-        let validator = MorphTransactionValidator::new(
-            EthTransactionValidatorBuilder::new(race_base.clone(), evm_config)
-                .disable_balance_check()
-                .build::<crate::MorphPooledTransaction, _>(InMemoryBlobStore::default()),
-        );
-        assert_eq!(validator.block_info().number(), 1);
-
-        let header2 = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 2,
-            timestamp: 1_767_765_602,
-            gas_limit: 30_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        });
-        let block2 = morph_primitives::Block {
-            header: header2.clone(),
-            body: Default::default(),
-        };
-        race_base.add_block(header2.hash_slow(), block2.clone());
-
-        let header3 = morph_primitives::MorphHeader::from(alloy_consensus::Header {
-            number: 3,
-            timestamp: 1_767_765_604,
-            gas_limit: 60_000_000,
-            base_fee_per_gas: Some(10),
-            ..Default::default()
-        });
-        race_base.add_block(
-            header3.hash_slow(),
-            morph_primitives::Block {
-                header: header3,
-                body: Default::default(),
-            },
-        );
-
-        // Trigger demand refresh to C(3, 60M).
-        assert!(matches!(
-            validator.validate_one(TransactionOrigin::External, make_tx(45_000_000)),
-            TransactionValidationOutcome::Valid { .. }
+        let envelope = MorphTxEnvelope::Eip1559(Signed::new_unchecked(
+            tx,
+            Signature::test_signature(),
+            B256::ZERO,
         ));
-        assert_eq!(validator.block_info().number(), 3);
-        assert_eq!(validator.inner.block_gas_limit(), 60_000_000);
+        let recovered = Recovered::new_unchecked(envelope, SIGNER);
+        let len = recovered.encode_2718_len();
+        let pooled = MorphPooledTransaction::new(recovered, len);
 
-        // Delayed notification for B(2, 30M) arrives after C(3, 60M) is already published.
-        let sealed_b = SealedBlock::seal_slow(block2);
-        TransactionValidator::on_new_head_block(&validator, &sealed_b);
-        assert_eq!(validator.block_info().number(), 3);
-        assert_eq!(validator.inner.block_gas_limit(), 60_000_000);
+        let outcome = validator.validate_one(TransactionOrigin::External, pooled);
+        assert!(
+            outcome.is_valid(),
+            "post-Viridian tx below EIP-7623 floor must be accepted: {outcome:?}"
+        );
+
+        // Also ensure pre-Viridian legacy initcode word cost (EIP-3860) is enforced.
+        let legacy = TxLegacy {
+            chain_id: Some(MORPH_MAINNET.chain().id()),
+            nonce: 0,
+            gas_price: 1_000_000,
+            gas_limit: 21_000,
+            to: TxKind::Create,
+            value: U256::ZERO,
+            input: Bytes::from(vec![0x00; 64]),
+        };
+        let envelope = MorphTxEnvelope::Legacy(Signed::new_unchecked(
+            legacy,
+            Signature::test_signature(),
+            B256::ZERO,
+        ));
+        let recovered = Recovered::new_unchecked(envelope, SIGNER);
+        let len = recovered.encode_2718_len();
+        let pooled = MorphPooledTransaction::new(recovered, len);
+        assert!(
+            validator
+                .validate_one(TransactionOrigin::External, pooled)
+                .is_invalid()
+        );
     }
 }

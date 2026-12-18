@@ -6,7 +6,8 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 cd "${REPO_ROOT}"
 
-# Stop in reverse order: morphnode first, then morph-reth
+# Stop any pending proofs bootstrapper, then services in reverse order: morphnode first, then morph-reth
+pm2_stop_quiet "morph-proofs-bootstrap"
 pm2_stop "morph-node"
 pm2_stop "morph-reth"
 

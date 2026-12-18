@@ -27,7 +27,8 @@ use reth_node_builder::{
     },
 };
 use reth_provider::{
-    BlockWriter, CanonChainTracker, ChainSpecProvider, DBProvider, DatabaseProviderFactory,
+    BlockIdReader, BlockWriter, CanonChainTracker, ChainSpecProvider, DBProvider,
+    DatabaseProviderFactory,
 };
 use reth_prune_types::PruneMode;
 use reth_rpc_builder::{Identity, RethRpcModule};
@@ -66,7 +67,7 @@ pub struct MorphAddOns<
 impl<N> MorphAddOns<NodeAdapter<N>, MorphEthApiBuilder>
 where
     N: FullNodeTypes<Types = MorphNode>,
-    N::Provider: CanonChainTracker<Header = MorphHeader> + DatabaseProviderFactory,
+    N::Provider: CanonChainTracker + DatabaseProviderFactory,
     <N::Provider as DatabaseProviderFactory>::ProviderRW:
         BlockWriter<Block = Block, Receipt = MorphReceipt> + DBProvider,
 {
@@ -114,7 +115,7 @@ fn ensure_reference_index_pruning_compatible(
 impl<N> Default for MorphAddOns<NodeAdapter<N>, MorphEthApiBuilder>
 where
     N: FullNodeTypes<Types = MorphNode>,
-    N::Provider: CanonChainTracker<Header = MorphHeader> + DatabaseProviderFactory,
+    N::Provider: CanonChainTracker + DatabaseProviderFactory,
     <N::Provider as DatabaseProviderFactory>::ProviderRW:
         BlockWriter<Block = Block, Receipt = MorphReceipt> + DBProvider,
 {
@@ -126,7 +127,7 @@ where
 impl<N, EthB, PVB, EVB> NodeAddOns<N> for MorphAddOns<N, EthB, PVB, EVB>
 where
     N: FullNodeComponents<Types = MorphNode, Evm = MorphEvmConfig>,
-    N::Provider: CanonChainTracker<Header = MorphHeader> + DatabaseProviderFactory,
+    N::Provider: CanonChainTracker + DatabaseProviderFactory,
     <N::Provider as DatabaseProviderFactory>::ProviderRW:
         BlockWriter<Block = Block, Receipt = MorphReceipt> + DBProvider,
     EthB: EthApiBuilder<N>,
@@ -148,6 +149,7 @@ where
         let beacon_engine_handle = ctx.beacon_engine_handle.clone();
         let task_executor = ctx.node.task_executor().clone();
         let block_tag_tracker = std::sync::Arc::new(morph_engine_api::BlockTagTracker::default());
+        block_tag_tracker.record_finalized_hash(provider.finalized_block_hash()?);
 
         // The reference index backfills directly from canonical block bodies. Read the
         // effective modes from the provider so both CLI arguments and reth.toml are covered.
@@ -313,7 +315,7 @@ where
 impl<N, EthB, PVB, EVB> RethRpcAddOns<N> for MorphAddOns<N, EthB, PVB, EVB>
 where
     N: FullNodeComponents<Types = MorphNode, Evm = MorphEvmConfig>,
-    N::Provider: CanonChainTracker<Header = MorphHeader> + DatabaseProviderFactory,
+    N::Provider: CanonChainTracker + DatabaseProviderFactory,
     <N::Provider as DatabaseProviderFactory>::ProviderRW:
         BlockWriter<Block = Block, Receipt = MorphReceipt> + DBProvider,
     EthB: EthApiBuilder<N>,

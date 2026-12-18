@@ -41,7 +41,6 @@
 use crate::MorphConsensusError;
 use alloy_consensus::{BlockHeader as _, EMPTY_OMMER_ROOT_HASH, TxReceipt};
 use alloy_eips::eip2718::Encodable2718;
-use alloy_evm::block::BlockExecutionResult;
 use alloy_primitives::{B256, Bloom};
 use morph_chainspec::{MINIMUM_GAS_LIMIT, MorphChainSpec, MorphHardforks};
 use morph_primitives::{
@@ -52,6 +51,7 @@ use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, 
 use reth_consensus_common::validation::{
     validate_against_parent_hash_number, validate_body_against_header,
 };
+use reth_execution_types::BlockExecutionResult;
 use reth_primitives_traits::{
     BlockBody as BlockBodyTrait, BlockHeader, GotExpected, RecoveredBlock, SealedBlock,
     SealedHeader,
@@ -177,9 +177,9 @@ impl MorphConsensus {
         // From Jade onward, `next_l1_msg_index` must never decrease across blocks.
         // Pre-Jade historical blocks without L1 messages are permitted to carry an older/zero
         // `next_l1_msg_index` (matching morph-geth's `blockchain_l2.go` pre-Jade skip and
-        // `MorphTreeEngineValidator::validate_l1_msg_index_against_parent`); pre-Jade blocks
-        // that DO contain L1 messages remain constrained by `first_queue_index >= parent.next`
-        // and `header.next >= last_queue_index + 1`.
+        // `MorphConsensus::validate_l1_msg_index_against_parent`); pre-Jade blocks that DO
+        // contain L1 messages remain constrained by `first_queue_index >= parent.next` and
+        // `header.next >= last_queue_index + 1`.
         if self
             .chain_spec
             .is_jade_active_at_timestamp(header.timestamp())
@@ -420,7 +420,7 @@ impl HeaderValidator<MorphHeader> for MorphConsensus {
     /// 2. **Block Number**: Header's number must be parent's number + 1
     /// 3. **Timestamp**: Header's timestamp must be > parent's timestamp (>= from Emerald onward)
     /// 4. **Gas Limit**: Change must be within 1/1024 of parent's limit
-    /// 5. **L1 Message Index**: `next_l1_msg_index` must not decrease relative to the parent
+    /// 5. **L1 Message Index**: `next_l1_msg_index` must not decrease relative to the parent (post-Jade)
     fn validate_header_against_parent(
         &self,
         header: &SealedHeader<MorphHeader>,
@@ -2704,7 +2704,7 @@ mod tests {
             U256::ZERO,
         ));
 
-        let result = alloy_evm::block::BlockExecutionResult {
+        let result = BlockExecutionResult {
             receipts: vec![receipt],
             requests: Default::default(),
             gas_used: 21000,

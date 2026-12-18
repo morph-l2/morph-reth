@@ -52,6 +52,7 @@ reth-trie.workspace = true
 
 # Alloy
 alloy-consensus.workspace = true
+alloy-eip7928.workspace = true
 alloy-eips.workspace = true
 alloy-genesis.workspace = true
 alloy-hardforks.workspace = true
@@ -97,10 +98,11 @@ alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
+alloy-json-rpc.workspace = true
+alloy-rpc-client.workspace = true
 alloy-rpc-types-debug.workspace = true
 alloy-rpc-types-engine.workspace = true
 alloy-rpc-types-eth.workspace = true
-jsonrpsee.workspace = true
 morph-chainspec.workspace = true
 morph-payload-types.workspace = true
 morph-primitives.workspace = true

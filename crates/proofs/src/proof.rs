@@ -16,8 +16,7 @@ use reth_trie::{
 };
 use reth_trie_common::{
     AccountProof, ExecutionWitnessMode, HashedPostState, HashedPostStateSorted, HashedStorage,
-    MultiProof, MultiProofTargets, StorageMultiProof, StorageProof, TrieInput,
-    updates::TrieUpdates,
+    StorageMultiProof, StorageProof, TrieInputSorted, updates::TrieUpdates,
 };
 
 use crate::{
@@ -46,11 +45,10 @@ where
 
 /// Extends [`Proof`] with operations specific for working with [`MorphProofsStorage`].
 pub trait DatabaseProof<'tx, S: MorphProofsStore + 'tx> {
-    /// Generates the state proof for target account based on [`TrieInput`].
+    /// Generates the state proof for target account against the stored historical state.
     fn overlay_account_proof(
         storage: &'tx MorphProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
         address: Address,
         slots: &[B256],
     ) -> Result<AccountProof, StateProofError>;
@@ -60,29 +58,9 @@ pub trait DatabaseProof<'tx, S: MorphProofsStore + 'tx> {
         storage: &'tx MorphProofsStorage<S>,
         tx: &'cursor <MorphProofsStorage<S> as MorphProofsStore>::Tx<'tx>,
         block_number: u64,
-        input: TrieInput,
         address: Address,
         slots: &[B256],
     ) -> Result<AccountProof, StateProofError>
-    where
-        'tx: 'cursor;
-
-    /// Generates the state [`MultiProof`] for target hashed account and storage keys.
-    fn overlay_multiproof(
-        storage: &'tx MorphProofsStorage<S>,
-        block_number: u64,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> Result<MultiProof, StateProofError>;
-
-    /// Generates a state multiproof while reusing an existing read transaction.
-    fn overlay_multiproof_with_tx<'cursor>(
-        storage: &'tx MorphProofsStorage<S>,
-        tx: &'cursor <MorphProofsStorage<S> as MorphProofsStore>::Tx<'tx>,
-        block_number: u64,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> Result<MultiProof, StateProofError>
     where
         'tx: 'cursor;
 }
@@ -98,69 +76,25 @@ where
     fn overlay_account_proof(
         storage: &'tx MorphProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
         address: Address,
         slots: &[B256],
     ) -> Result<AccountProof, StateProofError> {
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        Self::overlay_account_proof_with_tx(storage, &tx, block_number, input, address, slots)
+        Self::overlay_account_proof_with_tx(storage, &tx, block_number, address, slots)
     }
 
     fn overlay_account_proof_with_tx<'cursor>(
         storage: &'tx MorphProofsStorage<S>,
         tx: &'cursor <MorphProofsStorage<S> as MorphProofsStore>::Tx<'tx>,
         block_number: u64,
-        input: TrieInput,
         address: Address,
         slots: &[B256],
     ) -> Result<AccountProof, StateProofError>
     where
         'tx: 'cursor,
     {
-        let nodes_sorted = input.nodes.into_sorted();
-        let state_sorted = input.state.into_sorted();
         let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
-        Proof::new(trie_factory.clone(), hashed_factory.clone())
-            .with_trie_cursor_factory(InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted))
-            .with_hashed_cursor_factory(HashedPostStateCursorFactory::new(
-                hashed_factory,
-                &state_sorted,
-            ))
-            .with_prefix_sets_mut(input.prefix_sets)
-            .account_proof(address, slots)
-    }
-
-    fn overlay_multiproof(
-        storage: &'tx MorphProofsStorage<S>,
-        block_number: u64,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> Result<MultiProof, StateProofError> {
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        Self::overlay_multiproof_with_tx(storage, &tx, block_number, input, targets)
-    }
-
-    fn overlay_multiproof_with_tx<'cursor>(
-        storage: &'tx MorphProofsStorage<S>,
-        tx: &'cursor <MorphProofsStorage<S> as MorphProofsStore>::Tx<'tx>,
-        block_number: u64,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> Result<MultiProof, StateProofError>
-    where
-        'tx: 'cursor,
-    {
-        let nodes_sorted = input.nodes.into_sorted();
-        let state_sorted = input.state.into_sorted();
-        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
-        Proof::new(trie_factory.clone(), hashed_factory.clone())
-            .with_trie_cursor_factory(InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted))
-            .with_hashed_cursor_factory(HashedPostStateCursorFactory::new(
-                hashed_factory,
-                &state_sorted,
-            ))
-            .with_prefix_sets_mut(input.prefix_sets)
-            .multiproof(targets)
+        Proof::new(trie_factory, hashed_factory).account_proof(address, slots)
     }
 }
 
@@ -187,7 +121,6 @@ pub trait DatabaseStorageProof<'tx, S: MorphProofsStore + 'tx> {
 
 impl<'tx, S> DatabaseStorageProof<'tx, S>
     for proof::StorageProof<
-        'static,
         MorphProofsTrieCursorFactory<'tx, 'tx, S>,
         MorphProofsHashedAccountCursorFactory<'tx, 'tx, S>,
     >
@@ -209,13 +142,13 @@ where
         );
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
-        proof::StorageProof::new(trie_factory, hashed_factory.clone(), address)
-            .with_hashed_cursor_factory(HashedPostStateCursorFactory::new(
-                hashed_factory,
-                &state_sorted,
-            ))
-            .with_prefix_set_mut(prefix_set)
-            .storage_proof(slot)
+        proof::StorageProof::new(
+            trie_factory,
+            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            address,
+        )
+        .with_prefix_set_mut(prefix_set)
+        .storage_proof(slot)
     }
 
     fn overlay_storage_multiproof(
@@ -234,13 +167,13 @@ where
         );
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
-        proof::StorageProof::new(trie_factory, hashed_factory.clone(), address)
-            .with_hashed_cursor_factory(HashedPostStateCursorFactory::new(
-                hashed_factory,
-                &state_sorted,
-            ))
-            .with_prefix_set_mut(prefix_set)
-            .storage_multiproof(targets)
+        proof::StorageProof::new(
+            trie_factory,
+            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            address,
+        )
+        .with_prefix_set_mut(prefix_set)
+        .storage_multiproof(targets)
     }
 }
 
@@ -267,19 +200,12 @@ pub trait DatabaseStateRoot<'tx, S: MorphProofsStore + 'tx + Clone>: Sized {
         post_state: HashedPostState,
     ) -> Result<(B256, TrieUpdates), StateRootError>;
 
-    /// Calculates the state root for provided [`HashedPostState`] using cached intermediate nodes.
-    fn overlay_root_from_nodes(
-        storage: &'tx MorphProofsStorage<S>,
-        block_number: u64,
-        input: TrieInput,
-    ) -> Result<B256, StateRootError>;
-
     /// Calculates the state root and trie updates for provided [`HashedPostState`] using
     /// cached intermediate nodes.
     fn overlay_root_from_nodes_with_updates(
         storage: &'tx MorphProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> Result<(B256, TrieUpdates), StateRootError>;
 }
 
@@ -325,35 +251,16 @@ where
         .root_with_updates()
     }
 
-    fn overlay_root_from_nodes(
-        storage: &'tx MorphProofsStorage<S>,
-        block_number: u64,
-        input: TrieInput,
-    ) -> Result<B256, StateRootError> {
-        let state_sorted = input.state.into_sorted();
-        let nodes_sorted = input.nodes.into_sorted();
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
-        StateRoot::new(
-            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
-        )
-        .with_prefix_sets(input.prefix_sets.freeze())
-        .root()
-    }
-
     fn overlay_root_from_nodes_with_updates(
         storage: &'tx MorphProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> Result<(B256, TrieUpdates), StateRootError> {
-        let state_sorted = input.state.into_sorted();
-        let nodes_sorted = input.nodes.into_sorted();
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         StateRoot::new(
-            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            InMemoryTrieCursorFactory::new(trie_factory, &input.nodes),
+            HashedPostStateCursorFactory::new(hashed_factory, &input.state),
         )
         .with_prefix_sets(input.prefix_sets.freeze())
         .root_with_updates()
@@ -403,11 +310,10 @@ where
 
 /// Extends [`TrieWitness`] with operations specific for working with [`MorphProofsStorage`].
 pub trait DatabaseTrieWitness<'tx, S: MorphProofsStore + 'tx + Clone> {
-    /// Generates the trie witness for the target state based on [`TrieInput`].
+    /// Generates the trie witness for applying `target` on top of the stored historical state.
     fn overlay_witness(
         storage: &'tx MorphProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> Result<B256Map<Bytes>, TrieWitnessError>;
@@ -417,7 +323,6 @@ pub trait DatabaseTrieWitness<'tx, S: MorphProofsStore + 'tx + Clone> {
         storage: &'tx MorphProofsStorage<S>,
         tx: &'cursor <MorphProofsStorage<S> as MorphProofsStore>::Tx<'tx>,
         block_number: u64,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> Result<B256Map<Bytes>, TrieWitnessError>
@@ -436,7 +341,6 @@ where
     fn overlay_witness(
         storage: &'tx MorphProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> Result<B256Map<Bytes>, TrieWitnessError> {
@@ -444,31 +348,22 @@ where
             let error = Into::<DatabaseError>::into(error);
             StateProofError::from(error)
         })?;
-        Self::overlay_witness_with_tx(storage, &tx, block_number, input, target, mode)
+        Self::overlay_witness_with_tx(storage, &tx, block_number, target, mode)
     }
 
     fn overlay_witness_with_tx<'cursor>(
         storage: &'tx MorphProofsStorage<S>,
         tx: &'cursor <MorphProofsStorage<S> as MorphProofsStore>::Tx<'tx>,
         block_number: u64,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> Result<B256Map<Bytes>, TrieWitnessError>
     where
         'tx: 'cursor,
     {
-        let nodes_sorted = input.nodes.into_sorted();
-        let state_sorted = input.state.into_sorted();
         let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
-        let witness = TrieWitness::new(trie_factory.clone(), hashed_factory.clone())
-            .with_trie_cursor_factory(InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted))
-            .with_hashed_cursor_factory(HashedPostStateCursorFactory::new(
-                hashed_factory,
-                &state_sorted,
-            ))
-            .with_prefix_sets_mut(input.prefix_sets)
-            .with_execution_witness_mode(mode);
+        let witness =
+            TrieWitness::new(trie_factory, hashed_factory).with_execution_witness_mode(mode);
         // Deliberate divergence from the vendored Base source, which force-includes the root node
         // unconditionally: only the legacy shape carries it, and a canonical witness is defined
         // without it. Aligned with reth's own `HistoricalStateProviderRef::witness` so a caller
@@ -538,9 +433,7 @@ mod tests {
             )
             .unwrap();
 
-        let proof =
-            Proof::overlay_account_proof(&storage, 1, TrieInput::default(), address, &[slot])
-                .unwrap();
+        let proof = Proof::overlay_account_proof(&storage, 1, address, &[slot]).unwrap();
 
         assert_eq!(proof.info, Some(account));
         assert_eq!(proof.storage_proofs.len(), 1);
@@ -615,15 +508,8 @@ mod tests {
             "request snapshot must retain the validated proof window"
         );
 
-        let proof = Proof::overlay_account_proof_with_tx(
-            &storage,
-            &request_tx,
-            0,
-            TrieInput::default(),
-            address,
-            &[],
-        )
-        .unwrap();
+        let proof =
+            Proof::overlay_account_proof_with_tx(&storage, &request_tx, 0, address, &[]).unwrap();
         assert!(proof.info.is_none());
         proof.verify(EMPTY_ROOT_HASH).unwrap();
     }
@@ -660,14 +546,8 @@ mod tests {
 
         let missing_address = Address::repeat_byte(0x33);
         let missing_slot = B256::repeat_byte(0x44);
-        let proof = Proof::overlay_account_proof(
-            &storage,
-            1,
-            TrieInput::default(),
-            missing_address,
-            &[missing_slot],
-        )
-        .unwrap();
+        let proof =
+            Proof::overlay_account_proof(&storage, 1, missing_address, &[missing_slot]).unwrap();
 
         assert!(proof.info.is_none());
         assert_eq!(proof.storage_proofs.len(), 1);

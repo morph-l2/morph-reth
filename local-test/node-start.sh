@@ -19,6 +19,9 @@ if pm2_is_running "morph-node"; then
   exit 0
 fi
 
+# Remove any stale stopped/errored pm2 entry so new CLI flags always take effect.
+pm2_stop_quiet "morph-node"
+
 # Ensure log directory exists
 mkdir -p "$(dirname "${NODE_LOG_FILE}")"
 
@@ -42,10 +45,12 @@ fi
 if [[ -n "${MORPH_NODE_EXTRA_FLAGS}" ]]; then
   # shellcheck disable=SC2206
   extra_flags=(${MORPH_NODE_EXTRA_FLAGS})
-  args+=("${extra_flags[@]}")
+  if [[ ${#extra_flags[@]} -gt 0 ]]; then
+    args+=("${extra_flags[@]}")
+  fi
 fi
 
 # Start morphnode with pm2
-pm2 start "${MORPHNODE_BIN}" --name morph-node -- "${args[@]}"
+pm2 start "${MORPHNODE_BIN}" --name morph-node --kill-timeout "${PM2_KILL_TIMEOUT_MS}" -- "${args[@]}"
 
 echo "Logs: pm2 logs morph-node"

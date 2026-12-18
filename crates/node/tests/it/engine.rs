@@ -9,7 +9,6 @@ use alloy_consensus::{BlockHeader, Sealable};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::PayloadAttributes;
-use jsonrpsee::core::client::ClientT;
 use morph_node::test_utils::{
     HardforkSchedule, L1MessageBuilder, MorphTxBuilder, TEST_TOKEN_ID, TestNodeBuilder,
     make_transfer_tx,
@@ -1332,7 +1331,7 @@ async fn set_block_tags_persists_to_mdbx_enforces_ordering_canonicality_and_pres
 
     // 1. Orphaned hash must be rejected as non-canonical (or not found).
     let orphan_err = client
-        .request::<(), _>("engine_setBlockTags", (orphan_2.hash, B256::ZERO))
+        .request::<_, ()>("engine_setBlockTags", (orphan_2.hash, B256::ZERO))
         .await
         .expect_err("orphaned block hash must be rejected by engine_setBlockTags")
         .to_string();
@@ -1343,14 +1342,14 @@ async fn set_block_tags_persists_to_mdbx_enforces_ordering_canonicality_and_pres
 
     // 2. Set safe = 2, finalized = 1.
     client
-        .request::<(), _>("engine_setBlockTags", (canon_2.hash, b1.hash))
+        .request::<_, ()>("engine_setBlockTags", (canon_2.hash, b1.hash))
         .await?;
     assert_eq!(node.inner.provider.safe_block_hash()?, Some(canon_2.hash));
     assert_eq!(node.inner.provider.finalized_block_hash()?, Some(b1.hash));
 
     // Partial update: finalized = 3 > existing safe = 2 must fail.
     let fin_gt_safe = client
-        .request::<(), _>("engine_setBlockTags", (B256::ZERO, canon_3.hash))
+        .request::<_, ()>("engine_setBlockTags", (B256::ZERO, canon_3.hash))
         .await
         .expect_err("finalized > existing safe must fail")
         .to_string();
@@ -1361,7 +1360,7 @@ async fn set_block_tags_persists_to_mdbx_enforces_ordering_canonicality_and_pres
 
     // Advance safe = 3, finalized = 2.
     client
-        .request::<(), _>("engine_setBlockTags", (canon_3.hash, canon_2.hash))
+        .request::<_, ()>("engine_setBlockTags", (canon_3.hash, canon_2.hash))
         .await?;
     assert_eq!(node.inner.provider.safe_block_hash()?, Some(canon_3.hash));
     assert_eq!(
@@ -1371,7 +1370,7 @@ async fn set_block_tags_persists_to_mdbx_enforces_ordering_canonicality_and_pres
 
     // Partial update: safe = 1 < existing finalized = 2 must fail.
     let safe_lt_fin = client
-        .request::<(), _>("engine_setBlockTags", (b1.hash, B256::ZERO))
+        .request::<_, ()>("engine_setBlockTags", (b1.hash, B256::ZERO))
         .await
         .expect_err("safe < existing finalized must fail")
         .to_string();
@@ -1383,7 +1382,7 @@ async fn set_block_tags_persists_to_mdbx_enforces_ordering_canonicality_and_pres
     // 3. Safe-only update (finalized == B256::ZERO) must advance safe to 4 while
     //    preserving finalized = 2 in both provider state and cached L1 finalized tracker.
     client
-        .request::<(), _>("engine_setBlockTags", (canon_4.hash, B256::ZERO))
+        .request::<_, ()>("engine_setBlockTags", (canon_4.hash, B256::ZERO))
         .await?;
     assert_eq!(node.inner.provider.safe_block_hash()?, Some(canon_4.hash));
     assert_eq!(
@@ -1391,11 +1390,11 @@ async fn set_block_tags_persists_to_mdbx_enforces_ordering_canonicality_and_pres
         Some(canon_2.hash)
     );
 
-    // 4. Advance additional blocks past reth's default persistence threshold (7) and
+    // 4. Advance additional blocks past reth's default persistence threshold (50) and
     //    memory buffer target (5) so block 4 is flushed to disk together with the queued
     //    safe=4 and finalized=2 MDBX checkpoints.
     let mut parent_hash = canon_4.hash;
-    for offset in 6..=12u64 {
+    for offset in 6..=56u64 {
         let next = assemble_l2_block_v2(
             &node,
             AssembleL2BlockV2Params {
@@ -1499,7 +1498,7 @@ async fn new_safe_l2_block_rejects_v2_morph_tx_before_celadon() -> eyre::Result<
 
     let client = node.auth_server_handle().http_client();
     let err = client
-        .request::<MorphHeader, _>("engine_newSafeL2Block", (safe_data,))
+        .request::<_, MorphHeader>("engine_newSafeL2Block", (safe_data,))
         .await
         .expect_err("pre-Celadon newSafeL2Block must reject supplied MorphTx V2")
         .to_string();
@@ -1833,6 +1832,115 @@ async fn validate_next_l1_msg_index_pre_jade_empty_l1_and_unpersisted_tree_paren
     assert!(
         honest_status.is_valid(),
         "honest AlreadySeen child_c must remain valid: {honest_status:?}"
+    );
+
+    Ok(())
+}
+
+/// `[MR-14]` When `engine_newL2BlockV2` reorganizes past an existing `safe` block so that
+/// the old `safe` block is no longer on the canonical chain, the orphaned `safe` tag must be
+/// rewound to the current `finalized` block (or genesis when no block is finalized yet) rather
+/// than pointing `"safe"` RPC queries at the abandoned fork.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_l2_block_v2_reorg_rewinds_orphaned_safe_tag() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, _wallet) = TestNodeBuilder::new().build().await?;
+    let node = nodes.pop().unwrap();
+    let auth = node.auth_server_handle().http_client();
+    let rpc = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let genesis = canonical_snapshot(&node)?;
+
+    // 1. Before any finalized block exists: build Genesis -> a1 (safe) -> a2 (safe), then
+    //    reorg onto Genesis -> b1 via `engine_newL2BlockV2`. `safe` must rewind to Genesis.
+    let a1 = assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: genesis.hash,
+            transactions: vec![],
+            timestamp: Some(10),
+        },
+    )
+    .await?;
+    import_l2_block(&node, a1.clone()).await?;
+    let a2 = assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: a1.hash,
+            transactions: vec![],
+            timestamp: Some(11),
+        },
+    )
+    .await?;
+    import_l2_block(&node, a2.clone()).await?;
+    auth.request::<_, ()>("engine_setBlockTags", (a2.hash, B256::ZERO))
+        .await?;
+    assert_eq!(canonical_snapshot(&node)?.safe_hash, Some(a2.hash));
+
+    let b1 = assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: genesis.hash,
+            transactions: vec![],
+            timestamp: Some(20),
+        },
+    )
+    .await?;
+    let imported_b1: MorphHeader = auth.request("engine_newL2BlockV2", (b1.clone(),)).await?;
+    assert_eq!(imported_b1.hash_slow(), b1.hash);
+    assert_eq!(
+        canonical_snapshot(&node)?.safe_hash,
+        Some(genesis.hash),
+        "orphaned safe tag without finalized block must rewind to genesis"
+    );
+    let safe_rpc_block: serde_json::Value =
+        rpc.request("eth_getBlockByNumber", ("safe", false)).await?;
+    assert_eq!(
+        safe_rpc_block["hash"].as_str(),
+        Some(genesis.hash.to_string().as_str())
+    );
+
+    // 2. With finalized = b1: advance b1 -> b2 (safe), then reorg onto b1 -> c2 via
+    //    `engine_newL2BlockV2`. `safe` must rewind to finalized `b1` (never stay on `b2`).
+    let b2 = assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: b1.hash,
+            transactions: vec![],
+            timestamp: Some(21),
+        },
+    )
+    .await?;
+    import_l2_block(&node, b2.clone()).await?;
+    auth.request::<_, ()>("engine_setBlockTags", (b2.hash, b1.hash))
+        .await?;
+    assert_eq!(canonical_snapshot(&node)?.safe_hash, Some(b2.hash));
+    assert_eq!(node.inner.provider.finalized_block_hash()?, Some(b1.hash));
+
+    let c2 = assemble_l2_block_v2(
+        &node,
+        AssembleL2BlockV2Params {
+            parent_hash: b1.hash,
+            transactions: vec![],
+            timestamp: Some(30),
+        },
+    )
+    .await?;
+    let imported_c2: MorphHeader = auth.request("engine_newL2BlockV2", (c2.clone(),)).await?;
+    assert_eq!(imported_c2.hash_slow(), c2.hash);
+    assert_eq!(
+        canonical_snapshot(&node)?.safe_hash,
+        Some(b1.hash),
+        "orphaned safe tag must rewind to finalized block b1"
+    );
+    let safe_rpc_block2: serde_json::Value =
+        rpc.request("eth_getBlockByNumber", ("safe", false)).await?;
+    assert_eq!(
+        safe_rpc_block2["hash"].as_str(),
+        Some(b1.hash.to_string().as_str())
     );
 
     Ok(())

@@ -1,104 +1,72 @@
 //! Morph `eth_call` / `eth_estimateGas` / `eth_simulateV1` overrides.
 //!
-//! - [`EstimateCall::estimate_gas_at`] replaces `MorphEvmConfig::evm_env`'s
-//!   `tx_gas_limit_cap = Some(header.gas_limit())` with `--rpc.gascap` (`0` =
-//!   unlimited) before delegating to upstream [`EstimateCall::estimate_gas_with`].
-//!   This both lets `blockOverrides.gasLimit` values above `header.gas_limit()`
-//!   take effect and clamps all estimation paths (zero-priced, ETH-paid,
-//!   token-paid, explicit `gas`, and diagnostic retries) to `call_gas_limit()`.
-//! - [`Call::caller_gas_allowance`] is overridden so `eth_estimateGas` caps
-//!   gas by `balance − value − l1_fee` (ETH path) or a token-denominated limit
-//!   (MorphTx `fee_token_id > 0`, see `token_gas_allowance`), clamped to
-//!   `call_gas_limit()` when non-zero. `eth_call` and sibling call/trace RPCs
-//!   (`eth_callMany`, `eth_createAccessList`, `debug_traceCall*`,
-//!   `trace_call*`) are detected via `cfg_env.disable_block_gas_limit = true`
-//!   and skip the L1-fee extension: fee-token callers start from `u64::MAX`
-//!   (since they may hold zero ETH) while ETH callers delegate to the upstream
-//!   balance allowance, and both are clamped to `call_gas_limit()` when
-//!   non-zero (backporting `paradigmxyz/reth#27586` so `--rpc.gascap` holds
-//!   even under `blockOverrides.gasLimit`).
 //! - [`EthCall::simulate_v1`] normalizes calls that combine Morph fields with
 //!   legacy `gasPrice` and delegates execution to the inner upstream
 //!   [`EthCall::simulate_v1`]; Morph L1 fee pricing is handled in
 //!   [`morph_evm::MorphBlockExecutor`] (`validation: true` placeholder encoding)
 //!   and `morph_revm` (`validation: false` empty envelope priced at zero L1 fee).
+//! - [`EstimateCall::estimate_gas_with`] replaces `MorphEvmConfig::evm_env`'s
+//!   `tx_gas_limit_cap = header.gas_limit()` with `--rpc.gascap` (`0` =
+//!   unlimited) before applying block overrides so `blockOverrides.gasLimit`
+//!   values above `header.gas_limit()` take effect, while fixing three upstream
+//!   estimation defects:
+//!   1. Cap balance allowance using `tx_env.gas_price` (`maxFeePerGas` for
+//!      dynamic-fee requests) instead of `effective_gas_price`.
+//!   2. Guard the `is_basic_transfer` 21,000-gas shortcut with
+//!      `highest_gas_limit >= MIN_TRANSACTION_GAS` so sub-21k allowances or
+//!      explicit `gas < 21_000` cannot bypass the cap.
+//!   3. Retry at `max_gas_limit` on revert / gas-too-high whenever
+//!      `highest_gas_limit < max_gas_limit`, covering EIP-1559 and MorphTx
+//!      requests whose legacy `gasPrice` field is absent.
+//! - [`Call::caller_gas_allowance`] caps `eth_estimateGas` by
+//!   `balance − value − l1_fee` (ETH path) or a token-denominated limit
+//!   (MorphTx `fee_token_id > 0`), clamped to `call_gas_limit()` when non-zero.
+//!   `eth_call` and sibling call/trace RPCs (`!BLOCK_GAS_LIMIT_CHECK`) skip the
+//!   L1-fee extension and likewise clamp to `call_gas_limit()` when non-zero.
 
 use crate::eth::{MorphEthApi, MorphNodeCore, transaction::normalize_simulate_call};
 use crate::{MorphEthApiError, MorphTransactionRequest};
-use alloy_evm::call::{CallError, caller_gas_allowance as upstream_caller_gas_allowance};
-use alloy_primitives::{Address, B256, Bytes, U256, U512};
+use alloy_network::TransactionBuilder;
+use alloy_primitives::{Address, Bytes, TxKind, U256, U512};
 use alloy_rpc_types_eth::{BlockId, simulate::SimulatePayload, state::EvmOverrides};
+use evm2::{
+    EvmFeatures, TxResult,
+    evm::{CacheDB, Db},
+    interpreter::InstrStop,
+    registry::HandlerError,
+};
 use morph_chainspec::{MorphChainSpec, MorphHardforks};
-use morph_revm::{L1BlockInfo, MorphEvmEnv, MorphTxExt, TokenFeeInfo, TokenRegistryEntry};
-use reth_evm::{EvmEnvFor, TxEnvFor};
+use morph_revm::{
+    L1BlockInfo, MorphEvmEnv, MorphTxEnv, MorphTxExt, TokenFeeInfo, TokenRegistryEntry,
+};
+use reth_chainspec::MIN_TRANSACTION_GAS;
+use reth_errors::ProviderError;
+use reth_evm::{
+    ConfigureEvm, Database, Evm, EvmEnv, EvmEnvFor, EvmTypesFor, TransactionEnvMut, TxEnvFor,
+    database::StateProviderDatabase,
+};
 use reth_provider::ChainSpecProvider;
 use reth_rpc_convert::{RpcConvert, RpcTxReq};
 use reth_rpc_eth_api::{
-    EthApiTypes, RpcNodeCore, RpcTypes,
+    AsEthApiError, EthApiTypes, FromEthApiError, FromEvmError, IntoEthApiError, RpcNodeCore,
+    RpcTypes,
     helpers::{
-        Call, EthCall, LoadPendingBlock, LoadState, SpawnBlocking, call::SimulatedBlocksResult,
-        estimate::EstimateCall,
+        Call, EthCall,
+        call::SimulatedBlocksResult,
+        estimate::{EstimateCall, update_estimated_gas_range},
     },
 };
-use reth_rpc_eth_types::{EthApiError, error::FromEthApiError, simulate::EthSimulateError};
-use revm::{
-    Database,
-    bytecode::Bytecode,
-    context::{Block, Transaction as RevmTransaction, result::EVMError},
-    context_interface::Cfg,
-    database_interface::DBErrorMarker,
-    state::AccountInfo,
+use reth_rpc_eth_types::{
+    EthApiError, RpcInvalidTransactionError,
+    cache::db::{apply_block_overrides, apply_state_overrides},
+    error::api::{FromEvmHalt, FromRevert},
+    simulate::EthSimulateError,
 };
+use reth_rpc_server_types::constants::gas_oracle::{CALL_STIPEND_GAS, ESTIMATE_GAS_ERROR_RATIO};
+use reth_storage_api::EvmStateProvider;
+use reth_tasks::cancel::is_cancelled;
 use std::borrow::Cow;
-
-/// Wrapper turning any [`EthApiError`] produced by an RPC database into a
-/// `revm::database_interface::DBErrorMarker` error for `alloy_evm::Database`.
-#[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-struct EthApiDbError(EthApiError);
-
-impl DBErrorMarker for EthApiDbError {}
-
-/// Bridges `revm::Database<Error: Into<EthApiError>>` (which lacks `Debug` and
-/// `DBErrorMarker`) to `alloy_evm::Database` so `TokenRegistryEntry::load_for_caller`
-/// can execute call-mode `balanceOf` directly against the RPC state DB.
-struct EthApiDbAdapter<'a, DB>(&'a mut DB);
-
-impl<DB> core::fmt::Debug for EthApiDbAdapter<'_, DB> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("EthApiDbAdapter").finish_non_exhaustive()
-    }
-}
-
-impl<DB> Database for EthApiDbAdapter<'_, DB>
-where
-    DB: Database,
-    DB::Error: Into<EthApiError>,
-{
-    type Error = EthApiDbError;
-
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        self.0.basic(address).map_err(|e| EthApiDbError(e.into()))
-    }
-
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        self.0
-            .code_by_hash(code_hash)
-            .map_err(|e| EthApiDbError(e.into()))
-    }
-
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        self.0
-            .storage(address, index)
-            .map_err(|e| EthApiDbError(e.into()))
-    }
-
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        self.0
-            .block_hash(number)
-            .map_err(|e| EthApiDbError(e.into()))
-    }
-}
+use tracing::trace;
 
 impl<N, Rpc> EthCall for MorphEthApi<N, Rpc>
 where
@@ -137,31 +105,222 @@ where
     N::Provider: ChainSpecProvider<ChainSpec = MorphChainSpec>,
     Rpc:
         reth_rpc_convert::RpcConvert<Primitives = N::Primitives, Error = EthApiError, Evm = N::Evm>,
+    Rpc::Network: RpcTypes<TransactionRequest = MorphTransactionRequest>,
     MorphEthApiError: reth_rpc_eth_types::error::FromEvmError<N::Evm>,
 {
-    async fn estimate_gas_at(
+    fn estimate_gas_with<S>(
         &self,
-        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
-        at: BlockId,
+        mut evm_env: EvmEnvFor<Self::Evm>,
+        mut request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        state: S,
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error>
     where
-        Self: LoadPendingBlock,
+        S: EvmStateProvider,
     {
-        let (mut evm_env, at) = self.evm_env_at(at).await?;
-        // Morph does not enforce EIP-7825's 2^24 cap; `MorphEvmConfig::evm_env` seeds
-        // `tx_gas_limit_cap = Some(header.gas_limit())` to neutralize Osaka's cap during
-        // block execution. Replacing it with `--rpc.gascap` (`0` = unlimited) lets
-        // `blockOverrides.gasLimit` above the header limit take effect while upstream
-        // `estimate_gas_with` clamps all estimation paths to `call_gas_limit()`.
-        let gas_cap = self.eth_api().gas_cap();
-        evm_env.cfg_env.tx_gas_limit_cap = Some(if gas_cap == 0 { u64::MAX } else { gas_cap });
+        evm_env.version_mut().features.remove(EvmFeatures::EIP3607);
+        evm_env
+            .version_mut()
+            .features
+            .remove(EvmFeatures::BASE_FEE_CHECK);
+        evm_env.version_mut().features.remove(
+            EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP,
+        );
 
-        self.spawn_blocking_io_fut(async move |this| {
-            let state = this.state_at_block_id(at).await?;
-            EstimateCall::estimate_gas_with(&this, evm_env, request, state, overrides)
-        })
-        .await
+        // Morph does not enforce EIP-7825's 2^24 cap; `MorphEvmConfig::evm_env` seeds
+        // `tx_gas_limit_cap = header.gas_limit()` to neutralize Osaka's cap during block
+        // execution. Replacing it with `--rpc.gascap` (`0` = unlimited) before block overrides
+        // lets `blockOverrides.gasLimit` above the header limit take effect while bounding all
+        // estimation paths and diagnostic retries to `call_gas_limit()`.
+        let gas_cap = self.call_gas_limit();
+        evm_env.version_mut().tx_gas_limit_cap = if gas_cap == 0 { u64::MAX } else { gas_cap };
+
+        request.as_mut().take_nonce();
+
+        let tx_request_gas_limit = request.as_ref().gas_limit();
+
+        let mut db = CacheDB::new(Db::new(StateProviderDatabase::new(state)));
+
+        if let Some(block_overrides) = overrides.block {
+            apply_block_overrides(*block_overrides, &mut db, &mut evm_env);
+        }
+
+        if let Some(state_override) = overrides.state {
+            apply_state_overrides(state_override, &mut db).map_err(Self::Error::from_eth_err)?;
+        }
+
+        let block_gas_limit = evm_env.block_env().gas_limit.to::<u64>();
+        let mut max_gas_limit = evm_env.version().tx_gas_caps().0.min(block_gas_limit);
+        if gas_cap != 0 {
+            max_gas_limit = max_gas_limit.min(gas_cap);
+        }
+
+        let mut highest_gas_limit = tx_request_gas_limit
+            .unwrap_or(max_gas_limit)
+            .min(max_gas_limit);
+
+        let is_basic_transfer = if request
+            .as_ref()
+            .input()
+            .is_none_or(|input| input.is_empty())
+            && let Some(TxKind::Call(to)) = request.as_ref().kind()
+        {
+            match db.get_account(&to) {
+                Ok(Some(account)) => account.is_empty_code_hash(),
+                Ok(None) => true,
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
+        let mut tx_env = self.create_txn_env(&evm_env, request, &mut db)?;
+
+        // Cap by caller balance whenever the worst-case fee cap (`gas_price` for legacy,
+        // `maxFeePerGas` for EIP-1559/EIP-7702/MorphTx) is non-zero.
+        if tx_env.gas_price > 0 {
+            let allowance = self.caller_gas_allowance(&mut db, &evm_env, &tx_env)?;
+            highest_gas_limit = highest_gas_limit.min(allowance);
+        }
+
+        let gas_constrained = highest_gas_limit < max_gas_limit;
+
+        trace!(
+            target: "rpc::eth::estimate",
+            ?tx_env,
+            gas_limit = highest_gas_limit,
+            is_basic_transfer,
+            "Starting gas estimation"
+        );
+
+        let mut evm = self.evm_config().evm_with_env(&mut db, evm_env);
+        let mut execute = move |gas_limit| {
+            tx_env.inner_mut().set_gas_limit(gas_limit);
+            evm.transact_result(&tx_env)
+                .map_err(<Self::Error as FromEvmError<Self::Evm>>::from_evm_err)
+        };
+
+        // Only short-circuit basic transfers when the capped gas budget actually
+        // covers MIN_TRANSACTION_GAS (21,000); otherwise fall through so the cap
+        // reports `GasRequiredExceedsAllowance`.
+        if is_basic_transfer
+            && highest_gas_limit >= MIN_TRANSACTION_GAS
+            && let Ok(res) = execute(MIN_TRANSACTION_GAS)
+            && res.status
+        {
+            return Ok(U256::from(res.tx_gas_used()));
+        }
+
+        let mut res = match execute(highest_gas_limit) {
+            Err(err) if err.is_gas_too_high() && gas_constrained => {
+                let retry = execute(max_gas_limit)?;
+                return map_out_of_gas_result::<_, EvmTypesFor<Self::Evm>>(
+                    retry,
+                    highest_gas_limit,
+                );
+            }
+            Err(err) if err.is_gas_too_low() => {
+                return Err(RpcInvalidTransactionError::GasRequiredExceedsAllowance {
+                    gas_limit: highest_gas_limit,
+                }
+                .into_eth_err());
+            }
+            ethres => ethres?,
+        };
+
+        let gas_refund = if res.status {
+            res.final_refunded()
+        } else if res.stop == InstrStop::Revert {
+            // Whenever `highest_gas_limit` was constrained below `max_gas_limit`
+            // (whether by explicit `gas`, Legacy `gasPrice`, or EIP-1559/MorphTx
+            // `maxFeePerGas` balance capping), retry with `max_gas_limit` to
+            // distinguish inner-call out-of-gas reverts from genuine contract reverts.
+            return if gas_constrained {
+                let retry = execute(max_gas_limit)?;
+                map_out_of_gas_result::<_, EvmTypesFor<Self::Evm>>(retry, highest_gas_limit)
+            } else {
+                Err(Self::Error::from_revert(res.output))
+            };
+        } else {
+            return Err(Self::Error::from_evm_halt(res.stop, highest_gas_limit));
+        };
+
+        let mut gas_used = res.tx_gas_used();
+        let mut lowest_gas_limit = gas_used.saturating_sub(1);
+
+        let optimistic_gas_limit = (gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63;
+        if optimistic_gas_limit < highest_gas_limit {
+            res = execute(optimistic_gas_limit)?;
+            gas_used = res.tx_gas_used();
+            update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
+                res,
+                optimistic_gas_limit,
+                &mut highest_gas_limit,
+                &mut lowest_gas_limit,
+            )?;
+        }
+
+        let mut mid_gas_limit = std::cmp::min(
+            gas_used * 3,
+            ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64,
+        );
+
+        trace!(
+            target: "rpc::eth::estimate",
+            ?highest_gas_limit,
+            ?lowest_gas_limit,
+            ?mid_gas_limit,
+            "Starting binary search for gas"
+        );
+
+        while lowest_gas_limit + 1 < highest_gas_limit {
+            let ratio = (highest_gas_limit - lowest_gas_limit) as f64 / (highest_gas_limit as f64);
+            if ratio < ESTIMATE_GAS_ERROR_RATIO {
+                break;
+            }
+
+            if is_cancelled() {
+                return Err(EthApiError::InternalEthError.into());
+            }
+
+            match execute(mid_gas_limit) {
+                Err(err) if err.is_gas_too_high() => {
+                    highest_gas_limit = mid_gas_limit;
+                }
+                Err(err) if err.is_gas_too_low() => {
+                    lowest_gas_limit = mid_gas_limit;
+                }
+                ethres => {
+                    update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
+                        ethres?,
+                        mid_gas_limit,
+                        &mut highest_gas_limit,
+                        &mut lowest_gas_limit,
+                    )?;
+                }
+            }
+
+            mid_gas_limit = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
+        }
+
+        Ok(U256::from(highest_gas_limit))
+    }
+}
+
+fn map_out_of_gas_result<Error, EvmTypes>(
+    result: TxResult<EvmTypes>,
+    requested_gas_limit: u64,
+) -> Result<U256, Error>
+where
+    Error: FromEvmHalt<InstrStop> + FromRevert + FromEthApiError,
+    EvmTypes: evm2::EvmTypes,
+{
+    if result.status {
+        Err(RpcInvalidTransactionError::BasicOutOfGas(requested_gas_limit).into_eth_err())
+    } else if result.stop == InstrStop::Revert {
+        Err(Error::from_revert(result.output))
+    } else {
+        Err(Error::from_evm_halt(result.stop, requested_gas_limit))
     }
 }
 
@@ -195,67 +354,32 @@ where
         evm_env: &EvmEnvFor<<Self as RpcNodeCore>::Evm>,
         tx_env: &TxEnvFor<<Self as RpcNodeCore>::Evm>,
     ) -> Result<u64, <Self as EthApiTypes>::Error> {
-        // `eth_call` and sibling call/trace RPCs (`eth_callMany`,
-        // `eth_createAccessList`, `debug_traceCall*`, `trace_call*`) reach
-        // here via `prepare_call_env`, which sets
-        // `cfg_env.disable_block_gas_limit = true`: no L1-fee cap.
-        //
-        // Token-fee callers can legitimately hold zero ETH, so start from
-        // `u64::MAX` instead of the ETH balance cap. In both modes, clamp to
-        // `call_gas_limit()` when non-zero (`0` means uncapped) so
-        // `prepare_call_env`'s `cap.min(block_env.gas_limit())` cannot exceed
-        // `--rpc.gascap` via `blockOverrides.gasLimit` or a block gas limit
-        // above `--rpc.gascap` (backporting `paradigmxyz/reth#27586`).
-        if evm_env.cfg_env.disable_block_gas_limit {
-            let allowance = if tx_env.fee_token_id.is_some_and(|id| id > 0) {
-                u64::MAX
-            } else {
-                upstream_caller_gas_allowance(&mut db, tx_env).map_err(|e| match e {
-                    CallError::Database(db_err) => MorphEthApiError::Eth(db_err.into()),
-                    CallError::InsufficientFunds(_) => {
-                        MorphEthApiError::InsufficientFundsForTransfer
-                    }
-                })?
-            };
-            return Ok(cap_call_gas_allowance(allowance, self.call_gas_limit()));
+        // `eth_call` and sibling call/trace RPCs (`eth_callMany`, `eth_createAccessList`,
+        // `debug_traceCall*`, `trace_call*`) reach here via `prepare_call_env`, which disables
+        // `BLOCK_GAS_LIMIT_CHECK`: no L1-fee cap. Token-fee callers can hold zero ETH, so start
+        // from `u64::MAX`, and clamp both modes to `call_gas_limit()` when non-zero.
+        if !evm_env
+            .version()
+            .feature(EvmFeatures::BLOCK_GAS_LIMIT_CHECK)
+        {
+            return call_gas_allowance(
+                &mut db,
+                tx_env.inner(),
+                tx_env.signer(),
+                self.call_gas_limit(),
+            );
         }
 
         // eth_estimateGas path.
         let l1_fee = self.estimate_l1_fee(&mut db, evm_env, tx_env)?;
-
-        let allowance = if let Some(fee_token_id) = tx_env.fee_token_id.filter(|id| *id > 0) {
-            load_caller_token_gas_allowance(
-                &mut db,
-                evm_env,
-                tx_env.caller(),
-                tx_env.value(),
-                l1_fee,
-                fee_token_id,
-                tx_env.fee_limit,
-                tx_env.gas_price(),
-                self.eth_api().gas_cap(),
-            )?
-        } else {
-            // allowance = (balance − value − l1_fee) / gas_price, done at wei
-            // precision so the remainder is not lost across the two
-            // subtractions.
-            let balance = db
-                .basic(tx_env.caller())
-                .map_err(|e| MorphEthApiError::Eth(e.into()))?
-                .map(|acc| acc.balance)
-                .unwrap_or_default();
-            let available = balance
-                .checked_sub(tx_env.value())
-                .ok_or(MorphEthApiError::InsufficientFundsForTransfer)?;
-            // Reject at `l1_fee >= available` so the RPC surfaces the real
-            // reason rather than a downstream "gas required exceeds allowance 0".
-            if l1_fee >= available {
-                return Err(MorphEthApiError::InsufficientFundsForL1Fee);
-            }
-            gas_allowance_from_balance(available - l1_fee, tx_env.gas_price())
-        };
-
-        Ok(cap_call_gas_allowance(allowance, self.call_gas_limit()))
+        estimate_gas_allowance(
+            &mut db,
+            evm_env,
+            tx_env.inner(),
+            tx_env.signer(),
+            l1_fee,
+            self.call_gas_limit(),
+        )
     }
 }
 
@@ -281,9 +405,9 @@ where
             return Ok(U256::ZERO);
         }
 
-        let block_number = u64::try_from(evm_env.block_env.inner.number)
+        let block_number = u64::try_from(evm_env.block_env().number)
             .map_err(|_| EthApiError::InvalidParams("invalid block number".to_string()))?;
-        let timestamp = u64::try_from(evm_env.block_env.inner.timestamp)
+        let timestamp = u64::try_from(evm_env.block_env().timestamp)
             .map_err(|_| EthApiError::InvalidParams("invalid block timestamp".to_string()))?;
         let chain_spec = self.provider().chain_spec();
         let hardfork = chain_spec.morph_hardfork_at(block_number, timestamp);
@@ -298,14 +422,125 @@ where
     }
 }
 
-/// Loads token registry metadata, validates token usability before executing any
-/// call-mode `balanceOf`, resolves the caller's token balance via
-/// [`TokenRegistryEntry::load_for_caller`], and computes the caller's gas allowance.
+/// Returns the EIP-2718 bytes used to size L1 data fees during `eth_estimateGas`.
 ///
-/// Database errors from registry reads, account reads, or call-mode `balanceOf`
-/// execution are propagated as [`MorphEthApiError::Eth`] rather than being masked
-/// as [`MorphEthApiError::InvalidFeeToken`].
-#[allow(clippy::too_many_arguments)]
+/// `EstimateCall::estimate_gas_with` constructs `tx_env` before clamping its gas limit
+/// to `min(tx_gas_limit_cap, block_gas_limit)`. When an oversized `gas` or `blockOverrides.gasLimit`
+/// exceeds that effective cap, re-encode with the capped gas limit so L1 fee sizing matches
+/// `morph-geth`'s `DoEstimateGas` / `ToMessage(gasCap)`.
+fn estimate_l1_fee_rlp_bytes<'a>(
+    evm_env: &MorphEvmEnv,
+    tx_env: &'a MorphTxEnv,
+) -> Result<Cow<'a, Bytes>, EthApiError> {
+    let effective_cap = evm_env
+        .version()
+        .tx_gas_caps()
+        .0
+        .min(evm_env.block_env().gas_limit.saturating_to::<u64>());
+    if tx_env.gas_limit > effective_cap {
+        let mut capped = tx_env.clone();
+        capped.gas_limit = effective_cap;
+        return Ok(Cow::Owned(capped.encode_for_l1_fee(evm_env.chain_id())));
+    }
+    tx_env
+        .rlp_bytes
+        .as_ref()
+        .map(Cow::Borrowed)
+        .ok_or_else(|| EthApiError::InvalidParams("missing rlp bytes for l1 fee".to_string()))
+}
+
+/// Cap a call or estimation gas ceiling / allowance by the configured RPC gas cap (`--rpc.gascap`),
+/// treating `0` as unlimited.
+fn cap_call_gas_allowance(allowance: u64, gas_cap: u64) -> u64 {
+    if gas_cap == 0 {
+        allowance
+    } else {
+        allowance.min(gas_cap)
+    }
+}
+
+/// Computes the caller's gas allowance on `eth_call` and sibling call/trace paths
+/// (`!BLOCK_GAS_LIMIT_CHECK`), where L1 fees are not capped.
+fn call_gas_allowance<DB>(
+    db: &mut DB,
+    tx_env: &MorphTxEnv,
+    caller: Address,
+    gas_cap: u64,
+) -> Result<u64, MorphEthApiError>
+where
+    DB: Database,
+    DB::Error: Into<EthApiError>,
+{
+    let allowance = if tx_env.uses_token_fee() {
+        u64::MAX
+    } else {
+        let balance = db
+            .get_account(&caller)
+            .map_err(|e| MorphEthApiError::Eth(e.into()))?
+            .map(|account| account.balance)
+            .unwrap_or_default();
+        let available = balance
+            .checked_sub(tx_env.value)
+            .ok_or(MorphEthApiError::InsufficientFundsForTransfer)?;
+        gas_allowance_from_balance(available, tx_env.gas_price)
+    };
+    Ok(cap_call_gas_allowance(allowance, gas_cap))
+}
+
+/// Computes the caller's gas allowance on `eth_estimateGas` (`BLOCK_GAS_LIMIT_CHECK`),
+/// accounting for `l1_fee` in either ERC20 tokens (`MorphTx` with `fee_token_id > 0`) or ETH.
+fn estimate_gas_allowance<DB>(
+    db: &mut DB,
+    evm_env: &MorphEvmEnv,
+    tx_env: &MorphTxEnv,
+    caller: Address,
+    l1_fee: U256,
+    gas_cap: u64,
+) -> Result<u64, MorphEthApiError>
+where
+    DB: Database,
+    DB::Error: Into<EthApiError>,
+{
+    let allowance = if tx_env.uses_token_fee()
+        && let Some(fee_token_id) = tx_env.fee_token_id
+    {
+        load_caller_token_gas_allowance(
+            db,
+            evm_env,
+            caller,
+            tx_env.value,
+            l1_fee,
+            fee_token_id,
+            tx_env.fee_limit,
+            tx_env.gas_price,
+        )?
+    } else {
+        // allowance = (balance − value − l1_fee) / gas_price, done at wei
+        // precision so the remainder is not lost across the two
+        // subtractions.
+        let balance = db
+            .get_account(&caller)
+            .map_err(|e| MorphEthApiError::Eth(e.into()))?
+            .map(|acc| acc.balance)
+            .unwrap_or_default();
+        let available = balance
+            .checked_sub(tx_env.value)
+            .ok_or(MorphEthApiError::InsufficientFundsForTransfer)?;
+        // Reject at `l1_fee >= available` so the RPC surfaces the real
+        // reason rather than a downstream "gas required exceeds allowance 0".
+        if l1_fee >= available {
+            return Err(MorphEthApiError::InsufficientFundsForL1Fee);
+        }
+        gas_allowance_from_balance(available - l1_fee, tx_env.gas_price)
+    };
+
+    Ok(cap_call_gas_allowance(allowance, gas_cap))
+}
+
+/// Loads token registry metadata, validates token usability and `tx.value` ETH coverage
+/// before executing any call-mode `balanceOf`, resolves `caller`'s token balance, and
+/// computes the caller's gas allowance.
+#[expect(clippy::too_many_arguments)]
 fn load_caller_token_gas_allowance<DB>(
     db: &mut DB,
     evm_env: &MorphEvmEnv,
@@ -315,40 +550,39 @@ fn load_caller_token_gas_allowance<DB>(
     fee_token_id: u16,
     fee_limit: Option<U256>,
     gas_price: u128,
-    gas_cap: u64,
 ) -> Result<u64, MorphEthApiError>
 where
-    DB: revm::Database,
+    DB: Database,
     DB::Error: Into<EthApiError>,
 {
-    let mut adapter = EthApiDbAdapter(db);
-    let entry = TokenRegistryEntry::load(&mut adapter, fee_token_id)
-        .map_err(|EthApiDbError(eth_err)| MorphEthApiError::Eth(eth_err))?
-        .ok_or(MorphEthApiError::InvalidFeeToken)?;
-    // Reject inactive or misconfigured (`price_ratio == 0` / `scale == 0`) tokens
-    // before invoking call-mode `balanceOf`, avoiding an unnecessary EVM execution.
-    let entry = entry
+    let entry = TokenRegistryEntry::load(db, fee_token_id)
+        .map_err(|e| MorphEthApiError::Eth(e.into()))?
+        .ok_or(MorphEthApiError::InvalidFeeToken)?
         .ensure_usable(fee_token_id)
         .map_err(|_| MorphEthApiError::InvalidFeeToken)?;
 
-    // ETH only needs to cover `value`; gas + L1 fee are paid in tokens.
-    // Checking `value` before call-mode `balanceOf` avoids spinning up an EVM
-    // when the caller cannot even cover `tx.value`.
-    let eth_balance = adapter
-        .basic(caller)
-        .map_err(|EthApiDbError(eth_err)| MorphEthApiError::Eth(eth_err))?
+    // ETH only needs to cover `value`; checking before call-mode `balanceOf` avoids
+    // spinning up an EVM when the caller cannot even cover `tx.value`.
+    let eth_balance = db
+        .get_account(&caller)
+        .map_err(|e| MorphEthApiError::Eth(e.into()))?
         .map(|acc| acc.balance)
         .unwrap_or_default();
     if eth_balance < value {
         return Err(MorphEthApiError::InsufficientFundsForTransfer);
     }
 
-    let token_fee_info = entry
-        .load_for_caller(&mut adapter, caller, evm_env)
-        .map_err(|err| match err {
-            EVMError::Database(EthApiDbError(eth_err)) => MorphEthApiError::Eth(eth_err),
-            _ => MorphEthApiError::InvalidFeeToken,
-        })?;
+    let token_fee_info = match entry.load_for_caller(db, caller, evm_env) {
+        Ok(info) => info,
+        Err(HandlerError::Database(db_err)) => {
+            if let Some(provider_err) = db_err.downcast_ref::<ProviderError>() {
+                return Err(MorphEthApiError::from(provider_err.clone()));
+            }
+            return Err(MorphEthApiError::from(ProviderError::other(db_err)));
+        }
+        Err(HandlerError::Fatal(msg)) => return Err(MorphEthApiError::Internal(msg.to_string())),
+        Err(_) => return Err(MorphEthApiError::InvalidFeeToken),
+    };
 
     token_gas_allowance(
         eth_balance,
@@ -357,62 +591,38 @@ where
         l1_fee,
         fee_limit,
         gas_price,
-        gas_cap,
     )
 }
 
-/// Returns the EIP-2718 bytes used to size L1 data fees during `eth_estimateGas`.
-///
-/// Upstream `EstimateCall::estimate_gas_with` constructs `tx_env` before clamping its gas limit
-/// to `min(tx_gas_limit_cap, block_gas_limit)`. When an oversized `gas` or `blockOverrides.gasLimit`
-/// exceeds that effective cap, re-encode with the capped gas limit so L1 fee sizing matches
-/// `morph-geth`'s `DoEstimateGas` / `ToMessage(gasCap)`.
-fn estimate_l1_fee_rlp_bytes<'a>(
-    evm_env: &morph_revm::MorphEvmEnv,
-    tx_env: &'a morph_revm::MorphTxEnv,
-) -> Result<Cow<'a, Bytes>, EthApiError> {
-    let effective_cap = evm_env
-        .cfg_env
-        .tx_gas_limit_cap()
-        .min(evm_env.block_env.gas_limit());
-    if tx_env.inner.gas_limit > effective_cap {
-        let mut capped = tx_env.clone();
-        capped.inner.gas_limit = effective_cap;
-        return Ok(Cow::Owned(
-            capped.encode_for_l1_fee(evm_env.cfg_env.chain_id),
-        ));
-    }
-    tx_env
-        .rlp_bytes
-        .as_ref()
-        .map(Cow::Borrowed)
-        .ok_or_else(|| EthApiError::InvalidParams("missing rlp bytes for l1 fee".to_string()))
-}
-
-/// Cap a call or estimation gas ceiling / allowance by the configured RPC gas cap (`--rpc.gascap`).
-///
-/// Matches upstream `reth` (`paradigmxyz/reth#27586`) and `morph-geth` (`DoEstimateGas`)
-/// conventions where `gas_cap == 0` disables the cap (`--rpc.gascap max` maps to `u64::MAX`,
-/// which is likewise a no-op under `.min(...)`).
-fn cap_call_gas_allowance(allowance: u64, gas_cap: u64) -> u64 {
-    if gas_cap == 0 {
-        allowance
-    } else {
-        allowance.min(gas_cap)
+/// Resolves fee-token metadata and `caller`'s balance (both direct-slot and call-mode `balanceOf`)
+/// for `eth_estimateGas`, preserving database/provider failures instead of masking them as
+/// [`MorphEthApiError::InvalidFeeToken`].
+#[cfg(test)]
+fn load_token_fee_info_for_allowance<DB: Database>(
+    db: &mut DB,
+    fee_token_id: u16,
+    caller: Address,
+    evm_env: &MorphEvmEnv,
+) -> Result<TokenFeeInfo, MorphEthApiError> {
+    match TokenFeeInfo::load_for_caller(db, fee_token_id, caller, evm_env) {
+        Ok(Some(info)) => Ok(info),
+        Ok(None) => Err(MorphEthApiError::InvalidFeeToken),
+        Err(HandlerError::Database(db_err)) => {
+            if let Some(provider_err) = db_err.downcast_ref::<ProviderError>() {
+                return Err(MorphEthApiError::from(provider_err.clone()));
+            }
+            Err(MorphEthApiError::from(ProviderError::other(db_err)))
+        }
+        Err(HandlerError::Fatal(msg)) => Err(MorphEthApiError::Internal(msg.to_string())),
+        Err(_) => Err(MorphEthApiError::InvalidFeeToken),
     }
 }
 
 /// Compute the gas allowance for a MorphTx fee-token caller.
 ///
-/// Pure function over the inputs `load_caller_token_gas_allowance` loads from
-/// the database, factored out so the affordability and bounding logic can be
-/// unit-tested without an EVM/DB stack.
-///
-/// The `gas_cap` argument is the per-call RPC ceiling (`EthApiNodeBackend::gas_cap()`),
-/// normalized so `0` means unlimited (`u64::MAX`) to match upstream reth. In call mode
-/// (`balance_slot.is_none()`), the resulting gas allowance is additionally clamped by
-/// `effective_gas_cap` so a call-mode token reporting a huge `balanceOf` cannot bypass
-/// an operator-configured `--rpc.gascap`.
+/// Both slot-mode and call-mode balances are already resolved in `token_fee_info.balance`;
+/// `--rpc.gascap` and `block_gas_limit` clamping are handled upstream by Reth's
+/// `estimate_gas_with`.
 fn token_gas_allowance(
     eth_balance: U256,
     value: U256,
@@ -420,7 +630,6 @@ fn token_gas_allowance(
     l1_fee: U256,
     fee_limit: Option<U256>,
     gas_price: u128,
-    gas_cap: u64,
 ) -> Result<u64, MorphEthApiError> {
     if !token_fee_info.is_active
         || token_fee_info.price_ratio.is_zero()
@@ -433,42 +642,38 @@ fn token_gas_allowance(
         return Err(MorphEthApiError::InsufficientFundsForTransfer);
     }
 
-    // Both slot-mode and call-mode carry the caller's resolved token balance
-    // (`load_for_caller`), so both use `effective_fee_limit`: `min(balance, fee_limit)`
-    // when `fee_limit > 0`, or `balance` when `fee_limit` is omitted / zero.
     let limit = token_fee_info.effective_fee_limit(fee_limit.unwrap_or_default());
-    let allowance = gas_allowance_from_token_limit(limit, l1_fee, token_fee_info, gas_price)?;
-
-    if token_fee_info.balance_slot.is_none() {
-        let effective_gas_cap = if gas_cap == 0 { u64::MAX } else { gas_cap };
-        Ok(allowance.min(effective_gas_cap))
-    } else {
-        Ok(allowance)
-    }
+    gas_allowance_from_token_limit(limit, l1_fee, token_fee_info, gas_price)
 }
 
-/// Convert a token-denominated affordability cap into a gas allowance.
+/// Convert a token-denominated affordability cap into an exact gas allowance.
 ///
-/// Computes the exact ETH-space budget `max_eth = floor(limit_token * price_ratio / scale)`
-/// (the exact inverse of `ceil((l2_fee + l1_fee) * scale / price_ratio) <= limit_token`),
-/// avoiding double-rounding the L1 fee in token space. Returns
-/// `InsufficientFundsForL1Fee` when `max_eth < l1_fee` or when a non-zero L1 fee leaves
-/// zero ETH for L2 execution gas; when `l1_fee == 0 && max_eth == 0`, returns `Ok(0)`
-/// (or `u64::MAX` when `gas_price == 0`) rather than falsely reporting an L1 fee shortfall.
+/// Execution charges `ceil((l1_fee + gas * gas_price) * scale / price_ratio) <= limit_token`.
+/// For integers `limit_token >= 0` and `price_ratio > 0`, `ceil(A / price_ratio) <= limit_token`
+/// holds iff `A <= limit_token * price_ratio`, i.e.:
+///
+/// `l1_fee + gas * gas_price <= floor((limit_token * price_ratio) / scale)`
+///
+/// Evaluating `limit_token * price_ratio` in [`U512`] avoids both intermediate `U256` saturation
+/// and the double-rounding loss of converting `l1_fee` to whole tokens first.
 fn gas_allowance_from_token_limit(
     limit_token: U256,
     l1_fee: U256,
     token_info: &TokenFeeInfo,
     gas_price: u128,
 ) -> Result<u64, MorphEthApiError> {
-    let max_eth =
-        token_amount_to_eth(limit_token, token_info).ok_or(MorphEthApiError::InvalidFeeToken)?;
-    let Some(available_eth) = max_eth.checked_sub(l1_fee) else {
-        return Err(MorphEthApiError::InsufficientFundsForL1Fee);
-    };
-    if available_eth.is_zero() && !l1_fee.is_zero() {
+    if token_info.price_ratio.is_zero() || token_info.scale.is_zero() {
+        return Err(MorphEthApiError::InvalidFeeToken);
+    }
+
+    let max_total_eth_u512 = (U512::from(limit_token) * U512::from(token_info.price_ratio))
+        / U512::from(token_info.scale);
+    let max_total_eth = max_total_eth_u512.saturating_to::<U256>();
+
+    if l1_fee >= max_total_eth {
         return Err(MorphEthApiError::InsufficientFundsForL1Fee);
     }
+    let available_eth = max_total_eth - l1_fee;
     Ok(gas_allowance_from_balance(available_eth, gas_price))
 }
 
@@ -491,25 +696,6 @@ fn gas_allowance_from_balance(balance: U256, gas_price: u128) -> u64 {
         return u64::MAX;
     }
     saturating_div_u128(balance, gas_price)
-}
-
-/// `eth = floor(token_amount * price_ratio / scale)`. `None` if
-/// `price_ratio` or `scale` is zero.
-///
-/// Floor (not ceil) is deliberate: this is the inverse of the
-/// protocol's `eth_to_token_amount`, which ceils to protect the
-/// protocol (undercharging loses revenue). An affordability budget
-/// must round in the opposite direction — the largest `eth` such
-/// that the corresponding token charge still fits the user's
-/// balance. With non-1:1 ratios, ceiling here would over-promise a
-/// gas budget the user cannot actually settle at execution time.
-fn token_amount_to_eth(token_amount: U256, info: &TokenFeeInfo) -> Option<U256> {
-    if info.price_ratio.is_zero() || info.scale.is_zero() {
-        return None;
-    }
-    let numerator = U512::from(token_amount) * U512::from(info.price_ratio);
-    let quotient = numerator / U512::from(info.scale);
-    Some(quotient.saturating_to::<U256>())
 }
 
 #[cfg(test)]
@@ -602,47 +788,57 @@ mod tests {
         }
     }
 
-    /// EVM-call mode with a user-supplied `fee_limit` bounded by `balanceOf(caller)`
-    /// must return the remaining-budget gas, never `u64::MAX`.
+    /// Both call-mode (`balance_slot == None`) and slot-mode (`balance_slot == Some(_)`)
+    /// resolve the caller's real token balance via `load_for_caller` and bound by
+    /// `effective_fee_limit(fee_limit)` = `min(balance, fee_limit)` (or `balance` when `fee_limit == 0`).
     #[test]
-    fn token_evm_call_mode_with_fee_limit_uses_user_budget() {
-        let token = token_1to1(None, U256::from(1_000u64));
-        let allowance = token_gas_allowance(
-            /* eth_balance */ U256::from(1u64),
-            /* value */ U256::ZERO,
-            &token,
-            /* l1_fee */ U256::from(10u64),
-            /* fee_limit */ Some(U256::from(110u64)),
-            /* gas_price */ 1,
-            /* gas_cap */ 50_000_000,
-        )
-        .expect("fee_limit and balance cover L1 fee with 100 wei to spare");
-        // (min(1000, 110) - 10) / 1 = 100 gas
-        assert_eq!(allowance, 100);
+    fn token_call_and_slot_modes_cap_by_min_of_resolved_balance_and_fee_limit() {
+        for balance_slot in [None, Some(U256::from(42u64))] {
+            let token = token_1to1(balance_slot, /* balance */ U256::from(1_000u64));
+
+            // fee_limit < balance → fee_limit binds.
+            let allowance = token_gas_allowance(
+                U256::ZERO,
+                U256::ZERO,
+                &token,
+                /* l1_fee */ U256::from(50u64),
+                /* fee_limit */ Some(U256::from(500u64)),
+                /* gas_price */ 1,
+            )
+            .expect("balance covers L1 fee");
+            assert_eq!(allowance, 450);
+
+            // fee_limit > balance → balance binds.
+            let allowance = token_gas_allowance(
+                U256::ZERO,
+                U256::ZERO,
+                &token,
+                U256::from(50u64),
+                Some(U256::from(10_000u64)),
+                1,
+            )
+            .expect("balance covers L1 fee");
+            assert_eq!(allowance, 950);
+
+            // No fee_limit or explicit Some(0) → balance binds.
+            for unlimited in [None, Some(U256::ZERO)] {
+                let allowance = token_gas_allowance(
+                    U256::ZERO,
+                    U256::ZERO,
+                    &token,
+                    U256::from(50u64),
+                    unlimited,
+                    1,
+                )
+                .expect("balance covers L1 fee");
+                assert_eq!(allowance, 950);
+            }
+        }
     }
 
-    /// EVM-call mode with zero caller balance cannot bypass affordability by
-    /// specifying a large `fee_limit`.
+    /// L1 fee >= effective token budget surfaces `InsufficientFundsForL1Fee`.
     #[test]
-    fn token_evm_call_mode_zero_balance_rejects_even_with_large_fee_limit() {
-        let token = token_1to1(None, U256::ZERO);
-        let err = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &token,
-            /* l1_fee */ U256::from(10u64),
-            /* fee_limit */ Some(U256::from(10_000u64)),
-            1,
-            50_000_000,
-        )
-        .expect_err("zero balance cannot cover non-zero L1 fee");
-        assert!(matches!(err, MorphEthApiError::InsufficientFundsForL1Fee));
-    }
-
-    /// EVM-call mode + `fee_limit` ≤ L1 fee: surface `InsufficientFundsForL1Fee`
-    /// rather than silently capping at zero.
-    #[test]
-    fn token_evm_call_mode_l1_fee_swallows_limit_returns_clear_error() {
+    fn token_l1_fee_swallows_limit_returns_clear_error() {
         let token = token_1to1(None, U256::from(1_000u64));
         let err = token_gas_allowance(
             U256::ZERO,
@@ -651,115 +847,16 @@ mod tests {
             /* l1_fee */ U256::from(100u64),
             /* fee_limit */ Some(U256::from(50u64)),
             1,
-            50_000_000,
         )
         .expect_err("fee_limit cannot cover L1 fee");
         assert!(matches!(err, MorphEthApiError::InsufficientFundsForL1Fee));
-    }
-
-    /// EVM-call mode without a `fee_limit` uses the resolved token balance and
-    /// still clamps to the per-call `gas_cap` (never `u64::MAX`).
-    #[test]
-    fn token_evm_call_mode_without_fee_limit_uses_balance_and_clamps_to_gas_cap() {
-        let cap = 5_000_000u64;
-
-        // Large resolved balance with no fee_limit clamps to `gas_cap`.
-        let rich_token = token_1to1(None, U256::from(100_000_000u64));
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &rich_token,
-            /* l1_fee */ U256::from(123u64),
-            /* fee_limit */ None,
-            1,
-            cap,
-        )
-        .expect("large balance without fee_limit must clamp to gas_cap");
-        assert_eq!(allowance, cap, "must equal gas_cap, not u64::MAX");
-
-        // Explicit Some(0) behaves identically to None (whole balance, clamped to gas_cap).
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &rich_token,
-            U256::from(123u64),
-            Some(U256::ZERO),
-            1,
-            cap,
-        )
-        .expect("Some(0) fee_limit must use whole balance clamped to gas_cap");
-        assert_eq!(allowance, cap);
-
-        // Smaller resolved balance caps below `gas_cap`.
-        let small_token = token_1to1(None, U256::from(500u64));
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &small_token,
-            U256::from(123u64),
-            None,
-            1,
-            cap,
-        )
-        .expect("balance of 500 covers L1 fee 123");
-        assert_eq!(allowance, 377);
-    }
-
-    /// Slot-mode regression: `min(balance, fee_limit)` budget; gas_cap unused.
-    #[test]
-    fn token_slot_mode_caps_by_min_of_balance_and_fee_limit() {
-        let token = token_1to1(
-            Some(U256::from(42u64)),
-            /* balance */ U256::from(1_000u64),
-        );
-
-        // fee_limit < balance → fee_limit binds.
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &token,
-            /* l1_fee */ U256::from(50u64),
-            /* fee_limit */ Some(U256::from(500u64)),
-            /* gas_price */ 1,
-            /* gas_cap (must NOT leak in) */ 9_999,
-        )
-        .expect("balance covers L1 fee");
-        // (500 - 50) / 1 = 450
-        assert_eq!(allowance, 450);
-
-        // fee_limit > balance → balance binds.
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &token,
-            U256::from(50u64),
-            Some(U256::from(10_000u64)),
-            1,
-            9_999,
-        )
-        .expect("balance covers L1 fee");
-        // (1000 - 50) / 1 = 950
-        assert_eq!(allowance, 950);
-
-        // No fee_limit → balance binds.
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &token,
-            U256::from(50u64),
-            None,
-            1,
-            9_999,
-        )
-        .expect("balance covers L1 fee");
-        assert_eq!(allowance, 950);
     }
 
     /// Inactive / misconfigured token returns InvalidFeeToken before any
     /// limit math runs (regardless of mode).
     #[test]
     fn token_inactive_or_misconfigured_returns_invalid_fee_token() {
-        let mut token = token_1to1(None, U256::ZERO);
+        let mut token = token_1to1(None, U256::from(1_000u64));
         token.is_active = false;
         let err = token_gas_allowance(
             U256::ZERO,
@@ -768,359 +865,201 @@ mod tests {
             U256::ZERO,
             Some(U256::from(1_000u64)),
             1,
-            50_000_000,
         )
         .expect_err("inactive token must reject");
         assert!(matches!(err, MorphEthApiError::InvalidFeeToken));
 
         let mut token = token_1to1(Some(U256::from(1u64)), U256::from(1_000u64));
         token.price_ratio = U256::ZERO;
-        let err = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &token,
-            U256::ZERO,
-            None,
-            1,
-            50_000_000,
-        )
-        .expect_err("zero price_ratio must reject");
+        let err = token_gas_allowance(U256::ZERO, U256::ZERO, &token, U256::ZERO, None, 1)
+            .expect_err("zero price_ratio must reject");
+        assert!(matches!(err, MorphEthApiError::InvalidFeeToken));
+
+        let mut token = token_1to1(Some(U256::from(1u64)), U256::from(1_000u64));
+        token.scale = U256::ZERO;
+        let err = token_gas_allowance(U256::ZERO, U256::ZERO, &token, U256::ZERO, None, 1)
+            .expect_err("zero scale must reject");
         assert!(matches!(err, MorphEthApiError::InvalidFeeToken));
     }
 
-    /// EVM-call mode with an absurd user-supplied `fee_limit` (e.g.
-    /// `U256::MAX`) and huge resolved balance must clamp to `gas_cap`,
-    /// never bypass the operator-configured `--rpc.gascap < block_gas_limit`.
+    /// Exact ETH-space conversion avoids L1-fee double-rounding and `U256` overflow:
+    /// 1) When `scale=1, price_ratio=10`, 1 token buys up to 10 wei total (`ceil((6 + 4) / 10) == 1`),
+    ///    so `l1_fee = 6` leaves 4 wei of execution gas rather than falsely failing `ceil(6/10) >= 1`.
+    /// 2) Non-unit `scale=10, price_ratio=3`: 1..=3 tokens afford 0 wei, 4 tokens afford 1 wei.
+    /// 3) Huge `limit_token * price_ratio > U256::MAX` uses `U512` instead of prematurely saturating.
     #[test]
-    fn token_evm_call_mode_huge_fee_limit_clamps_to_gas_cap() {
-        let token = token_1to1(None, U256::MAX);
-        let cap = 5_000_000u64;
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &token,
-            /* l1_fee */ U256::ZERO,
-            /* fee_limit */ Some(U256::MAX),
+    fn gas_allowance_from_token_limit_uses_exact_u512_eth_budget() {
+        let coarse_token = TokenFeeInfo {
+            price_ratio: U256::from(10u64),
+            scale: U256::from(1u64),
+            ..token_1to1(None, U256::from(1u64))
+        };
+        let allowance = gas_allowance_from_token_limit(
+            /* limit_token */ U256::from(1u64),
+            /* l1_fee */ U256::from(6u64),
+            &coarse_token,
             /* gas_price */ 1,
-            /* gas_cap */ cap,
         )
-        .expect("huge fee_limit must clamp, not error");
-        assert_eq!(allowance, cap, "must clamp to gas_cap, not u64::MAX");
-    }
+        .expect("1 token worth 10 wei covers 6 wei L1 fee + 4 gas");
+        assert_eq!(allowance, 4);
+        assert_eq!(
+            coarse_token.eth_to_token_amount(U256::from(6u64 + 4u64)),
+            U256::from(1u64)
+        );
 
-    /// `gas_cap == 0` means unlimited in upstream reth and must normalize to `u64::MAX`
-    /// rather than clamping call-mode token allowance to `0`.
-    #[test]
-    fn token_evm_call_mode_gas_cap_zero_means_unlimited() {
-        let token = token_1to1(None, U256::from(1_000u64));
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &token,
-            /* l1_fee */ U256::from(50u64),
-            /* fee_limit */ None,
-            /* gas_price */ 1,
-            /* gas_cap == 0 (unlimited) */ 0,
-        )
-        .expect("gas_cap == 0 must not clamp to 0");
-        assert_eq!(allowance, 950);
+        let fractional_token = TokenFeeInfo {
+            price_ratio: U256::from(3u64),
+            scale: U256::from(10u64),
+            ..token_1to1(None, U256::from(10u64))
+        };
+        for insufficient in [1u64, 3u64] {
+            let err = gas_allowance_from_token_limit(
+                U256::from(insufficient),
+                U256::ZERO,
+                &fractional_token,
+                1,
+            )
+            .expect_err("cannot afford 1 wei");
+            assert!(matches!(err, MorphEthApiError::InsufficientFundsForL1Fee));
+        }
+        assert_eq!(
+            gas_allowance_from_token_limit(U256::from(4u64), U256::ZERO, &fractional_token, 1)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            gas_allowance_from_token_limit(U256::from(10u64), U256::ZERO, &fractional_token, 1)
+                .unwrap(),
+            3
+        );
 
-        let huge_token = token_1to1(None, U256::MAX);
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &huge_token,
-            U256::ZERO,
-            Some(U256::MAX),
-            1,
-            0,
+        // `limit_token * price_ratio > U256::MAX` with `scale = 1e18` still computes exact quotient.
+        let scale = U256::from(10u128.pow(18));
+        let high_ratio_token = TokenFeeInfo {
+            price_ratio: scale,
+            scale,
+            ..token_1to1(None, U256::MAX)
+        };
+        let huge_limit = U256::MAX / U256::from(2u64);
+        let allowance = gas_allowance_from_token_limit(
+            huge_limit,
+            U256::from(1_000u64),
+            &high_ratio_token,
+            1_000_000_000,
         )
-        .expect("gas_cap == 0 with huge balance must saturate to u64::MAX");
+        .expect("U512 product/quotient must not overflow");
         assert_eq!(allowance, u64::MAX);
     }
 
-    /// When `l1_fee == 0` and `limit == 0`, return `Ok(0)` instead of falsely
-    /// surfacing `InsufficientFundsForL1Fee`.
     #[test]
-    fn token_zero_limit_with_zero_l1_fee_returns_zero_allowance() {
-        let token = token_1to1(None, U256::ZERO);
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &token,
-            /* l1_fee */ U256::ZERO,
-            /* fee_limit */ None,
-            /* gas_price */ 1,
-            50_000_000,
-        )
-        .expect("zero l1_fee with zero balance must return Ok(0), not InsufficientFundsForL1Fee");
-        assert_eq!(allowance, 0);
-
-        // With gas_price == 0 and l1_fee == 0, zero tokens still allow gas up to gas_cap.
-        let allowance = token_gas_allowance(
-            U256::ZERO,
-            U256::ZERO,
-            &token,
-            U256::ZERO,
-            None,
-            0,
-            50_000_000,
-        )
-        .expect("zero gas_price and zero l1_fee must succeed");
-        assert_eq!(allowance, 50_000_000);
-    }
-
-    /// Tight `feeLimit` on a 6-decimal USDT/USDC-like token must avoid
-    /// double-rounding the L1 fee in token space.
-    ///
-    /// With `scale = 10^6` and `price_ratio = 333_333_333_333_333` (~1 ETH = 3000 USDT),
-    /// 1 raw token unit covers `floor(1 * price_ratio / scale) = 333_333_333` wei.
-    /// A 100_000_000 wei L1 fee rounds up to 1 token on its own, so the old
-    /// `limit - ceil(l1_fee)` path falsely rejected `limit = 1` with
-    /// `InsufficientFundsForL1Fee` even though 233_333_333 wei of L2 gas budget remain.
-    #[test]
-    fn token_tight_fee_limit_avoids_l1_fee_double_rounding() {
-        let usdt = TokenFeeInfo {
-            decimals: 6,
-            price_ratio: U256::from(333_333_333_333_333u64),
-            scale: U256::from(1_000_000u64),
-            balance: U256::from(1u64),
-            ..token_1to1(None, U256::from(1u64))
+    fn load_token_fee_info_for_allowance_resolves_call_mode_and_propagates_db_errors() {
+        use alloy_primitives::{B256, address, bytes};
+        use evm2::{
+            bytecode::Bytecode,
+            evm::{AccountInfo, CacheDB, DynDatabase, EmptyDB, InMemoryDB},
         };
-        let l1_fee = U256::from(100_000_000u64);
-        let gas_price = 1_000u128;
-
-        // Sanity check: the old code would have rejected because ceil(l1_fee) == 1 == limit.
-        assert_eq!(usdt.eth_to_token_amount(l1_fee), U256::from(1u64));
-
-        let allowance = gas_allowance_from_token_limit(U256::from(1u64), l1_fee, &usdt, gas_price)
-            .expect("1 raw USDT covers 100M wei L1 fee + 233_333 gas at 1000 wei/gas");
-        assert_eq!(allowance, 233_333);
-
-        // Exact roundtrip verification: `allowance` gas settles within 1 token,
-        // while `allowance + 1` gas requires 2 tokens.
-        assert_eq!(
-            usdt.eth_to_token_amount(l1_fee + U256::from(allowance) * U256::from(gas_price)),
-            U256::from(1u64)
-        );
-        assert_eq!(
-            usdt.eth_to_token_amount(l1_fee + U256::from(allowance + 1) * U256::from(gas_price)),
-            U256::from(2u64)
-        );
-
-        // Exact boundary: `max_eth == l1_fee` with non-zero L1 fee leaves 0 wei for L2 gas -> Err.
-        let exact_max_eth = U256::from(333_333_333u64);
-        assert!(matches!(
-            gas_allowance_from_token_limit(U256::from(1u64), exact_max_eth, &usdt, gas_price),
-            Err(MorphEthApiError::InsufficientFundsForL1Fee)
-        ));
-        // `max_eth < l1_fee` -> Err.
-        assert!(matches!(
-            gas_allowance_from_token_limit(
-                U256::from(1u64),
-                exact_max_eth + U256::from(1u64),
-                &usdt,
-                gas_price
-            ),
-            Err(MorphEthApiError::InsufficientFundsForL1Fee)
-        ));
-
-        // U512 intermediate avoids premature U256 overflow when `limit * price_ratio > U256::MAX`.
-        let unit_scaled = TokenFeeInfo {
-            price_ratio: U256::from(1_000_000_000_000_000_000u64),
-            scale: U256::from(1_000_000_000_000_000_000u64),
-            ..token_1to1(None, U256::ZERO)
-        };
-        let half_max = U256::MAX >> 1;
-        assert_eq!(token_amount_to_eth(half_max, &unit_scaled), Some(half_max));
-    }
-
-    /// Full `load_caller_token_gas_allowance` integration against an in-memory DB:
-    /// verifies call-mode `balanceOf(caller)` resolution with and without `fee_limit`,
-    /// fail-fast usability checks before EVM execution (`is_active`, `price_ratio`, `scale`),
-    /// and DB error propagation as `MorphEthApiError::Eth` instead of `InvalidFeeToken`.
-    #[test]
-    fn load_caller_token_gas_allowance_call_mode_balance_usability_and_db_errors() {
-        use alloy_primitives::{Bytes, address, keccak256};
         use morph_chainspec::hardfork::MorphHardfork;
         use morph_revm::{L2_TOKEN_REGISTRY_ADDRESS, MorphBlockEnv, compute_mapping_slot};
-        use revm::{
-            context::CfgEnv,
-            database::{CacheDB, EmptyDB},
-        };
 
-        let caller = address!("1000000000000000000000000000000000000001");
-        let token = address!("5300000000000000000000000000000000000042");
-        let evm_env = MorphEvmEnv::new(
-            CfgEnv::new_with_spec(MorphHardfork::Emerald),
-            MorphBlockEnv::default(),
-        );
+        struct TestDb {
+            inner: InMemoryDB,
+            fail_reads: bool,
+        }
 
-        let build_call_mode_db = |balance: u64, is_active: bool, price_ratio: u64, scale: u64| {
-            let mut db = CacheDB::new(EmptyDB::default());
-            let mut key = [0u8; 32];
-            key[30..].copy_from_slice(&1u16.to_be_bytes());
-            let base = compute_mapping_slot(U256::from(151), &key);
-            let mut packed = [0u8; 32];
-            packed[30] = 18;
-            packed[31] = u8::from(is_active);
-            for (slot, val) in [
-                (base, U256::from_be_bytes(token.into_word().0)),
-                // balanceSlot == 0 selects call mode.
-                (base + U256::from(1), U256::ZERO),
-                (base + U256::from(2), U256::from_be_bytes(packed)),
-                (base + U256::from(3), U256::from(scale)),
-                (
-                    compute_mapping_slot(U256::from(153), &key),
-                    U256::from(price_ratio),
-                ),
-            ] {
-                db.insert_account_storage(L2_TOKEN_REGISTRY_ADDRESS, slot, val)
-                    .unwrap();
+        impl Database for TestDb {
+            type Error = ProviderError;
+
+            fn get_account(&mut self, addr: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+                if self.fail_reads {
+                    return Err(ProviderError::BestBlockNotFound);
+                }
+                Ok(DynDatabase::get_account(&mut self.inner, addr).unwrap())
             }
-            // Minimal `balanceOf(address)` returning storage[0].
-            let code = Bytes::from_static(&[0x60, 0x00, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
-            db.insert_account_info(
-                token,
-                AccountInfo {
-                    code_hash: keccak256(code.as_ref()),
-                    code: Some(Bytecode::new_raw(code)),
-                    ..Default::default()
-                },
-            );
-            db.insert_account_storage(token, U256::ZERO, U256::from(balance))
-                .unwrap();
-            db
-        };
 
-        let eval = |balance: u64, fee_limit: Option<U256>| {
-            let mut db = build_call_mode_db(balance, true, 1, 1);
-            load_caller_token_gas_allowance(
-                &mut db,
-                &evm_env,
-                caller,
-                U256::ZERO,
-                U256::from(50u64),
-                1,
-                fee_limit,
-                1,
-                50_000_000,
-            )
-        };
+            fn get_code_by_hash(&mut self, hash: &B256) -> Result<Bytecode, Self::Error> {
+                if self.fail_reads {
+                    return Err(ProviderError::BestBlockNotFound);
+                }
+                Ok(DynDatabase::get_code_by_hash(&mut self.inner, hash).unwrap())
+            }
 
-        // 1-4. Call-mode `balanceOf` resolution, `fee_limit` capping, and L1 fee shortfall.
-        assert_eq!(eval(500, None).unwrap(), 450);
-        assert_eq!(eval(500, Some(U256::from(200u64))).unwrap(), 150);
-        assert_eq!(eval(500, Some(U256::from(1_000u64))).unwrap(), 450);
+            fn get_storage(&mut self, addr: &Address, slot: &U256) -> Result<U256, Self::Error> {
+                if self.fail_reads {
+                    return Err(ProviderError::BestBlockNotFound);
+                }
+                Ok(DynDatabase::get_storage(&mut self.inner, addr, slot).unwrap())
+            }
+
+            fn get_block_hash(&mut self, num: &U256) -> Result<B256, Self::Error> {
+                Ok(DynDatabase::get_block_hash(&mut self.inner, num).unwrap())
+            }
+        }
+
+        let token = address!("5300000000000000000000000000000000000042");
+        let caller = address!("1000000000000000000000000000000000000001");
+        let mut inner: InMemoryDB = CacheDB::new(EmptyDB::default());
+        let mut key = [0u8; 32];
+        key[31] = 1;
+        let base = compute_mapping_slot(U256::from(151), &key);
+        let mut packed = [0u8; 32];
+        packed[30] = 18;
+        packed[31] = 1;
+        inner.insert_account_storage(
+            &L2_TOKEN_REGISTRY_ADDRESS,
+            &base,
+            &U256::from_be_bytes(token.into_word().0),
+        );
+        inner.insert_account_storage(
+            &L2_TOKEN_REGISTRY_ADDRESS,
+            &(base + U256::from(1)),
+            &U256::ZERO,
+        );
+        inner.insert_account_storage(
+            &L2_TOKEN_REGISTRY_ADDRESS,
+            &(base + U256::from(2)),
+            &U256::from_be_bytes(packed),
+        );
+        inner.insert_account_storage(
+            &L2_TOKEN_REGISTRY_ADDRESS,
+            &(base + U256::from(3)),
+            &U256::ONE,
+        );
+        inner.insert_account_storage(
+            &L2_TOKEN_REGISTRY_ADDRESS,
+            &compute_mapping_slot(U256::from(153), &key),
+            &U256::ONE,
+        );
+        inner.insert_account_info(
+            &token,
+            AccountInfo::default().with_code(Bytecode::new_legacy(bytes!("6000545f5260205ff3"))),
+        );
+        inner.insert_account_storage(&token, &U256::ZERO, &U256::from(420_000u64));
+
+        let env = MorphEvmEnv::new(MorphHardfork::Celadon, MorphBlockEnv::default(), 2818);
+
+        // 1. Call-mode resolves real `balanceOf`.
+        let mut ok_db = TestDb {
+            inner: inner.clone(),
+            fail_reads: false,
+        };
+        let info = load_token_fee_info_for_allowance(&mut ok_db, 1, caller, &env).unwrap();
+        assert_eq!(info.balance, U256::from(420_000u64));
+
+        // 2. Unregistered token -> `InvalidFeeToken`.
         assert!(matches!(
-            eval(20, Some(U256::from(1_000u64))),
-            Err(MorphEthApiError::InsufficientFundsForL1Fee)
+            load_token_fee_info_for_allowance(&mut ok_db, 99, caller, &env).unwrap_err(),
+            MorphEthApiError::InvalidFeeToken
         ));
 
-        struct FailingAddrDb {
-            inner: CacheDB<EmptyDB>,
-            fail_addr: Address,
-        }
-        impl Database for FailingAddrDb {
-            type Error = reth_errors::ProviderError;
-
-            fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-                if address == self.fail_addr {
-                    return Err(reth_errors::ProviderError::BestBlockNotFound);
-                }
-                Ok(self.inner.basic(address).unwrap())
-            }
-            fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-                Ok(self.inner.code_by_hash(code_hash).unwrap())
-            }
-            fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-                if address == self.fail_addr {
-                    return Err(reth_errors::ProviderError::BestBlockNotFound);
-                }
-                Ok(self.inner.storage(address, index).unwrap())
-            }
-            fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-                Ok(self.inner.block_hash(number).unwrap())
-            }
-        }
-        let run_failing = |db: &mut FailingAddrDb| {
-            load_caller_token_gas_allowance(
-                db,
-                &evm_env,
-                caller,
-                U256::ZERO,
-                U256::from(50u64),
-                1,
-                None,
-                1,
-                50_000_000,
-            )
+        // 3. Database failure -> `MorphEthApiError::Eth(...)`, NOT `InvalidFeeToken`.
+        let mut err_db = TestDb {
+            inner,
+            fail_reads: true,
         };
-
-        // 5. Inactive / zero price_ratio / zero scale tokens fail fast as `InvalidFeeToken`
-        //    WITHOUT touching `token` (if `balanceOf` ran, `FailingAddrDb` would return `Eth`).
-        for (label, is_active, price_ratio, scale) in [
-            ("inactive", false, 1, 1),
-            ("zero price_ratio", true, 0, 1),
-            ("zero scale", true, 1, 0),
-        ] {
-            let mut db = FailingAddrDb {
-                inner: build_call_mode_db(500, is_active, price_ratio, scale),
-                fail_addr: token,
-            };
-            let err = run_failing(&mut db).expect_err(label);
-            assert!(
-                matches!(err, MorphEthApiError::InvalidFeeToken),
-                "{label}: {err:?}"
-            );
-        }
-
-        // 6-7. DB failures during call-mode `balanceOf` or registry read propagate as `Eth`.
-        for fail_addr in [token, L2_TOKEN_REGISTRY_ADDRESS] {
-            let mut db = FailingAddrDb {
-                inner: build_call_mode_db(500, true, 1, 1),
-                fail_addr,
-            };
-            let err = run_failing(&mut db).expect_err("DB failure must propagate");
-            assert!(
-                matches!(err, MorphEthApiError::Eth(_)),
-                "{fail_addr}: {err:?}"
-            );
-        }
-    }
-
-    /// `token_amount_to_eth` must floor, not ceil. Inverse of
-    /// `eth_to_token_amount` (which ceils for protocol safety): an
-    /// affordability budget must round toward the user so the returned
-    /// wei budget is settleable at execution time.
-    #[test]
-    fn token_amount_to_eth_floors_non_unit_ratio() {
-        // scale=10, price_ratio=3. eth_to_token_amount(1 wei) = ceil(10/3) = 4
-        // tokens. So 1 token cannot afford even 1 wei of gas — budget = 0.
-        let info = TokenFeeInfo {
-            price_ratio: U256::from(3u64),
-            scale: U256::from(10u64),
-            ..token_1to1(None, U256::ZERO)
-        };
-        assert_eq!(
-            token_amount_to_eth(U256::from(1u64), &info),
-            Some(U256::ZERO)
-        );
-        assert_eq!(
-            token_amount_to_eth(U256::from(3u64), &info),
-            Some(U256::ZERO)
-        );
-        // 4 tokens → floor(12/10) = 1 wei. Roundtrip check:
-        // eth_to_token_amount(1) = ceil(10/3) = 4, so 4 tokens → 1 wei is
-        // exactly settleable.
-        assert_eq!(
-            token_amount_to_eth(U256::from(4u64), &info),
-            Some(U256::from(1u64))
-        );
-        // Exact multiple: 10 tokens → 3 wei (floor and ceil agree).
-        assert_eq!(
-            token_amount_to_eth(U256::from(10u64), &info),
-            Some(U256::from(3u64))
+        let err = load_token_fee_info_for_allowance(&mut err_db, 1, caller, &env).unwrap_err();
+        assert!(
+            matches!(err, MorphEthApiError::Eth(_)),
+            "DB failure must propagate as Eth error, got {err:?}"
         );
     }
 
@@ -1137,51 +1076,27 @@ mod tests {
     }
 
     #[test]
-    fn token_evm_call_mode_zero_gas_cap_is_uncapped() {
-        let token = token_1to1(None, U256::MAX);
-
-        assert_eq!(
-            token_gas_allowance(
-                U256::ZERO,
-                U256::ZERO,
-                &token,
-                U256::from(50u64),
-                None,
-                1,
-                0,
-            )
-            .expect("gas_cap == 0 without fee_limit must be uncapped"),
-            u64::MAX
-        );
-        assert_eq!(
-            token_gas_allowance(
-                U256::ZERO,
-                U256::ZERO,
-                &token,
-                U256::from(50u64),
-                Some(U256::from(500u64)),
-                1,
-                0,
-            )
-            .expect("gas_cap == 0 with fee_limit must preserve user budget"),
-            450
-        );
-    }
-
-    #[test]
     fn estimate_l1_fee_rlp_caps_oversized_gas_limit() {
-        let mut evm_env = morph_revm::MorphEvmEnv::default();
-        evm_env.cfg_env.chain_id = 2818;
-        evm_env.cfg_env.tx_gas_limit_cap = Some(50_000_000);
-        evm_env.block_env.inner.gas_limit = u64::MAX;
+        use morph_chainspec::hardfork::MorphHardfork;
+        use morph_revm::{MorphBlockEnv, morph_evm_env};
 
-        let mut tx_capped = morph_revm::MorphTxEnv::default();
-        tx_capped.inner.gas_limit = 50_000_000;
+        let block_env = MorphBlockEnv {
+            gas_limit: U256::from(u64::MAX),
+            ..Default::default()
+        };
+        let evm_env = morph_evm_env(MorphHardfork::Celadon, 2818, 50_000_000, block_env);
+
+        let mut tx_capped = MorphTxEnv {
+            gas_limit: 50_000_000,
+            ..Default::default()
+        };
         let expected = tx_capped.encode_for_l1_fee(2818);
         tx_capped.rlp_bytes = Some(expected.clone());
 
-        let mut tx_oversized = morph_revm::MorphTxEnv::default();
-        tx_oversized.inner.gas_limit = u64::MAX;
+        let mut tx_oversized = MorphTxEnv {
+            gas_limit: u64::MAX,
+            ..Default::default()
+        };
         let uncapped = tx_oversized.encode_for_l1_fee(2818);
         tx_oversized.rlp_bytes = Some(uncapped.clone());
 
@@ -1189,8 +1104,60 @@ mod tests {
         assert_eq!(sized.as_ref(), &expected);
         assert_eq!(uncapped.len() - sized.len(), 4);
 
-        // Within cap: borrows pre-encoded bytes without re-encoding.
         let borrowed = estimate_l1_fee_rlp_bytes(&evm_env, &tx_capped).unwrap();
         assert!(matches!(borrowed, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn non_morph_tx_with_stray_fee_token_id_stays_on_eth_allowance_paths() {
+        use evm2::evm::{AccountInfo, InMemoryDB};
+        use morph_chainspec::hardfork::MorphHardfork;
+        use morph_primitives::MORPH_TX_TYPE_ID;
+        use morph_revm::MorphBlockEnv;
+
+        let caller = Address::with_last_byte(0x11);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &caller,
+            AccountInfo::default().with_balance(U256::from(1_000u64)),
+        );
+        let env = MorphEvmEnv::new(MorphHardfork::Jade, MorphBlockEnv::default(), 2818);
+
+        // Standard EIP-1559 tx (`0x02`) carrying `fee_token_id: Some(1)` must NOT take the
+        // `u64::MAX` / token-registry paths (token 1 is not even registered in `db`).
+        let standard_tx = MorphTxEnv {
+            tx_type: 0x02,
+            gas_price: 10,
+            fee_token_id: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            call_gas_allowance(&mut db, &standard_tx, caller, 0).unwrap(),
+            100
+        );
+        assert_eq!(
+            estimate_gas_allowance(&mut db, &env, &standard_tx, caller, U256::from(200u64), 0)
+                .unwrap(),
+            80
+        );
+
+        // By contrast, an actual MorphTx (`0x7f`) with `fee_token_id: Some(1)` enters the
+        // token-fee branches (`u64::MAX` on `eth_call`, `InvalidFeeToken` on `eth_estimateGas`
+        // when token 1 is unregistered).
+        let morph_tx = MorphTxEnv {
+            tx_type: MORPH_TX_TYPE_ID,
+            gas_price: 10,
+            fee_token_id: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            call_gas_allowance(&mut db, &morph_tx, caller, 0).unwrap(),
+            u64::MAX
+        );
+        assert!(matches!(
+            estimate_gas_allowance(&mut db, &env, &morph_tx, caller, U256::from(200u64), 0)
+                .unwrap_err(),
+            MorphEthApiError::InvalidFeeToken
+        ));
     }
 }

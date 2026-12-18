@@ -1,6 +1,5 @@
 //! Proof-history synchronization status RPC.
 
-use async_trait::async_trait;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use morph_proofs::{MorphProofsStorage, MorphProofsStorageResult, MorphProofsStore};
 use reth_rpc_server_types::result::internal_rpc_err;
@@ -15,8 +14,7 @@ pub struct ProofsSyncStatus {
     pub latest: Option<u64>,
 }
 
-#[cfg_attr(not(test), rpc(server, namespace = "debug"))]
-#[cfg_attr(test, rpc(server, client, namespace = "debug"))]
+#[rpc(server, namespace = "debug")]
 pub trait ProofStatusApiOverride {
     /// Returns the current durable proof-history range.
     #[method(name = "proofsSyncStatus")]
@@ -53,7 +51,6 @@ where
     Ok(ProofsSyncStatus { earliest, latest })
 }
 
-#[async_trait]
 impl<P> ProofStatusApiOverrideServer for ProofStatusApiExt<P>
 where
     P: MorphProofsStore + Clone + Send + Sync + 'static,

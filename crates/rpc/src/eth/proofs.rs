@@ -3,10 +3,12 @@
 use std::{sync::LazyLock, time::Instant};
 
 use alloy_eips::BlockId;
-use alloy_primitives::{Address, B256, keccak256};
+use alloy_primitives::{
+    Address, B256, keccak256,
+    map::{B256Map, B256Set},
+};
 use alloy_rpc_types_eth::EIP1186AccountProofResponse;
 use alloy_serde::JsonStorageKey;
-use async_trait::async_trait;
 use jsonrpsee::{
     core::RpcResult,
     proc_macros::rpc,
@@ -22,7 +24,7 @@ use reth_provider::StateProofProvider;
 use reth_rpc_api::eth::helpers::FullEthApi;
 use reth_rpc_eth_api::FromEthApiError;
 use reth_rpc_eth_types::EthApiError;
-use reth_trie_common::MultiProofTargets;
+use reth_trie_common::{MultiProofTargetsV2, ProofV2Target};
 
 use crate::state::MorphProofStateProviderFactory;
 
@@ -182,19 +184,33 @@ where
         .map_err(Into::into)
 }
 
-fn multiproof_targets(targets: &[(Address, Vec<B256>)]) -> MultiProofTargets {
-    let mut proof_targets = MultiProofTargets::with_capacity(targets.len());
+fn multiproof_targets(targets: &[(Address, Vec<B256>)]) -> MultiProofTargetsV2 {
+    let mut consolidated: B256Map<B256Set> =
+        B256Map::with_capacity_and_hasher(targets.len(), Default::default());
     for (address, slots) in targets {
-        proof_targets
+        consolidated
             .entry(keccak256(address))
             .or_default()
             .extend(slots.iter().map(keccak256));
     }
+
+    let mut proof_targets = MultiProofTargetsV2::default();
+    proof_targets.account_targets.reserve(consolidated.len());
+    for (hashed_address, hashed_slots) in consolidated {
+        proof_targets
+            .account_targets
+            .push(ProofV2Target::new(hashed_address));
+        if !hashed_slots.is_empty() {
+            proof_targets.storage_targets.insert(
+                hashed_address,
+                hashed_slots.into_iter().map(ProofV2Target::new).collect(),
+            );
+        }
+    }
     proof_targets
 }
 
-#[cfg_attr(not(test), rpc(server, namespace = "eth"))]
-#[cfg_attr(test, rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait EthProofApiOverride {
     /// Returns EIP-1186 account and storage proofs at a retained canonical block.
     #[method(name = "getProof")]
@@ -248,7 +264,6 @@ where
     }
 }
 
-#[async_trait]
 impl<Eth, P> EthProofApiOverrideServer for EthProofApiExt<Eth, P>
 where
     Eth: FullEthApi + Clone + Send + Sync + 'static,
@@ -275,9 +290,9 @@ where
             let proof = factory
                 .state_provider(block)
                 .map_err(Eth::Error::from_eth_err)?
-                .proof(Default::default(), address, &storage_keys)
+                .proof(address, &storage_keys)
                 .map_err(Eth::Error::from_eth_err)?;
-            Ok(proof.into_eip1186_response(keys))
+            Ok(proof.into_eip1186_response_with(keys, true))
         })
         .await;
 
@@ -305,7 +320,7 @@ where
                 .state_provider(block)
                 .map_err(Eth::Error::from_eth_err)?;
             let multiproof = state
-                .multiproof(Default::default(), multiproof_targets(&targets))
+                .multiproof_v2(multiproof_targets(&targets), false)
                 .map_err(Eth::Error::from_eth_err)?;
 
             targets
@@ -317,7 +332,7 @@ where
                         .map_err(EthApiError::Internal)
                         .map_err(Eth::Error::from)?;
                     let storage_keys = slots.into_iter().map(JsonStorageKey::from).collect();
-                    Ok(proof.into_eip1186_response(storage_keys))
+                    Ok(proof.into_eip1186_response_with(storage_keys, true))
                 })
                 .collect()
         })
@@ -429,13 +444,15 @@ mod tests {
         let targets =
             multiproof_targets(&[(address, vec![slot_a]), (address, vec![slot_b, slot_a])]);
 
-        assert_eq!(targets.len(), 1);
+        assert_eq!(targets.account_targets.len(), 1);
+        assert_eq!(targets.account_targets[0].key(), keccak256(address));
         let slots = targets
+            .storage_targets
             .get(&keccak256(address))
             .expect("consolidated account target");
         assert_eq!(slots.len(), 2);
-        assert!(slots.contains(&keccak256(slot_a)));
-        assert!(slots.contains(&keccak256(slot_b)));
+        assert!(slots.iter().any(|slot| slot.key() == keccak256(slot_a)));
+        assert!(slots.iter().any(|slot| slot.key() == keccak256(slot_b)));
     }
 
     #[test]

@@ -107,7 +107,6 @@ impl<Api> MorphL2EngineRpcHandler<Api> {
     }
 }
 
-#[async_trait::async_trait]
 impl<Api> MorphL2EngineRpcServer for MorphL2EngineRpcHandler<Api>
 where
     Api: MorphL2EngineApi + 'static,
