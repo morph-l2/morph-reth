@@ -57,9 +57,6 @@ pub(crate) struct MorphValidationHead {
     pub(crate) l1_block_info: L1BlockInfo,
     pub(crate) evm_env: MorphEvmEnv,
     pub(crate) state_cache: Arc<StateCache>,
-    // A standalone MorphL1BlockInfo::update cannot update reth's live rules.
-    // Refresh it through the validator before using it for pool admission.
-    needs_rule_sync: bool,
 }
 
 /// Tracks L1 fee parameters, the matching block environment, and the tip-scoped state cache.
@@ -77,16 +74,6 @@ impl MorphL1BlockInfo {
         Self::default()
     }
 
-    /// Each publication allocates a new head, including same-height reorgs and
-    /// switches back to a previously seen hash. The read lock pairs this check
-    /// with the writer that updates reth's rules and publishes the new head.
-    fn is_current(&self, head: &Arc<MorphValidationHead>) -> bool {
-        self.head
-            .read()
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, head))
-    }
-
     /// Returns the current L1 block info, or its default before initialization.
     pub fn l1_block_info(&self) -> L1BlockInfo {
         self.head
@@ -99,8 +86,7 @@ impl MorphL1BlockInfo {
     /// Publishes fee parameters and the environment for the supplied header together.
     ///
     /// `info` must be read from this header's post-state and `evm_env` must be built
-    /// for the same header. A connected validator will refresh from the canonical
-    /// header on its next validation to synchronize reth's gas and fork rules.
+    /// for the same header. Partial updates are not supported.
     pub fn update<H: BlockHeader + Sealable>(
         &self,
         info: L1BlockInfo,
@@ -115,7 +101,6 @@ impl MorphL1BlockInfo {
             l1_block_info: info,
             evm_env,
             state_cache: Arc::new(StateCache::default()),
-            needs_rule_sync: true,
         }));
     }
 
@@ -146,11 +131,11 @@ impl MorphL1BlockInfo {
     }
 }
 
-/// State and fee-validation inputs for a single published head.
+/// State and fee-validation inputs pinned to one block for a transaction batch.
 ///
 /// Created lazily by [`MorphTransactionValidator::validate_one_with_state`]; pass the same
 /// `&mut Option<MorphValidationState>` across calls in a batch to reuse the state provider,
-/// L1 fee parameters, and tip-scoped [`StateCache`] until the head changes.
+/// L1 fee parameters, and tip-scoped [`StateCache`].
 pub struct MorphValidationState {
     pub(crate) head: Arc<MorphValidationHead>,
     pub(crate) provider: StateProviderBox,
@@ -191,7 +176,6 @@ where
             l1_block_info,
             evm_env,
             state_cache,
-            needs_rule_sync: false,
         }),
         provider,
     })
@@ -273,7 +257,8 @@ where
     pub fn new(inner: EthTransactionValidator<Client, Tx, Evm>) -> Self {
         let this = Self::with_block_info(inner, MorphL1BlockInfo::default());
         if let Ok(Some(header)) = this.inner.client().latest_header() {
-            this.on_new_head_block(&Self::header_only_block(header));
+            this.sync_inner_to_header(header.clone());
+            this.update_l1_block_info(header.header());
         }
 
         this
@@ -290,18 +275,29 @@ where
         }
     }
 
-    /// Both validators only inspect the header on head changes.
-    fn header_only_block(
-        header: SealedHeader<HeaderTy<Evm::Primitives>>,
-    ) -> SealedBlock<BlockTy<Evm::Primitives>> {
-        SealedBlock::from_sealed_parts(header, Default::default())
+    /// Synchronizes the inner [`EthTransactionValidator`]'s `block_gas_limit`,
+    /// `fork_tracker`, and validation gas rules with `header`.
+    ///
+    /// Upstream `EthTransactionValidator::on_new_head_block` only inspects the
+    /// block header, so wrapping the [`SealedHeader`] with an empty default body
+    /// refreshes inner limits and fork flags without loading a full block body.
+    fn sync_inner_to_header(&self, header: SealedHeader<HeaderTy<Evm::Primitives>>) {
+        let block =
+            SealedBlock::<BlockTy<Evm::Primitives>>::from_sealed_parts(header, Default::default());
+        self.inner.on_new_head_block(&block);
     }
 
-    /// Update the L1 block info and reth's validation rules for the given header.
+    /// Update the L1 block info for the given header.
     pub fn update_l1_block_info(&self, header: &HeaderTy<Evm::Primitives>) {
-        self.on_new_head_block(&Self::header_only_block(SealedHeader::seal_slow(
-            header.clone(),
-        )));
+        match validation_state_for_header(self.client(), self.inner.evm_config(), header) {
+            Ok(state) => *self.block_info.head.write() = Some(state.head),
+            Err(err) => {
+                // Clear any stale/orphaned head so `current_validation_state` falls back
+                // to `latest_header()` instead of staying pinned to an unreadable block.
+                *self.block_info.head.write() = None;
+                tracing::warn!(target: "morph::txpool", %err, "Failed to refresh fee-validation head");
+            }
+        }
     }
 
     /// Opens the state of the head last published through `on_new_head_block`.
@@ -322,7 +318,7 @@ where
             let matches_tip = canonical_tip
                 .as_ref()
                 .is_none_or(|tip| tip.best_hash.is_zero() || tip.best_hash == head.hash);
-            if matches_tip && !head.needs_rule_sync {
+            if matches_tip {
                 match self.client().state_by_block_hash(head.hash) {
                     Ok(provider) => {
                         return Ok(MorphValidationState {
@@ -347,67 +343,24 @@ where
             .client()
             .latest_header()?
             .ok_or_else(|| std::io::Error::other("latest validation header is unavailable"))?;
-        let mut state =
+        let state =
             validation_state_for_header(self.client(), self.inner.evm_config(), latest.header())?;
 
         // Publish the refreshed head and sync `self.inner` together under the write lock
         // only when no newer `on_new_head_block` raced ahead.
         let mut guard = self.block_info.head.write();
-        if let Some(current) = guard.as_ref()
-            && !current.needs_rule_sync
-            && current.hash == state.head.hash
-        {
-            // Another reader refreshed the same tip while we opened the provider.
-            state.head = Arc::clone(current);
-            return Ok(state);
-        }
         let can_replace = match (guard.as_ref(), cached_head.as_ref()) {
             (None, _) => true,
-            (Some(current), Some(seen)) if Arc::ptr_eq(current, seen) => true,
+            (Some(current), Some(seen)) if current.hash == seen.hash => true,
             (Some(current), _) if current.number < state.head.number => true,
             _ => false,
         };
         if can_replace {
-            self.inner
-                .on_new_head_block(&Self::header_only_block(latest));
+            self.sync_inner_to_header(latest);
             *guard = Some(Arc::clone(&state.head));
         }
 
         Ok(state)
-    }
-
-    /// Reth reads live limits and fork flags during both stateless and stateful
-    /// checks. Discard the whole attempt if a writer changed them. This keeps
-    /// the head lock out of database reads and token contract execution.
-    fn with_stable_head<T>(
-        &self,
-        state: &mut Option<MorphValidationState>,
-        mut validate: impl FnMut(&MorphValidationState) -> T,
-    ) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
-        if state
-            .as_ref()
-            .is_some_and(|s| !self.block_info.is_current(&s.head))
-        {
-            *state = None;
-        }
-
-        for _ in 0..2 {
-            if state.is_none() {
-                *state = Some(self.current_validation_state()?);
-            }
-            let snapshot = state.as_ref().expect("validation state initialized above");
-            let result = validate(snapshot);
-            if self.block_info.is_current(&snapshot.head) {
-                return Ok(result);
-            }
-            *state = None;
-        }
-
-        Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "chain head changed during both transaction validation attempts",
-        )
-        .into())
     }
 
     /// Validates a single transaction.
@@ -431,8 +384,10 @@ where
 
     /// Validates a single transaction, reusing a state and head snapshot.
     ///
-    /// A published head change invalidates the supplied snapshot. Use [`Self::validate_all`]
-    /// to require one consistent head across all transactions in a batch.
+    /// When `state` is `None`, validation opens the state of the head last published by
+    /// `on_new_head_block` (refreshing automatically if the canonical head has moved). Both
+    /// the provider and the tip-scoped [`StateCache`] are reused for subsequent transactions
+    /// in the batch. Reset `state` to `None` to pick up a newer head.
     pub fn validate_one_with_state(
         &self,
         origin: TransactionOrigin,
@@ -442,10 +397,14 @@ where
         if let Some(err) = reject_unsupported_tx_type(&transaction) {
             return TransactionValidationOutcome::Invalid(transaction, err);
         }
-        self.with_stable_head(state, |snapshot| {
-            self.validate_one_with_snapshot(origin, transaction.clone(), snapshot, None)
-        })
-        .unwrap_or_else(|err| TransactionValidationOutcome::Error(*transaction.hash(), err))
+        if state.is_none() {
+            match self.current_validation_state() {
+                Ok(snapshot) => *state = Some(snapshot),
+                Err(err) => return TransactionValidationOutcome::Error(*transaction.hash(), err),
+            }
+        }
+        let snapshot = state.as_ref().expect("validation state initialized above");
+        self.validate_one_with_snapshot(origin, transaction, snapshot, None)
     }
 
     fn validate_one_with_snapshot(
@@ -599,10 +558,11 @@ where
         {
             let l1_block_info = head.l1_block_info;
 
-            // Borrow the envelope for both checks. The caller retains the original
-            // transaction for a possible retry.
-            let consensus_tx = valid_tx.transaction().consensus_ref().into_inner();
-            let encoded = consensus_tx.encoded_2718();
+            // Calculate L1 data fee (always calculated for all transactions).
+            // Clone consensus tx once — reused for both L1 fee encoding and MorphTx validation.
+            let consensus_tx = valid_tx.transaction().clone_into_consensus();
+            let mut encoded = Vec::with_capacity(consensus_tx.encode_2718_len());
+            consensus_tx.encode_2718(&mut encoded);
             let l1_data_fee = l1_block_info.calculate_tx_l1_cost(&encoded, hardfork);
 
             if is_morph_tx {
@@ -611,7 +571,7 @@ where
                 let sender = valid_tx.transaction().sender();
                 let validation_res = match token_validator.take() {
                     Some(validator) => self.validate_morph_tx_balance_with_validator(
-                        consensus_tx,
+                        &consensus_tx,
                         sender,
                         balance,
                         l1_data_fee,
@@ -619,7 +579,7 @@ where
                         validator,
                     ),
                     None => self.validate_morph_tx_balance(
-                        consensus_tx,
+                        &consensus_tx,
                         sender,
                         balance,
                         l1_data_fee,
@@ -653,7 +613,7 @@ where
     /// Validates MorphTx (0x7F) ERC20 token balance and fee_limit against `state`.
     fn validate_morph_tx_balance(
         &self,
-        consensus_tx: &MorphTxEnvelope,
+        consensus_tx: &reth_primitives_traits::Recovered<MorphTxEnvelope>,
         sender: Address,
         eth_balance: U256,
         l1_data_fee: U256,
@@ -677,7 +637,7 @@ where
 
     fn validate_morph_tx_balance_with_validator(
         &self,
-        consensus_tx: &MorphTxEnvelope,
+        consensus_tx: &reth_primitives_traits::Recovered<MorphTxEnvelope>,
         sender: Address,
         eth_balance: U256,
         l1_data_fee: U256,
@@ -718,9 +678,9 @@ where
         Ok(result)
     }
 
-    /// Validates a batch on one head, sharing the provider and token EVM across the batch.
-    /// A head change retries the entire batch once with fresh state. A second change
-    /// produces transient errors so the pool does not mark transactions as invalid.
+    /// Validates all given transactions, reusing a single state provider and `MorphEvm`
+    /// across the batch while sharing [`StateCache`] reads across concurrent validations at the
+    /// same canonical tip.
     ///
     /// Returns all outcomes for the given transactions in the same order.
     ///
@@ -729,46 +689,49 @@ where
         &self,
         transactions: Vec<(TransactionOrigin, Tx)>,
     ) -> Vec<TransactionValidationOutcome<Tx>> {
-        if transactions.is_empty() {
-            return Vec::new();
-        }
-        let has_morph = transactions.iter().any(|(_, tx)| is_morph_tx(tx));
-        self.with_stable_head(&mut None, |snapshot| {
-            let evm_state_provider = (&snapshot.provider).into_evm_state_provider();
-            let mut token_validator = has_morph.then(|| {
-                TokenFeeValidator::new(
-                    &snapshot.head.state_cache,
-                    StateProviderDatabase::new(&evm_state_provider),
-                    snapshot.head.evm_env.clone(),
-                )
-            });
-            transactions
-                .iter()
-                .map(|(origin, tx)| {
-                    self.validate_one_with_snapshot(
-                        *origin,
-                        tx.clone(),
-                        snapshot,
-                        token_validator.as_mut(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_else(|err| {
-            let message = err.to_string();
-            transactions
+        if !transactions.iter().any(|(_, tx)| is_morph_tx(tx)) {
+            let mut state = None;
+            return transactions
                 .into_iter()
-                .map(|(_, tx)| {
-                    if let Some(err) = reject_unsupported_tx_type(&tx) {
-                        return TransactionValidationOutcome::Invalid(tx, err);
-                    }
-                    TransactionValidationOutcome::Error(
-                        *tx.hash(),
-                        Box::new(std::io::Error::other(message.clone())),
-                    )
-                })
-                .collect()
-        })
+                .map(|(origin, tx)| self.validate_one_with_state(origin, tx, &mut state))
+                .collect();
+        }
+
+        let snapshot = match self.current_validation_state() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                // Avoid dropping transactions silently; report the same state error per tx.
+                let message = err.to_string();
+                return transactions
+                    .into_iter()
+                    .map(|(_origin, tx)| {
+                        if let Some(err) = reject_unsupported_tx_type(&tx) {
+                            return TransactionValidationOutcome::Invalid(tx, err);
+                        }
+                        TransactionValidationOutcome::Error(
+                            *tx.hash(),
+                            Box::new(std::io::Error::other(message.clone())),
+                        )
+                    })
+                    .collect();
+            }
+        };
+
+        let evm_state_provider = (&snapshot.provider).into_evm_state_provider();
+        let mut token_validator = TokenFeeValidator::new(
+            &snapshot.head.state_cache,
+            StateProviderDatabase::new(&evm_state_provider),
+            snapshot.head.evm_env.clone(),
+        );
+
+        // Reuse `token_validator` across the whole batch so `MorphEvm` and its pooled frames
+        // are allocated at most once per batch.
+        transactions
+            .into_iter()
+            .map(|(origin, tx)| {
+                self.validate_one_with_snapshot(origin, tx, &snapshot, Some(&mut token_validator))
+            })
+            .collect()
     }
 }
 
@@ -811,14 +774,6 @@ where
             new_tip_block.header(),
         );
         let mut guard = self.block_info.head.write();
-        // A reader may already have caught up to this exact block through
-        // latest_header(). Keep its cache and avoid restarting in-flight batches.
-        if guard
-            .as_ref()
-            .is_some_and(|current| !current.needs_rule_sync && current.hash == new_tip_block.hash())
-        {
-            return;
-        }
         if guard
             .as_ref()
             .is_some_and(|current| current.number > new_tip_block.number())
@@ -1008,44 +963,6 @@ mod tests {
             .no_cancun()
             .build::<MorphPooledTransaction, _>(InMemoryBlobStore::default());
         MorphTransactionValidator::new(eth_validator)
-    }
-
-    // Publish a head from inside reth's checks so the tests control the exact
-    // interleaving without sleeps or a background chain.
-    fn with_validation_hook(
-        mut validator: TestValidator,
-        hook: impl Fn(&TestValidator, &MorphPooledTransaction) + Send + Sync + 'static,
-    ) -> Arc<TestValidator> {
-        Arc::new_cyclic(|weak: &std::sync::Weak<TestValidator>| {
-            let weak = weak.clone();
-            validator
-                .inner
-                .set_additional_stateful_validation(move |_, tx, _| {
-                    hook(&weak.upgrade().unwrap(), tx);
-                    Ok(())
-                });
-            validator
-        })
-    }
-
-    fn publish_head(validator: &TestValidator, header: MorphHeader) {
-        let block = morph_primitives::Block::new(header, Default::default());
-        validator
-            .client()
-            .add_block(block.header.hash_slow(), block.clone());
-        validator.on_new_head_block(&SealedBlock::seal_slow(block));
-    }
-
-    fn assert_reduced_gas_limit(outcome: &TransactionValidationOutcome<MorphPooledTransaction>) {
-        assert!(
-            matches!(
-                outcome.as_invalid(),
-                Some(InvalidPoolTransactionError::ExceedsGasLimit(
-                    29_999_000, 29_990_000
-                ))
-            ),
-            "{outcome:?}"
-        );
     }
 
     fn pooled_eip1559(gas_limit: u64, max_fee_per_gas: u128) -> MorphPooledTransaction {
@@ -1337,156 +1254,6 @@ mod tests {
             };
             assert!(err.to_string().contains("balanceOf failed"));
         }
-    }
-
-    #[test]
-    fn explicit_head_updates_keep_reth_limits_in_sync() {
-        let client = new_mock_provider();
-        client.add_account(SIGNER, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-        let validator = validator_at_head(client.clone(), head_at(1, 2_000_000_000, 30_000_000), 0);
-        let tx = pooled_eip1559(29_999_000, 100);
-
-        let lower = head_at(2, 2_000_000_001, 29_990_000);
-        client.add_block(
-            lower.hash_slow(),
-            morph_primitives::Block::new(lower.clone(), Default::default()),
-        );
-        validator.update_l1_block_info(&lower);
-        let outcome = validator.validate_one(TransactionOrigin::Local, tx.clone());
-        assert_reduced_gas_limit(&outcome);
-
-        let higher = head_at(3, 2_000_000_002, 30_000_000);
-        client.add_block(
-            higher.hash_slow(),
-            morph_primitives::Block::new(higher.clone(), Default::default()),
-        );
-        validator.block_info().update(
-            L1BlockInfo::default(),
-            &higher,
-            validator.inner.evm_config().evm_env(&higher).unwrap(),
-        );
-        let outcome = validator.validate_one(TransactionOrigin::Local, tx);
-        assert!(outcome.is_valid(), "{outcome:?}");
-    }
-
-    #[test]
-    fn duplicate_head_notification_keeps_the_same_snapshot() {
-        let header = head_at(1, 2_000_000_000, 30_000_000);
-        let validator = validator_at_head(call_mode_client(U256::ZERO), header.clone(), 0);
-        let snapshot = validator.current_validation_state().unwrap();
-        publish_head(&validator, header);
-        assert!(validator.block_info.is_current(&snapshot.head));
-    }
-
-    #[test]
-    fn reused_state_refreshes_on_same_height_reorg() {
-        let client = call_mode_client(U256::ZERO);
-        let old = head_at(1, 2_000_000_000, 30_000_000);
-        let old_hash = old.hash_slow();
-        let validator = validator_at_head(client.clone(), old, 0);
-        let mut state = None;
-        let tx = pooled_morph_tx(2, 1, 29_999_000, 100, U256::ZERO, U256::ZERO);
-        assert!(
-            validator
-                .validate_one_with_state(TransactionOrigin::Local, tx.clone(), &mut state)
-                .is_valid()
-        );
-        assert_eq!(state.as_ref().unwrap().head.hash, old_hash);
-
-        let replacement = head_at(1, 2_000_000_000, 29_990_000);
-        let new_hash = replacement.hash_slow();
-        client.headers.lock().remove(&old_hash);
-        publish_head(&validator, replacement);
-
-        let outcome = validator.validate_one_with_state(TransactionOrigin::Local, tx, &mut state);
-        assert_eq!(state.unwrap().head.hash, new_hash);
-        assert_reduced_gas_limit(&outcome);
-    }
-
-    #[test]
-    fn mixed_batch_rechecks_token_balance_and_gas_limit_after_head_change() {
-        let validator = validator_at_head(
-            call_mode_client(U256::from(10u128.pow(18))),
-            head_at(1, 2_000_000_000, 30_000_000),
-            0,
-        );
-        let validator = with_validation_hook(validator, |validator, tx| {
-            // The first transaction has already cached the old balance. The
-            // second has just passed reth's old block gas limit.
-            if tx.gas_limit() == 29_999_000 && validator.block_info().number() == 1 {
-                validator.client().extend_accounts(call_mode_token_accounts(
-                    1,
-                    FEE_TOKEN,
-                    SIGNER,
-                    U256::ZERO,
-                    BALANCE_OF_RUNTIME,
-                ));
-                publish_head(validator, head_at(2, 2_000_000_001, 29_990_000));
-            }
-        });
-        let outcomes = validator.validate_all(vec![
-            (
-                TransactionOrigin::Local,
-                pooled_morph_tx(2, 1, 21_000, 100, U256::ZERO, U256::ZERO),
-            ),
-            (TransactionOrigin::External, pooled_eip1559(29_999_000, 100)),
-            (TransactionOrigin::Private, pooled_eip1559(21_000, 100)),
-        ]);
-        assert_eq!(outcomes.len(), 3);
-        assert!(matches!(
-            outcomes[0].as_invalid().and_then(InvalidPoolTransactionError::downcast_other_ref),
-            Some(MorphTxError::InsufficientTokenBalance { balance, .. }) if balance.is_zero()
-        ));
-        assert_reduced_gas_limit(&outcomes[1]);
-        assert!(matches!(
-            outcomes[2],
-            TransactionValidationOutcome::Valid {
-                propagate: false,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn ordinary_batch_rechecks_earlier_transactions_after_head_change() {
-        let client = new_mock_provider();
-        client.add_account(SIGNER, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
-        let validator = validator_at_head(client, head_at(1, 2_000_000_000, 30_000_000), 0);
-        let validator = with_validation_hook(validator, |validator, tx| {
-            if tx.gas_limit() == 21_000 && validator.block_info().number() == 1 {
-                publish_head(validator, head_at(2, 2_000_000_001, 29_990_000));
-            }
-        });
-        let outcomes = validator.validate_all(vec![
-            (TransactionOrigin::External, pooled_eip1559(29_999_000, 100)),
-            (TransactionOrigin::External, pooled_eip1559(21_000, 100)),
-        ]);
-        assert_reduced_gas_limit(&outcomes[0]);
-        assert!(outcomes[1].is_valid());
-    }
-
-    #[test]
-    fn repeated_head_changes_return_transient_errors_and_clear_reused_state() {
-        let validator = validator_at_head(
-            call_mode_client(U256::ZERO),
-            head_at(1, 2_000_000_000, 30_000_000),
-            0,
-        );
-        let validator = with_validation_hook(validator, |validator, _| {
-            let next = validator.block_info().number() + 1;
-            assert!(next <= 5, "validation must bound its retries");
-            publish_head(validator, head_at(next, 2_000_000_000 + next, 30_000_000));
-        });
-        let tx = pooled_morph_tx(2, 1, 21_000, 100, U256::ZERO, U256::ZERO);
-        let mut state = None;
-        let outcome =
-            validator.validate_one_with_state(TransactionOrigin::Local, tx.clone(), &mut state);
-        assert!(outcome.is_error());
-        assert!(state.is_none());
-        assert_eq!(validator.block_info().number(), 3);
-        let outcomes = validator.validate_all(vec![(TransactionOrigin::Local, tx)]);
-        assert!(outcomes[0].is_error());
-        assert_eq!(validator.block_info().number(), 5);
     }
 
     #[test]
