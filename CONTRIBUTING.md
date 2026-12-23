@@ -75,6 +75,10 @@ cargo test --doc --all --verbose
 4. Update documentation if your changes affect public APIs
 5. Open a pull request against `main` with a clear description of the changes
 
+## Release Process
+
+Release maintainers must follow [RELEASING.md](RELEASING.md). Every release requires the GitLab security verification Draft MR described in that checklist.
+
 ## Project Structure
 
 See [README.md](README.md#architecture) for an overview of the crate structure.

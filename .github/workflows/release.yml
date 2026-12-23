@@ -1,5 +1,8 @@
 name: Release
 
+# Manual completion requirements, including the mandatory GitLab security
+# verification Draft MR, are documented in RELEASING.md.
+
 on:
   push:
     tags: ["v*"]
