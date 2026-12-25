@@ -20,9 +20,9 @@ use alloy_consensus::{BlockHeader, Sealable, Transaction};
 use alloy_eips::{Encodable2718, Typed2718};
 use alloy_primitives::{B256, KECCAK256_EMPTY, U256};
 use morph_chainspec::hardfork::MorphHardforks;
-use morph_primitives::MorphTxEnvelope;
+use morph_primitives::{MorphHeader, MorphTxEnvelope};
 use morph_revm::{L1BlockInfo, MorphEvmEnv};
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use reth_chainspec::ChainSpecProvider;
 use reth_evm::{ConfigureEvm, EvmEnv as _, EvmEnvFor, database::StateProviderDatabase};
 use reth_primitives_traits::{
@@ -36,15 +36,16 @@ use reth_transaction_pool::{
     EthPoolTransaction, EthTransactionValidator, PoolTransaction, TransactionOrigin,
     TransactionValidationOutcome, TransactionValidator, error::InvalidPoolTransactionError,
 };
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
+
+type ValidationStateResult<H> =
+    Result<MorphValidationState<H>, Box<dyn std::error::Error + Send + Sync>>;
 
 /// A complete set of fee-validation inputs and tip-scoped state cache for one block.
 #[derive(Debug)]
-pub(crate) struct MorphValidationHead {
-    pub(crate) hash: B256,
-    pub(crate) number: u64,
-    pub(crate) timestamp: u64,
-    pub(crate) base_fee_per_gas: Option<u64>,
+pub(crate) struct MorphValidationHead<H> {
+    // Keep the actual header so even a batch on an orphaned block can use its rules.
+    header: SealedHeader<H>,
     pub(crate) l1_block_info: L1BlockInfo,
     pub(crate) evm_env: MorphEvmEnv,
     pub(crate) state_cache: Arc<StateCache>,
@@ -55,8 +56,8 @@ pub(crate) struct MorphValidationHead {
 /// A complete head is published atomically. Readers retain an immutable snapshot while
 /// later canonical updates prepare and publish a replacement.
 #[derive(Debug, Default)]
-pub struct MorphL1BlockInfo {
-    head: RwLock<Option<Arc<MorphValidationHead>>>,
+pub struct MorphL1BlockInfo<H = MorphHeader> {
+    head: RwLock<Option<Arc<MorphValidationHead<H>>>>,
 }
 
 impl MorphL1BlockInfo {
@@ -64,7 +65,9 @@ impl MorphL1BlockInfo {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
+impl<H: BlockHeader + Sealable + Clone> MorphL1BlockInfo<H> {
     /// Returns the current L1 block info, or its default before initialization.
     pub fn l1_block_info(&self) -> L1BlockInfo {
         self.head
@@ -78,17 +81,9 @@ impl MorphL1BlockInfo {
     ///
     /// `info` must be read from this header's post-state and `evm_env` must be built
     /// for the same header. Partial updates are not supported.
-    pub fn update<H: BlockHeader + Sealable>(
-        &self,
-        info: L1BlockInfo,
-        header: &H,
-        evm_env: MorphEvmEnv,
-    ) {
+    pub fn update(&self, info: L1BlockInfo, header: &H, evm_env: MorphEvmEnv) {
         *self.head.write() = Some(Arc::new(MorphValidationHead {
-            hash: header.hash_slow(),
-            number: header.number(),
-            timestamp: header.timestamp(),
-            base_fee_per_gas: header.base_fee_per_gas(),
+            header: SealedHeader::seal_slow(header.clone()),
             l1_block_info: info,
             evm_env,
             state_cache: Arc::new(StateCache::default()),
@@ -100,7 +95,7 @@ impl MorphL1BlockInfo {
         self.head
             .read()
             .as_ref()
-            .map(|head| head.timestamp)
+            .map(|head| head.header.timestamp())
             .unwrap_or_default()
     }
 
@@ -109,7 +104,7 @@ impl MorphL1BlockInfo {
         self.head
             .read()
             .as_ref()
-            .map(|head| head.number)
+            .map(|head| head.header.number())
             .unwrap_or_default()
     }
 
@@ -118,7 +113,7 @@ impl MorphL1BlockInfo {
         self.head
             .read()
             .as_ref()
-            .and_then(|head| head.base_fee_per_gas)
+            .and_then(|head| head.header.base_fee_per_gas())
     }
 }
 
@@ -126,9 +121,9 @@ impl MorphL1BlockInfo {
 ///
 /// Created lazily by [`MorphTransactionValidator::validate_one_with_state`]; pass the same
 /// `&mut Option<MorphValidationState>` across calls in a batch to reuse the state provider,
-/// L1 fee parameters, and tip-scoped [`StateCache`].
-pub struct MorphValidationState {
-    pub(crate) head: Arc<MorphValidationHead>,
+/// validation rules, L1 fee parameters, and tip-scoped [`StateCache`].
+pub struct MorphValidationState<H = MorphHeader> {
+    pub(crate) head: Arc<MorphValidationHead<H>>,
     pub(crate) provider: StateProviderBox,
 }
 
@@ -138,7 +133,7 @@ pub(crate) fn validation_state_for_header<Client, Evm>(
     client: &Client,
     evm_config: &Evm,
     header: &HeaderTy<Evm::Primitives>,
-) -> Result<MorphValidationState, Box<dyn std::error::Error + Send + Sync>>
+) -> ValidationStateResult<HeaderTy<Evm::Primitives>>
 where
     Client: StateProviderFactory,
     Evm: ConfigureEvm,
@@ -160,10 +155,7 @@ where
 
     Ok(MorphValidationState {
         head: Arc::new(MorphValidationHead {
-            hash,
-            number: header.number(),
-            timestamp: header.timestamp(),
-            base_fee_per_gas: header.base_fee_per_gas(),
+            header: SealedHeader::new(header.clone(), hash),
             l1_block_info,
             evm_env,
             state_cache,
@@ -188,14 +180,16 @@ where
 /// checking disabled via `disable_balance_check()`, since MorphTx users may have
 /// zero ETH balance but sufficient ERC20 tokens for gas payment.
 #[derive(Debug)]
-pub struct MorphTransactionValidator<Client, Tx, Evm = morph_evm::MorphEvmConfig> {
+pub struct MorphTransactionValidator<Client, Tx, Evm: ConfigureEvm = morph_evm::MorphEvmConfig> {
     /// The type that performs the actual validation.
     inner: EthTransactionValidator<Client, Tx, Evm>,
-    /// Additional block info required for validation.
-    block_info: Arc<MorphL1BlockInfo>,
+    /// Header whose rules are loaded in `inner`. Readers pin them through both reth checks.
+    inner_head: RwLock<Option<B256>>,
+    /// Published canonical head, independent of the batch currently using `inner`.
+    block_info: Arc<MorphL1BlockInfo<HeaderTy<Evm::Primitives>>>,
 }
 
-impl<Client, Tx, Evm> MorphTransactionValidator<Client, Tx, Evm> {
+impl<Client, Tx, Evm: ConfigureEvm> MorphTransactionValidator<Client, Tx, Evm> {
     /// Returns the configured chain spec.
     pub fn chain_spec(&self) -> Arc<Client::ChainSpec>
     where
@@ -210,7 +204,7 @@ impl<Client, Tx, Evm> MorphTransactionValidator<Client, Tx, Evm> {
     }
 
     /// Returns a reference to the block info tracker.
-    pub fn block_info(&self) -> &Arc<MorphL1BlockInfo> {
+    pub fn block_info(&self) -> &Arc<MorphL1BlockInfo<HeaderTy<Evm::Primitives>>> {
         &self.block_info
     }
 }
@@ -248,7 +242,6 @@ where
     pub fn new(inner: EthTransactionValidator<Client, Tx, Evm>) -> Self {
         let this = Self::with_block_info(inner, MorphL1BlockInfo::default());
         if let Ok(Some(header)) = this.inner.client().latest_header() {
-            this.sync_inner_to_header(header.clone());
             this.update_l1_block_info(header.header());
         }
 
@@ -258,24 +251,57 @@ where
     /// Create a new [`MorphTransactionValidator`] with the given [`MorphL1BlockInfo`].
     pub fn with_block_info(
         inner: EthTransactionValidator<Client, Tx, Evm>,
-        block_info: MorphL1BlockInfo,
+        block_info: MorphL1BlockInfo<HeaderTy<Evm::Primitives>>,
     ) -> Self {
         Self {
             inner,
+            inner_head: RwLock::new(None),
             block_info: Arc::new(block_info),
         }
     }
 
-    /// Synchronizes the inner [`EthTransactionValidator`]'s `block_gas_limit`,
-    /// `fork_tracker`, and validation gas rules with `header`.
+    /// Pins reth's mutable validation rules to the requested header. Batches can
+    /// overlap a head change, so the last batch to use reth may be on either fork.
     ///
-    /// Upstream `EthTransactionValidator::on_new_head_block` only inspects the
-    /// block header, so wrapping the [`SealedHeader`] with an empty default body
-    /// refreshes inner limits and fork flags without loading a full block body.
-    fn sync_inner_to_header(&self, header: SealedHeader<HeaderTy<Evm::Primitives>>) {
-        let block =
-            SealedBlock::<BlockTy<Evm::Primitives>>::from_sealed_parts(header, Default::default());
-        self.inner.on_new_head_block(&block);
+    /// Only this method changes the inner validator. Publishing a new canonical
+    /// head never waits for an in-flight state read or changes its rules.
+    fn pin_inner_rules(
+        &self,
+        header: &SealedHeader<HeaderTy<Evm::Primitives>>,
+    ) -> RwLockReadGuard<'_, Option<B256>> {
+        let hash = Some(header.hash());
+        let current = self.inner_head.read();
+        if *current == hash {
+            return current;
+        }
+        drop(current);
+
+        let mut current = self.inner_head.write();
+        if *current != hash {
+            // Reth only sets newly active flags. Clear them on a rewind so its
+            // header callback can also restore pre-fork sender bytecode checks.
+            let forks = self.inner.fork_tracker();
+            if header.timestamp() < forks.tip_timestamp() {
+                for flag in [
+                    &forks.shanghai,
+                    &forks.cancun,
+                    &forks.prague,
+                    &forks.osaka,
+                    &forks.amsterdam,
+                ] {
+                    flag.store(false, Ordering::Relaxed);
+                }
+            }
+
+            // Reth only inspects the header, so no block body needs to be fetched.
+            let block = SealedBlock::<BlockTy<Evm::Primitives>>::from_sealed_parts(
+                header.clone(),
+                Default::default(),
+            );
+            self.inner.on_new_head_block(&block);
+            *current = hash;
+        }
+        RwLockWriteGuard::downgrade(current)
     }
 
     /// Update the L1 block info for the given header.
@@ -297,20 +323,18 @@ where
     /// (for example after a `depth > max_update_depth` catch-up where upstream
     /// maintenance skips `on_new_head_block`), or if the cached head's state is
     /// no longer available (pruned or orphaned), falls back to the provider's
-    /// latest canonical header and refreshes the cached head and inner validator
-    /// without downgrading a newer concurrent `on_new_head_block`.
-    fn current_validation_state(
-        &self,
-    ) -> Result<MorphValidationState, Box<dyn std::error::Error + Send + Sync>> {
+    /// latest canonical header and refreshes the cached head without downgrading
+    /// a newer concurrent `on_new_head_block`.
+    fn current_validation_state(&self) -> ValidationStateResult<HeaderTy<Evm::Primitives>> {
         let cached_head = self.block_info.head.read().clone();
         let canonical_tip = self.client().chain_info().ok();
 
         if let Some(ref head) = cached_head {
             let matches_tip = canonical_tip
                 .as_ref()
-                .is_none_or(|tip| tip.best_hash.is_zero() || tip.best_hash == head.hash);
+                .is_none_or(|tip| tip.best_hash.is_zero() || tip.best_hash == head.header.hash());
             if matches_tip {
-                match self.client().state_by_block_hash(head.hash) {
+                match self.client().state_by_block_hash(head.header.hash()) {
                     Ok(provider) => {
                         return Ok(MorphValidationState {
                             head: Arc::clone(head),
@@ -320,8 +344,8 @@ where
                     Err(err) => {
                         tracing::debug!(
                             target: "morph::txpool",
-                            cached_hash = %head.hash,
-                            cached_number = head.number,
+                            cached_hash = %head.header.hash(),
+                            cached_number = head.header.number(),
                             %err,
                             "Cached validation head state unavailable; refreshing from latest header"
                         );
@@ -337,17 +361,15 @@ where
         let state =
             validation_state_for_header(self.client(), self.inner.evm_config(), latest.header())?;
 
-        // Publish the refreshed head and sync `self.inner` together under the write lock
-        // only when no newer `on_new_head_block` raced ahead.
+        // Publish the refreshed head only when no newer `on_new_head_block` raced ahead.
         let mut guard = self.block_info.head.write();
         let can_replace = match (guard.as_ref(), cached_head.as_ref()) {
             (None, _) => true,
-            (Some(current), Some(seen)) if current.hash == seen.hash => true,
-            (Some(current), _) if current.number < state.head.number => true,
+            (Some(current), Some(seen)) if current.header.hash() == seen.header.hash() => true,
+            (Some(current), _) if current.header.number() < state.head.header.number() => true,
             _ => false,
         };
         if can_replace {
-            self.sync_inner_to_header(latest);
             *guard = Some(Arc::clone(&state.head));
         }
 
@@ -376,14 +398,14 @@ where
     /// Validates a single transaction, reusing a state and head snapshot.
     ///
     /// When `state` is `None`, validation opens the state of the head last published by
-    /// `on_new_head_block` (refreshing automatically if the canonical head has moved). Both
-    /// the provider and the tip-scoped [`StateCache`] are reused for subsequent transactions
-    /// in the batch. Reset `state` to `None` to pick up a newer head.
+    /// `on_new_head_block` (refreshing automatically if the canonical head has moved).
+    /// Subsequent transactions reuse that header's rules, provider and [`StateCache`].
+    /// Reset `state` to `None` to pick up a newer head.
     pub fn validate_one_with_state(
         &self,
         origin: TransactionOrigin,
         transaction: Tx,
-        state: &mut Option<MorphValidationState>,
+        state: &mut Option<MorphValidationState<HeaderTy<Evm::Primitives>>>,
     ) -> TransactionValidationOutcome<Tx> {
         if let Some(err) = reject_unsupported_tx_type(&transaction) {
             return TransactionValidationOutcome::Invalid(transaction, err);
@@ -402,7 +424,7 @@ where
         &self,
         origin: TransactionOrigin,
         transaction: Tx,
-        state: &MorphValidationState,
+        state: &MorphValidationState<HeaderTy<Evm::Primitives>>,
         mut token_validator: Option<&mut TokenFeeValidator<'_>>,
     ) -> TransactionValidationOutcome<Tx> {
         if let Some(err) = reject_unsupported_tx_type(&transaction) {
@@ -416,7 +438,7 @@ where
         if transaction.is_eip7702()
             && !self
                 .chain_spec()
-                .is_viridian_active_at_timestamp(head.timestamp)
+                .is_viridian_active_at_timestamp(head.header.timestamp())
         {
             return TransactionValidationOutcome::Invalid(
                 transaction,
@@ -436,7 +458,7 @@ where
         if is_morph_tx
             && !self
                 .chain_spec()
-                .is_emerald_active_at_timestamp(head.timestamp)
+                .is_emerald_active_at_timestamp(head.header.timestamp())
         {
             return TransactionValidationOutcome::Invalid(
                 transaction,
@@ -515,6 +537,9 @@ where
             }
         }
 
+        // Stateless checks use the gas schedule and stateful checks consult the
+        // Prague flag for delegated senders. Keep both on this snapshot.
+        let rules = self.pin_inner_rules(&head.header);
         if let Err(err) = self.inner.validate_stateless(origin, &transaction) {
             return TransactionValidationOutcome::Invalid(transaction, err);
         }
@@ -537,6 +562,7 @@ where
         let outcome = self
             .inner
             .validate_stateful(origin, transaction, &state.provider);
+        drop(rules);
         if outcome.is_invalid() || outcome.is_error() {
             tracing::trace!(target: "morph::txpool", ?outcome, "tx pool validation failed");
             return outcome;
@@ -609,7 +635,7 @@ where
     fn validate_morph_tx_balance(
         &self,
         input: &crate::MorphTxValidationInput<'_>,
-        state: &MorphValidationState,
+        state: &MorphValidationState<HeaderTy<Evm::Primitives>>,
     ) -> Result<crate::MorphTxValidationResult, MorphTxValidationError<String>> {
         let evm_state_provider = (&state.provider).into_evm_state_provider();
         let mut validator = TokenFeeValidator::new(
@@ -736,10 +762,8 @@ where
     }
 
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
-        // Compute the new L1/EVM validation state outside the write lock, then publish
-        // `self.inner` and `self.block_info.head` together under the write lock so a
-        // concurrent `current_validation_state` fallback cannot race and downgrade
-        // `self.inner` or `self.block_info.head` to an older block.
+        // Build the snapshot outside the write lock. Each batch pins reth's rules
+        // when it uses them, so older batches can finish on their original header.
         let refreshed = validation_state_for_header(
             self.client(),
             self.inner.evm_config(),
@@ -748,7 +772,7 @@ where
         let mut guard = self.block_info.head.write();
         if guard
             .as_ref()
-            .is_some_and(|current| current.number > new_tip_block.number())
+            .is_some_and(|current| current.header.number() > new_tip_block.number())
             && self.client().chain_info().is_ok_and(|tip| {
                 !tip.best_hash.is_zero()
                     && tip.best_hash != new_tip_block.hash()
@@ -757,7 +781,6 @@ where
         {
             return;
         }
-        self.inner.on_new_head_block(new_tip_block);
         match refreshed {
             Ok(state) => *guard = Some(state.head),
             Err(err) => {
@@ -924,6 +947,21 @@ mod tests {
             .no_cancun()
             .build::<MorphPooledTransaction, _>(InMemoryBlobStore::default());
         MorphTransactionValidator::new(eth_validator)
+    }
+
+    fn legacy_with_zeros(to: TxKind, gas_limit: u64, len: usize) -> MorphPooledTransaction {
+        let tx = TxLegacy {
+            chain_id: Some(MORPH_MAINNET.chain().id()),
+            gas_price: 1_000,
+            gas_limit,
+            to,
+            input: Bytes::from(vec![0; len]),
+            ..Default::default()
+        };
+        MorphPooledTransaction::from_pooled(Recovered::new_unchecked(
+            MorphTxEnvelope::Legacy(Signed::new_unhashed(tx, Signature::test_signature())),
+            SIGNER,
+        ))
     }
 
     fn pooled_morph_tx(
@@ -1166,7 +1204,7 @@ mod tests {
         );
 
         // A post-Celadon MorphTx with gas_limit 200_000 (above old 100_000 limit!) must now pass
-        // because `current_validation_state` refreshes both `block_info` and `self.inner`.
+        // because validation picks up the canonical header and its gas limit together.
         let tx = pooled_morph_tx(2, 0, 200_000, 100, U256::ZERO, U256::ZERO);
         let outcome = validator.validate_one(TransactionOrigin::Local, tx);
         assert!(
@@ -1176,7 +1214,7 @@ mod tests {
         assert_eq!(validator.block_info().number(), 50);
 
         // A delayed `on_new_head_block` notification for an older superseded block must not
-        // downgrade `block_info` or `self.inner` back below the canonical tip.
+        // downgrade the published validation head.
         let stale_block = SealedBlock::seal_slow(morph_primitives::Block::new(
             head_at(2, 0, 100_000),
             Default::default(),
@@ -1205,21 +1243,6 @@ mod tests {
             let len = recovered.encode_2718_len();
             MorphPooledTransaction::new(recovered, len)
         };
-        let tx = |to, gas_limit, input: Bytes| {
-            let tx = TxLegacy {
-                chain_id: Some(MORPH_MAINNET.chain().id()),
-                nonce: 0,
-                gas_price: 1_000,
-                gas_limit,
-                to,
-                value: U256::ZERO,
-                input,
-            };
-            pooled(MorphTxEnvelope::Legacy(Signed::new_unhashed(
-                tx,
-                Signature::test_signature(),
-            )))
-        };
         // Costs 9.9 million gas before it runs, and 17.2 million after the fork.
         let access_list_tx = pooled(MorphTxEnvelope::Eip2930(Signed::new_unhashed(
             TxEip2930 {
@@ -1234,27 +1257,36 @@ mod tests {
             },
             Signature::test_signature(),
         )));
-        let zeros = |len| Bytes::from(vec![0; len]);
         let other = TxKind::Call(address!("0000000000000000000000000000000000000002"));
         let cases = [
             // Name, transaction, whether it is valid before and after the fork.
             (
                 "self transfer",
-                tx(SIGNER.into(), 12_000, zeros(0)),
+                legacy_with_zeros(SIGNER.into(), 12_000, 0),
                 false,
                 true,
             ),
-            ("empty call", tx(other, 15_000, zeros(0)), false, true),
+            (
+                "empty call",
+                legacy_with_zeros(other, 15_000, 0),
+                false,
+                true,
+            ),
             (
                 "below the floor",
-                tx(other, 78_999, zeros(1_000)),
+                legacy_with_zeros(other, 78_999, 1_000),
                 true,
                 false,
             ),
-            ("at the floor", tx(other, 79_000, zeros(1_000)), true, true),
+            (
+                "at the floor",
+                legacy_with_zeros(other, 79_000, 1_000),
+                true,
+                true,
+            ),
             (
                 "gas limit above the execution cap",
-                tx(other, 40_000_000, zeros(0)),
+                legacy_with_zeros(other, 40_000_000, 0),
                 true,
                 true,
             ),
@@ -1266,31 +1298,168 @@ mod tests {
             ),
             (
                 "48 KiB of initcode",
-                tx(TxKind::Create, 10_000_000, zeros(48 * 1024)),
+                legacy_with_zeros(TxKind::Create, 10_000_000, 48 * 1024),
                 true,
                 true,
             ),
             (
                 "64 KiB of initcode",
-                tx(TxKind::Create, 10_000_000, zeros(64 * 1024)),
+                legacy_with_zeros(TxKind::Create, 10_000_000, 64 * 1024),
                 false,
                 true,
             ),
         ];
-        let check = |after: bool| {
+        let check = |after: bool, state: &mut Option<MorphValidationState>| {
             for (name, tx, valid_before, valid_after) in &cases {
-                let outcome = validator.validate_one(TransactionOrigin::External, tx.clone());
+                let outcome = validator.validate_one_with_state(
+                    TransactionOrigin::External,
+                    tx.clone(),
+                    state,
+                );
                 let expected = if after { valid_after } else { valid_before };
+                assert!(!outcome.is_error(), "{name}: {outcome:?}");
                 assert_eq!(outcome.is_valid(), *expected, "{name}: {outcome:?}");
             }
         };
-        check(false);
+        let mut celadon = None;
+        check(false, &mut celadon);
 
         let header = head_at(2, FORK, 45_000_000);
         let block = morph_primitives::Block::new(header.clone(), Default::default());
         client.add_block(header.hash_slow(), block.clone());
         validator.on_new_head_block(&SealedBlock::seal_slow(block));
-        check(true);
+        let mut monteverde = None;
+        check(true, &mut monteverde);
+
+        // A batch started on either side of the fork retains its gas schedule even
+        // if another batch runs in between. The published head stays at Monteverde.
+        check(false, &mut celadon);
+        check(true, &mut monteverde);
+        assert_eq!(validator.block_info().timestamp(), FORK);
+        check(true, &mut None);
+    }
+
+    #[test]
+    fn mixed_batch_keeps_its_gas_rules_during_a_head_update() {
+        use std::{
+            sync::{Once, mpsc},
+            time::Duration,
+        };
+
+        const FORK: u64 = 2_000_000_000;
+        let client = mock_provider_with_monteverde_at(FORK);
+        client.add_account(SIGNER, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
+        let mut validator = validator_at_head(client.clone(), head_at(1, FORK - 1, 30_000_000), 0);
+        let morph = pooled_morph_tx(2, 0, 30_000, 100, U256::ZERO, U256::ZERO);
+        let legacy = legacy_with_zeros(FEE_TOKEN.into(), 25_000, 1_000);
+
+        // Publish the new head while reth is still checking the first transaction.
+        let (started, wait_for_start) = mpsc::channel();
+        let (resume, wait_for_head) = mpsc::channel();
+        let wait_for_head = parking_lot::Mutex::new(wait_for_head);
+        let first = Once::new();
+        let timeout = Duration::from_secs(5);
+        validator
+            .inner
+            .set_additional_stateless_validation(move |_, _| {
+                first.call_once(|| {
+                    started.send(()).unwrap();
+                    wait_for_head.lock().recv_timeout(timeout).unwrap();
+                });
+                Ok(())
+            });
+        let origin = TransactionOrigin::External;
+        let batch = vec![(origin, morph), (origin, legacy.clone())];
+        let results = std::thread::scope(|scope| {
+            let task = scope.spawn(|| validator.validate_all(batch));
+            wait_for_start.recv_timeout(timeout).unwrap();
+            let header = head_at(2, FORK, 30_000_000);
+            let block = morph_primitives::Block::new(header.clone(), Default::default());
+            client.add_block(header.hash_slow(), block.clone());
+            validator.on_new_head_block(&SealedBlock::seal_slow(block));
+            resume.send(()).unwrap();
+            task.join().unwrap()
+        });
+        assert!(
+            results.iter().all(TransactionValidationOutcome::is_valid),
+            "{results:?}"
+        );
+        assert!(matches!(
+            validator.validate_one(origin, legacy).as_invalid(),
+            Some(InvalidPoolTransactionError::IntrinsicGasTooLow)
+        ));
+    }
+
+    #[test]
+    fn validation_snapshots_keep_the_block_gas_limit_across_a_same_height_reorg() {
+        let client = new_mock_provider();
+        client.add_account(SIGNER, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
+        let validator = validator_at_head(client.clone(), head_at(1, 2_000_000_000, 300_000), 0);
+        let tx = pooled_morph_tx(2, 0, 200_000, 100, U256::ZERO, U256::ZERO);
+        let validate = |state: &mut Option<_>| {
+            validator.validate_one_with_state(TransactionOrigin::External, tx.clone(), state)
+        };
+        let mut original = None;
+        assert!(validate(&mut original).is_valid());
+
+        let sibling = SealedBlock::seal_slow(morph_primitives::Block::new(
+            head_at(1, 2_000_000_000, 100_000),
+            Default::default(),
+        ));
+        validator.on_new_head_block(&sibling);
+        client.set_next_chain_info(reth_chainspec::ChainInfo {
+            best_hash: sibling.hash(),
+            best_number: 1,
+        });
+        let mut replacement = None;
+        assert!(matches!(
+            validate(&mut replacement).as_invalid(),
+            Some(InvalidPoolTransactionError::ExceedsGasLimit(
+                200_000, 100_000
+            ))
+        ));
+        assert!(validate(&mut original).is_valid());
+        assert!(matches!(
+            validate(&mut replacement).as_invalid(),
+            Some(InvalidPoolTransactionError::ExceedsGasLimit(
+                200_000, 100_000
+            ))
+        ));
+    }
+
+    #[test]
+    fn delegated_sender_checks_follow_the_snapshot_across_viridian() {
+        let client = new_mock_provider();
+        let code = evm2::bytecode::Bytecode::new_eip7702(FEE_TOKEN);
+        client.add_account(
+            SIGNER,
+            ExtendedAccount::new(0, U256::from(10u128.pow(18)))
+                .with_bytecode(code.original_bytes()),
+        );
+        let validator = validator_at_head(client.clone(), head_at(1, 0, 30_000_000), 0);
+        // A legacy transaction reaches reth's sender check on both sides of Viridian.
+        let tx = legacy_with_zeros(SIGNER.into(), 21_000, 0);
+        let validate = |state: &mut Option<_>| {
+            validator.validate_one_with_state(TransactionOrigin::External, tx.clone(), state)
+        };
+        let mut before = None;
+        let mut after = None;
+        assert!(validate(&mut before).is_invalid());
+        // Skip the notification to exercise the canonical fallback as well.
+        let header = head_at(2, 2_000_000_000, 30_000_000);
+        client.add_block(
+            header.hash_slow(),
+            morph_primitives::Block::new(header, Default::default()),
+        );
+        let outcome = validate(&mut after);
+        assert!(outcome.is_valid(), "{outcome:?}");
+        assert!(matches!(
+            validate(&mut before).as_invalid(),
+            Some(InvalidPoolTransactionError::Consensus(
+                InvalidTransactionError::SignerAccountHasBytecode
+            ))
+        ));
+        assert!(validate(&mut after).is_valid());
     }
 
     /// The first transaction of a sender that holds only tokens creates the sender's account. One

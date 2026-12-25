@@ -68,7 +68,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// separate state per block, which the mock provider cannot do.
 trait FeeStateSource<N: NodePrimitives> {
     /// Opens the state, L1 fee parameters and EVM environment of `header`.
-    fn state_for(&self, header: &HeaderTy<N>) -> Result<MorphValidationState, BoxError>;
+    fn state_for(
+        &self,
+        header: &HeaderTy<N>,
+    ) -> Result<MorphValidationState<HeaderTy<N>>, BoxError>;
 
     /// Returns the current canonical head.
     fn canonical_head(&self) -> Result<Option<SealedHeader<HeaderTy<N>>>, BoxError>;
@@ -89,7 +92,7 @@ where
     fn state_for(
         &self,
         header: &HeaderTy<Evm::Primitives>,
-    ) -> Result<MorphValidationState, BoxError> {
+    ) -> Result<MorphValidationState<HeaderTy<Evm::Primitives>>, BoxError> {
         crate::validator::validation_state_for_header(&self.client, &self.evm_config, header)
     }
 
