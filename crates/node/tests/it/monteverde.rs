@@ -339,6 +339,46 @@ async fn transactions_from_before_the_fork_are_included_or_dropped() -> eyre::Re
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn pool_evicts_oversized_initcode_on_reorg_back_to_celadon() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (nodes, wallet) = TestNodeBuilder::new()
+        .with_monteverde_time(2)
+        .build()
+        .await?;
+    let node = &nodes[0];
+    produce(node, vec![]).await?;
+    let post_fork = produce(node, vec![]).await?;
+    let tx = transaction(
+        &wallet_at_index(0, wallet.chain_id),
+        0,
+        10_000_000,
+        TxKind::Create,
+        0,
+        vec![0; 64 * 1024],
+    );
+    let hash = node.rpc.inject_tx(tx).await?;
+    let mut pre_fork = safe_data_from(&post_fork);
+    pre_fork.timestamp = 1;
+    let sibling: MorphHeader = node
+        .auth_server_handle()
+        .http_client()
+        .request("engine_newSafeL2Block", (pre_fork,))
+        .await?;
+    assert_eq!(canonical_snapshot(node)?.hash, sibling.hash_slow());
+    assert_eq!(sibling.timestamp(), 1);
+    // Keep the next block on Celadon as well, so maintenance can't skip back
+    // to a Monteverde head before the invalid CREATE has been evicted.
+    let mut params = AssembleL2BlockParams::empty(3);
+    params.timestamp = Some(1);
+    let next = assemble_l2_block(node, params).await?;
+    assert!(next.transactions.is_empty());
+    import_l2_block(node, next).await?;
+    wait_until_evicted(node, hash).await?;
+    Ok(())
+}
+
 /// The RPC applies the rules of the block it is asked about.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_follows_the_fork() -> eyre::Result<()> {

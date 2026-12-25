@@ -15,7 +15,7 @@
 //! 1. Listening to canonical state changes (new blocks)
 //! 2. Re-validating every pooled transaction, including those parked behind a nonce gap,
 //!    against the sender's current account balances
-//! 3. Removing every transaction with a gas-limit, L1 fee, or token-fee violation
+//! 3. Removing every transaction with an initcode size, gas limit, L1 fee, or token fee violation
 //!    that reth cannot handle, letting the pool park surviving descendants
 //!
 //! # Relationship with reth's own maintenance task
@@ -146,6 +146,7 @@ fn collect_removable_transactions<DB: Database>(
         }
     }
 
+    let max_initcode_size = evm_env.transaction_validation_limits().max_initcode_size;
     let gas_rules = evm_env.transaction_validation_gas_rules();
 
     // Cache registry entries, storage reads, and call-mode `balanceOf` results across all
@@ -183,6 +184,13 @@ fn collect_removable_transactions<DB: Database>(
             // Reth only sets its block-gas-limit flag at insertion, so a later
             // limit reduction needs the same explicit removal for both tx types.
             if exceeds_block_gas_limit(consensus_tx.gas_limit(), block_gas_limit) {
+                to_remove.push(*tx.hash());
+                continue;
+            }
+
+            // Reorgs can move the tip back to the 48 KiB limit. Reth validates
+            // initcode at admission but does not recheck transactions still in the pool.
+            if tx.ensure_max_init_code_size(max_initcode_size).is_err() {
                 to_remove.push(*tx.hash());
                 continue;
             }
@@ -362,7 +370,7 @@ where
 /// - Re-validates MorphTx (0x7F) transactions in the pool
 /// - Removes transactions that no longer have sufficient token balance
 /// - Re-validates L1 fee affordability for every sender, including ordinary-only senders
-/// - Removes every transaction whose gas limit, L1 fee, or token-fee validation fails,
+/// - Removes every transaction whose initcode size, gas limit, L1 fee, or token fee validation fails,
 ///   letting the pool park surviving descendants
 /// - Judges each transaction on its own across each sender's full nonce sequence at or above
 ///   the on-chain nonce, including transactions parked behind a nonce gap or ETH shortfall
@@ -694,6 +702,41 @@ mod tests {
             );
             let expected = if stays { vec![] } else { vec![*first.hash()] };
             assert_eq!(removed, expected, "{fork:?}, {eth} wei, {gas_limit} gas");
+        }
+    }
+
+    #[test]
+    fn recheck_initcode_after_reorg_across_monteverde() {
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            &SIGNER,
+            AccountInfo::default().with_balance(U256::from(1_000_000_000_000u64)),
+        );
+        let tx = TxLegacy {
+            chain_id: Some(2818),
+            nonce: 0,
+            gas_limit: 10_000_000,
+            gas_price: 100,
+            to: TxKind::Create,
+            value: U256::ZERO,
+            input: Bytes::from(vec![0; 64 * 1024]),
+        };
+        let envelope =
+            MorphTxEnvelope::Legacy(Signed::new_unhashed(tx, Signature::test_signature()));
+        let pooled =
+            MorphPooledTransaction::from_pooled(Recovered::new_unchecked(envelope, SIGNER));
+        for (fork, stays) in [
+            (MorphHardfork::Monteverde, true),
+            (MorphHardfork::Celadon, false),
+        ] {
+            let removed = collect_removable_transactions(
+                &mut db,
+                &L1BlockInfo::default(),
+                &test_evm_env(fork),
+                30_000_000,
+                vec![&pooled],
+            );
+            assert_eq!(removed.is_empty(), stays, "fork {fork:?}");
         }
     }
 

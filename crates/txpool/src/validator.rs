@@ -24,7 +24,7 @@ use morph_primitives::MorphTxEnvelope;
 use morph_revm::{L1BlockInfo, MorphEvmEnv};
 use parking_lot::RwLock;
 use reth_chainspec::ChainSpecProvider;
-use reth_evm::{ConfigureEvm, EvmEnvFor, database::StateProviderDatabase};
+use reth_evm::{ConfigureEvm, EvmEnv as _, EvmEnvFor, database::StateProviderDatabase};
 use reth_primitives_traits::{
     BlockTy, GotExpected, HeaderTy, SealedBlock, SealedHeader,
     transaction::error::InvalidTransactionError,
@@ -484,7 +484,10 @@ where
         // transaction rejected purely on its type still surfaces that type error
         // (matching morph-geth), and before the inner validator so we skip its
         // state lookups for oversized payloads.
-        let max_initcode_size = head.evm_env.version.max_initcode_size;
+        let max_initcode_size = head
+            .evm_env
+            .transaction_validation_limits()
+            .max_initcode_size;
         if let Err(err) = transaction.ensure_max_init_code_size(max_initcode_size) {
             return TransactionValidationOutcome::Invalid(transaction, err);
         }
