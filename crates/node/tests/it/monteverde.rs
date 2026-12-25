@@ -66,15 +66,15 @@ fn transaction(
         .into()
 }
 
-/// Builds the next block, one second after the last, from `l1_messages` and the pool. Imports it
+/// Builds the next block, one second after the last, from `supplied` and the pool. Imports it
 /// on the node that built it.
-async fn produce(node: &MorphTestNode, l1_messages: Vec<Bytes>) -> eyre::Result<ExecutableL2Data> {
+async fn produce(node: &MorphTestNode, supplied: Vec<Bytes>) -> eyre::Result<ExecutableL2Data> {
     let head = node
         .inner
         .provider
         .latest_header()?
         .ok_or_else(|| eyre::eyre!("canonical head is missing"))?;
-    let mut params = AssembleL2BlockParams::new(head.number() + 1, l1_messages);
+    let mut params = AssembleL2BlockParams::new(head.number() + 1, supplied);
     params.timestamp = Some(head.timestamp() + 1);
     let block = assemble_l2_block(node, params).await?;
     import_l2_block(node, block.clone()).await?;
@@ -570,5 +570,66 @@ async fn signature_precompile_answers_from_the_fork_on() -> eyre::Result<()> {
         let word = B256::from(U256::from(u8::from(valid)));
         assert_eq!(call("0x2").await?, Bytes::from(word));
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn assembly_rejects_supplied_l2_transaction_above_the_da_limit() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (nodes, wallet) = TestNodeBuilder::new()
+        .with_genesis_max_tx_payload_bytes(128)
+        .with_monteverde_time(1)
+        .build()
+        .await?;
+    let node = &nodes[0];
+    let signer = wallet_at_index(0, wallet.chain_id);
+    let tx = transaction(&signer, 0, 100_000, new_account(0), 0, vec![1; 256]);
+    let mut params = AssembleL2BlockParams::new(1, vec![tx]);
+    params.timestamp = Some(1);
+    let error = assemble_l2_block(node, params)
+        .await
+        .expect_err("DA limit must also cover supplied L2 transactions");
+    // The payload job may close before the engine can retrieve its detailed builder error.
+    let error = error.to_string();
+    assert!(
+        error.contains("DA limit") || error.contains("failed to get built payload"),
+        "{error}"
+    );
+    assert_eq!(canonical_snapshot(node)?.number, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn supplied_and_pooled_l2_transactions_share_the_da_limit() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (nodes, wallet) = TestNodeBuilder::new()
+        .with_num_nodes(2)
+        .with_genesis_max_tx_payload_bytes(200)
+        .with_monteverde_time(0)
+        .build()
+        .await?;
+    let [sequencer, follower] = &nodes[..] else {
+        panic!("two nodes requested");
+    };
+    let make_tx = |idx| {
+        let signer = wallet_at_index(idx, wallet.chain_id);
+        transaction(&signer, 0, 12_000, signer.address(), 0, vec![])
+    };
+    // The L1 message alone is larger than the DA limit and must be exempt.
+    let message = L1MessageBuilder::new(0)
+        .with_data(vec![1; 256])
+        .build_encoded();
+    let supplied = make_tx(0);
+    let pooled = make_tx(1);
+    assert!(supplied.len() + pooled.len() > 200);
+    sequencer.rpc.inject_tx(pooled.clone()).await?;
+    let block = produce(sequencer, vec![message.clone(), supplied.clone()]).await?;
+    assert_eq!(block.transactions, [message, supplied]);
+    import_l2_block(follower, block).await?;
+    let next = produce(sequencer, vec![]).await?;
+    assert_eq!(next.transactions, [pooled]);
+    import_l2_block(follower, next).await?;
     Ok(())
 }

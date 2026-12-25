@@ -15,8 +15,8 @@
 //! 1. L1 messages from payload attributes (must have sequential queue indices)
 //! 2. Best pool transactions (L2 transactions from mempool)
 //!
-//! This matches go-ethereum's `AssembleL2Block`, where L1 messages arrive via payload
-//! attributes and L2 transactions are pulled from the txpool.
+//! This matches go-ethereum's usual `AssembleL2Block` inputs. If the caller also supplies
+//! L2 transactions after the L1 messages, they share the DA limit with pool transactions.
 //!
 //! **Deterministic build** (`no_tx_pool == true`, `engine_newSafeL2Block`): the attributes
 //! carry the complete ordered transaction list of an L1-committed block, and nothing is taken

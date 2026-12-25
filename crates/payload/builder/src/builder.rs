@@ -159,10 +159,10 @@ impl<T: PoolTransaction> MorphPayloadTransactions<T> for () {
 /// 1. the transactions supplied in the payload attributes, in order
 /// 2. the best pool transactions — unless the attributes set `no_tx_pool`
 ///
-/// Sequencer assembly supplies only L1 messages in step 1 and relies on step 2 for L2
-/// transactions, matching go-ethereum's `AssembleL2Block`. Derivation sets `no_tx_pool` and
-/// supplies the complete committed transaction list, matching go-ethereum's `NewSafeL2Block`,
-/// which executes the block through `BlockChain.ProcessBlock` rather than the miner.
+/// The sequencer normally supplies only L1 messages in step 1. Any supplied L2 transactions
+/// count toward the same DA limit as the pool transactions in step 2. Derivation sets
+/// `no_tx_pool` and supplies the complete committed transaction list, matching go-ethereum's
+/// `NewSafeL2Block`.
 #[derive(Clone, Debug)]
 pub struct MorphPayloadBuilder<Pool, Client, Txs = ()> {
     /// The EVM configuration.
@@ -433,10 +433,10 @@ impl MorphPayloadBuilderCtx {
 
     /// Executes the transactions supplied in the payload attributes, in order.
     ///
-    /// Under sequencer assembly these are the L1 messages from the L1 bridge, which must be
-    /// executed first and carry strictly sequential queue indices. Under a deterministic build
-    /// (`no_tx_pool`) the list is the complete committed block, so it may also contain L2
-    /// transactions after the L1 messages; those are charged fees normally.
+    /// L1 messages execute first and carry strictly sequential queue indices. During
+    /// sequencer assembly, any supplied L2 transactions share the DA limit with the pool.
+    /// A deterministic build (`no_tx_pool`) reproduces the complete L1-committed list
+    /// regardless of the local DA limit.
     ///
     /// Behaviour when a transaction does not fit the remaining block gas depends on the policy:
     ///
@@ -536,6 +536,15 @@ impl MorphPayloadBuilderCtx {
                 ) {
                     return Err(PayloadBuilderError::other(
                         MorphPayloadBuilderError::InvalidSuppliedTransaction { error: reason },
+                    ));
+                }
+                if self.attributes().include_tx_pool()
+                    && info.exceeds_da_limit(tx_bytes.len() as u64)
+                {
+                    return Err(PayloadBuilderError::other(
+                        MorphPayloadBuilderError::InvalidSuppliedTransaction {
+                            error: format!("L2 transaction {tx_idx} exceeds the block DA limit"),
+                        },
                     ));
                 }
                 None
@@ -644,6 +653,7 @@ impl MorphPayloadBuilderCtx {
             if let Some(next_index) = next_l1_message_index {
                 info.next_l1_message_index = next_index;
             } else {
+                info.cumulative_da_bytes_used += tx_bytes.len() as u64;
                 // Calculate fees for L2 transactions: effective_tip * gas_used
                 let effective_tip = recovered_tx
                     .effective_tip_per_gas(base_fee)
@@ -939,9 +949,6 @@ impl ExecutionInfo {
     }
 
     /// Returns true if a pool transaction would exceed remaining block gas or DA size.
-    ///
-    /// An overflowing sum counts as over the limit: wrapping would otherwise let a
-    /// transaction with an absurd size through and produce an invalid block.
     fn is_tx_over_limits(
         &self,
         version: &Version,
@@ -949,22 +956,19 @@ impl ExecutionInfo {
         tx_size: u64,
         block_gas_limit: u64,
     ) -> bool {
-        if self
-            .gas_pool
+        self.gas_pool
             .check(version, block_gas_limit, tx_gas_limit, false)
             .is_err()
-        {
-            return true;
-        }
+            || self.exceeds_da_limit(tx_size)
+    }
 
-        if let Some(da_limit) = self.max_da_block_size {
-            return self
-                .cumulative_da_bytes_used
+    /// Check the encoded L2 bytes from both sources. Overflow exceeds any configured limit.
+    fn exceeds_da_limit(&self, tx_size: u64) -> bool {
+        self.max_da_block_size.is_some_and(|limit| {
+            self.cumulative_da_bytes_used
                 .checked_add(tx_size)
-                .is_none_or(|total_da| total_da > da_limit);
-        }
-
-        false
+                .is_none_or(|total| total > limit)
+        })
     }
 }
 
@@ -1376,6 +1380,8 @@ mod tests {
         assert!(is_tx_over_limits(&info, 21_000, 40_000, 30_000_000));
         // 700_000 + 10_000 = 710_000 < 737_280
         assert!(!is_tx_over_limits(&info, 21_000, 10_000, 30_000_000));
+        assert!(!is_tx_over_limits(&info, 21_000, 37_280, 30_000_000));
+        assert!(is_tx_over_limits(&info, 21_000, 37_281, 30_000_000));
     }
 
     #[test]
@@ -1951,6 +1957,21 @@ mod tests {
             evicted.is_empty(),
             "fork-gated skip during reorg build must not evict from pool"
         );
+    }
+
+    #[test]
+    fn supplied_l2_over_da_limit_is_rejected_before_execution() {
+        let tx = pool_tx(0, EXISTING, 0, 30_000).into_consensus();
+        let encoded = Bytes::from(tx.encoded_2718());
+        let mut info = ExecutionInfo::new(0, Some(encoded.len() as u64 - 1));
+        let ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, vec![encoded]);
+        let mut builder = ScriptedBlockBuilder::new(Default::default());
+        let error = ctx
+            .execute_supplied_transactions(&mut builder, &mut info)
+            .expect_err("the supplied L2 transaction exceeds the block DA limit");
+        assert!(error.to_string().contains("block DA limit"), "{error}");
+        assert_eq!(builder.executed_count, 0);
+        assert_eq!(info.cumulative_da_bytes_used, 0);
     }
 
     #[test]
