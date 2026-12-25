@@ -15,6 +15,7 @@
 //! - Timestamp cannot be in the future
 //! - Gas limit must be within bounds
 //! - Base fee must always be set (EIP-1559 is always active)
+//! - Fields after the base fee must be absent (from Monteverde on)
 //!
 //! ## L1 Message Rules
 //!
@@ -34,12 +35,13 @@
 //!
 //! ## Post-Execution Validation
 //!
-//! - Gas used must match cumulative gas from receipts
+//! - Gas used must match the block's execution. From Monteverde on, that is not the cumulative gas
+//!   from receipts
 //! - Receipts root must be valid
 //! - Logs bloom must be valid
 //!
 use crate::MorphConsensusError;
-use alloy_consensus::{BlockHeader as _, EMPTY_OMMER_ROOT_HASH, TxReceipt};
+use alloy_consensus::{BlockHeader as _, EMPTY_OMMER_ROOT_HASH, Header, TxReceipt};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{B256, Bloom};
 use morph_chainspec::{MINIMUM_GAS_LIMIT, MorphChainSpec, MorphHardforks};
@@ -159,6 +161,13 @@ impl MorphConsensus {
 
         if header.base_fee_per_gas().is_none() {
             return Err(ConsensusError::BaseFeeMissing);
+        }
+
+        if self
+            .chain_spec
+            .is_monteverde_active_at_timestamp(header.timestamp())
+        {
+            validate_unused_header_fields(&header.inner)?;
         }
 
         Ok(())
@@ -537,8 +546,8 @@ impl FullConsensus<morph_primitives::MorphPrimitives> for MorphConsensus {
     ///
     /// # Validation Steps
     ///
-    /// 1. **Gas Used**: The cumulative gas used from the last receipt must match
-    ///    the header's `gas_used` field.
+    /// 1. **Gas Used**: The gas used by the block's execution must match the header's `gas_used`
+    ///    field.
     /// 2. **Receipts Root**: The computed receipts root must match the header's.
     /// 3. **Logs Bloom**: The combined bloom filter of all receipts must match
     ///    the header's `logs_bloom` field.
@@ -549,17 +558,13 @@ impl FullConsensus<morph_primitives::MorphPrimitives> for MorphConsensus {
         receipt_root_bloom: Option<ReceiptRootBloom>,
         _block_access_list_hash: Option<B256>,
     ) -> Result<(), ConsensusError> {
-        // Verify the block gas used
-        let cumulative_gas_used = result
-            .receipts
-            .last()
-            .map(|r| r.cumulative_gas_used())
-            .unwrap_or(0);
-
-        if block.gas_used() != cumulative_gas_used {
+        // Verify the block gas used. Until Monteverde this is the cumulative gas of the last
+        // receipt. From then on the header reports the larger of the block's execution and state
+        // gas, before refunds, which receipts cannot tell.
+        if block.gas_used() != result.gas_used {
             return Err(ConsensusError::BlockGasUsed {
                 gas: GotExpected {
-                    got: cumulative_gas_used,
+                    got: result.gas_used,
                     expected: block.gas_used(),
                 },
                 gas_spent_by_tx: reth_primitives_traits::receipt::gas_spent_by_transactions(
@@ -584,6 +589,38 @@ impl FullConsensus<morph_primitives::MorphPrimitives> for MorphConsensus {
 
         Ok(())
     }
+}
+
+/// Validates that a header leaves out the optional fields that no Morph fork uses.
+///
+/// Headers are encoded by position: when the fields before it are missing too, a block access list
+/// hash decodes as a withdrawals root. Rejecting only the fields that came with Amsterdam would
+/// therefore miss it, so all fields after the base fee are checked.
+///
+/// Takes the inner header because [`MorphHeader`] reports the last two as absent in any case.
+fn validate_unused_header_fields(header: &Header) -> Result<(), ConsensusError> {
+    if header.withdrawals_root.is_some() {
+        return Err(ConsensusError::WithdrawalsRootUnexpected);
+    }
+    if header.blob_gas_used.is_some() {
+        return Err(ConsensusError::BlobGasUsedUnexpected);
+    }
+    if header.excess_blob_gas.is_some() {
+        return Err(ConsensusError::ExcessBlobGasUnexpected);
+    }
+    if header.parent_beacon_block_root.is_some() {
+        return Err(ConsensusError::ParentBeaconBlockRootUnexpected);
+    }
+    if header.requests_hash.is_some() {
+        return Err(ConsensusError::RequestsHashUnexpected);
+    }
+    if header.block_access_list_hash.is_some() {
+        return Err(ConsensusError::BlockAccessListHashUnexpected);
+    }
+    if header.slot_number.is_some() {
+        return Err(ConsensusError::SlotNumberUnexpected);
+    }
+    Ok(())
 }
 
 /// Validates that the header's timestamp is valid relative to the parent's timestamp.
@@ -968,7 +1005,7 @@ fn verify_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Header, Signed};
+    use alloy_consensus::Signed;
     use alloy_genesis::Genesis;
     use alloy_primitives::{Address, B64, B256, Bytes, Signature, U256};
     use morph_chainspec::MORPH_MAX_TX_PAYLOAD_BYTES_PER_BLOCK;
@@ -2734,6 +2771,155 @@ mod tests {
         assert!(matches!(
             post_result,
             Err(ConsensusError::BlockGasUsed { .. })
+        ));
+    }
+
+    /// The gas a header reports is that of the block, which from Monteverde on is not the sum of
+    /// what its transactions paid for.
+    #[test]
+    fn post_execution_gas_used_is_the_executors_not_the_receipts() {
+        use alloy_consensus::Receipt;
+        use morph_primitives::MorphTransactionReceipt;
+
+        // Three transfers of which one creates an account: 63,000 execution gas and 183,600
+        // state gas.
+        let receipts: Vec<_> = [204_600, 225_600, 246_600]
+            .into_iter()
+            .map(|cumulative_gas_used| {
+                MorphReceipt::Legacy(MorphTransactionReceipt::with_l1_fee(
+                    Receipt {
+                        status: true.into(),
+                        cumulative_gas_used,
+                        logs: vec![],
+                    },
+                    U256::ZERO,
+                ))
+            })
+            .collect();
+        let receipts_root = alloy_consensus::proofs::calculate_receipt_root(
+            &receipts
+                .iter()
+                .map(TxReceipt::with_bloom_ref)
+                .collect::<Vec<_>>(),
+        );
+        let result = BlockExecutionResult {
+            receipts,
+            requests: Default::default(),
+            gas_used: 183_600,
+            blob_gas_used: 0,
+        };
+
+        let consensus = MorphConsensus::new(create_test_chainspec());
+        let validate = |gas_used| {
+            let block = Block {
+                header: create_morph_header(Header {
+                    gas_limit: 30_000_000,
+                    gas_used,
+                    receipts_root,
+                    ..Default::default()
+                }),
+                body: BlockBody::default(),
+            };
+            let block = RecoveredBlock::new_unhashed(block, vec![]);
+            consensus.validate_block_post_execution(&block, &result, None, None)
+        };
+        assert!(validate(183_600).is_ok());
+        for wrong in [63_000, 246_600] {
+            assert!(matches!(
+                validate(wrong),
+                Err(ConsensusError::BlockGasUsed { .. })
+            ));
+        }
+    }
+
+    const MONTEVERDE_TIME: u64 = 2_000;
+
+    fn monteverde_consensus() -> MorphConsensus {
+        let genesis: Genesis = serde_json::from_value(serde_json::json!({
+            "config": {
+                "chainId": 1337,
+                "bernoulliBlock": 0,
+                "curieBlock": 0,
+                "morph203Time": 0,
+                "viridianTime": 0,
+                "emeraldTime": 0,
+                "jadeForkTime": 0,
+                "celadonTime": 0,
+                "monteverdeTime": MONTEVERDE_TIME,
+                "morph": {}
+            },
+            "alloc": {}
+        }))
+        .unwrap();
+        MorphConsensus::new(Arc::new(MorphChainSpec::from(genesis)))
+    }
+
+    #[test]
+    fn monteverde_rejects_header_fields_morph_does_not_use() {
+        type Case = (fn(&mut Header), ConsensusError);
+        let cases: [Case; 7] = [
+            (
+                |header| header.withdrawals_root = Some(B256::ZERO),
+                ConsensusError::WithdrawalsRootUnexpected,
+            ),
+            (
+                |header| header.blob_gas_used = Some(0),
+                ConsensusError::BlobGasUsedUnexpected,
+            ),
+            (
+                |header| header.excess_blob_gas = Some(0),
+                ConsensusError::ExcessBlobGasUnexpected,
+            ),
+            (
+                |header| header.parent_beacon_block_root = Some(B256::ZERO),
+                ConsensusError::ParentBeaconBlockRootUnexpected,
+            ),
+            (
+                |header| header.requests_hash = Some(B256::ZERO),
+                ConsensusError::RequestsHashUnexpected,
+            ),
+            (
+                |header| header.block_access_list_hash = Some(B256::ZERO),
+                ConsensusError::BlockAccessListHashUnexpected,
+            ),
+            (
+                |header| header.slot_number = Some(0),
+                ConsensusError::SlotNumberUnexpected,
+            ),
+        ];
+
+        let consensus = monteverde_consensus();
+        let validate = |timestamp, set: fn(&mut Header)| {
+            let mut header = create_valid_morph_header(timestamp, 30_000_000, 100);
+            set(&mut header.inner);
+            consensus.validate_header(&SealedHeader::seal_slow(header))
+        };
+        assert!(validate(MONTEVERDE_TIME, |_| {}).is_ok());
+        for (set, expected) in cases {
+            let error = validate(MONTEVERDE_TIME, set).unwrap_err();
+            assert_eq!(error.to_string(), expected.to_string());
+            // The block hash commits to these fields, so the verdict can be cached.
+            assert!(!Consensus::<Block>::is_transient_error(&consensus, &error));
+
+            // Blocks from before the fork stay as valid as they were.
+            assert!(validate(MONTEVERDE_TIME - 1, set).is_ok());
+        }
+    }
+
+    /// With nothing before it, a block access list hash arrives at other nodes as a withdrawals
+    /// root. The header keeps its hash, so it has to be rejected in that form as well.
+    #[test]
+    fn monteverde_rejects_a_block_access_list_hash_in_disguise() {
+        let mut header = create_valid_morph_header(MONTEVERDE_TIME, 30_000_000, 100).inner;
+        header.block_access_list_hash = Some(B256::repeat_byte(7));
+        let decoded: Header = alloy_rlp::decode_exact(alloy_rlp::encode(&header)).unwrap();
+        assert_eq!(decoded.hash_slow(), header.hash_slow());
+        assert_eq!(decoded.block_access_list_hash, None);
+
+        let decoded = SealedHeader::seal_slow(create_morph_header(decoded));
+        assert!(matches!(
+            monteverde_consensus().validate_header(&decoded),
+            Err(ConsensusError::WithdrawalsRootUnexpected)
         ));
     }
 

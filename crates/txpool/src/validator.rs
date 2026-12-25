@@ -18,7 +18,7 @@ use crate::{
 };
 use alloy_consensus::{BlockHeader, Sealable, Transaction};
 use alloy_eips::{Encodable2718, Typed2718};
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{B256, KECCAK256_EMPTY, U256};
 use morph_chainspec::hardfork::MorphHardforks;
 use morph_primitives::MorphTxEnvelope;
 use morph_revm::{L1BlockInfo, MorphEvmEnv};
@@ -37,15 +37,6 @@ use reth_transaction_pool::{
     TransactionValidationOutcome, TransactionValidator, error::InvalidPoolTransactionError,
 };
 use std::sync::Arc;
-
-/// EIP-3860 max initcode size (`2 * MAX_CODE_SIZE = 2 * 24 576 = 49 152` bytes).
-///
-/// Reuses evm2's canonical constant, the base of the limit reth's
-/// `EthTransactionValidator` applies, so it stays pinned to the EIP-170
-/// code-size base instead of a hand-copied literal. Enforced unconditionally at
-/// the txpool layer because Morph has been post-Shanghai since genesis; see
-/// `validate_one_with_state` for why we can't rely on reth's Shanghai-gated check.
-const MAX_INITCODE_SIZE: usize = evm2::constants::MAX_INITCODE_SIZE;
 
 /// A complete set of fee-validation inputs and tip-scoped state cache for one block.
 #[derive(Debug)]
@@ -473,7 +464,8 @@ where
             }
         }
 
-        // EIP-3860: enforce max initcode size on contract-creation transactions.
+        // EIP-3860: enforce max initcode size on contract-creation transactions. The limit is
+        // the one execution applies: 48 KiB, and 128 KiB from Monteverde on (EIP-7954).
         //
         // Morph has been post-Shanghai since genesis (morph-geth's
         // `shanghaiBlock = 0` / `IsShanghai(num)`), so this check must always
@@ -492,7 +484,8 @@ where
         // transaction rejected purely on its type still surfaces that type error
         // (matching morph-geth), and before the inner validator so we skip its
         // state lookups for oversized payloads.
-        if let Err(err) = transaction.ensure_max_init_code_size(MAX_INITCODE_SIZE) {
+        let max_initcode_size = head.evm_env.version.max_initcode_size;
+        if let Err(err) = transaction.ensure_max_init_code_size(max_initcode_size) {
             return TransactionValidationOutcome::Invalid(transaction, err);
         }
 
@@ -568,23 +561,22 @@ where
             if is_morph_tx {
                 // MorphTx: validate structural rules and ERC20 token balance via
                 // the shared helper used by both admission and maintenance.
-                let sender = valid_tx.transaction().sender();
+                let input = crate::MorphTxValidationInput {
+                    consensus_tx: &consensus_tx,
+                    sender: consensus_tx.signer(),
+                    sender_exists: state_nonce > 0
+                        || !balance.is_zero()
+                        || bytecode_hash.is_some_and(|hash| hash != KECCAK256_EMPTY),
+                    eth_balance: balance,
+                    l1_data_fee,
+                    hardfork,
+                    evm_env: &head.evm_env,
+                };
                 let validation_res = match token_validator.take() {
-                    Some(validator) => self.validate_morph_tx_balance_with_validator(
-                        &consensus_tx,
-                        sender,
-                        balance,
-                        l1_data_fee,
-                        head,
-                        validator,
-                    ),
-                    None => self.validate_morph_tx_balance(
-                        &consensus_tx,
-                        sender,
-                        balance,
-                        l1_data_fee,
-                        state,
-                    ),
+                    Some(validator) => {
+                        self.validate_morph_tx_balance_with_validator(&input, validator)
+                    }
+                    None => self.validate_morph_tx_balance(&input, state),
                 };
                 if let Err(err) = validation_res {
                     return morph_tx_validation_outcome(valid_tx.into_transaction(), err);
@@ -613,10 +605,7 @@ where
     /// Validates MorphTx (0x7F) ERC20 token balance and fee_limit against `state`.
     fn validate_morph_tx_balance(
         &self,
-        consensus_tx: &reth_primitives_traits::Recovered<MorphTxEnvelope>,
-        sender: Address,
-        eth_balance: U256,
-        l1_data_fee: U256,
+        input: &crate::MorphTxValidationInput<'_>,
         state: &MorphValidationState,
     ) -> Result<crate::MorphTxValidationResult, MorphTxValidationError<String>> {
         let evm_state_provider = (&state.provider).into_evm_state_provider();
@@ -625,35 +614,15 @@ where
             StateProviderDatabase::new(&evm_state_provider),
             state.head.evm_env.clone(),
         );
-        self.validate_morph_tx_balance_with_validator(
-            consensus_tx,
-            sender,
-            eth_balance,
-            l1_data_fee,
-            &state.head,
-            &mut validator,
-        )
+        self.validate_morph_tx_balance_with_validator(input, &mut validator)
     }
 
     fn validate_morph_tx_balance_with_validator(
         &self,
-        consensus_tx: &reth_primitives_traits::Recovered<MorphTxEnvelope>,
-        sender: Address,
-        eth_balance: U256,
-        l1_data_fee: U256,
-        head: &MorphValidationHead,
+        input: &crate::MorphTxValidationInput<'_>,
         token_validator: &mut TokenFeeValidator<'_>,
     ) -> Result<crate::MorphTxValidationResult, MorphTxValidationError<String>> {
-        let input = crate::MorphTxValidationInput {
-            consensus_tx,
-            sender,
-            eth_balance,
-            l1_data_fee,
-            hardfork: head.evm_env.spec,
-            evm_env: &head.evm_env,
-        };
-
-        let result = validate_morph_tx_with(&input, |token_id, caller| {
+        let result = validate_morph_tx_with(input, |token_id, caller| {
             token_validator.resolve_token_fee_info(token_id, caller)
         })?;
         let token_balance = result
@@ -664,14 +633,14 @@ where
 
         tracing::trace!(
             target: "morph::txpool",
-            fee_token_id = ?consensus_tx.fee_token_id(),
-            fee_limit = ?consensus_tx.fee_limit(),
+            fee_token_id = ?input.consensus_tx.fee_token_id(),
+            fee_limit = ?input.consensus_tx.fee_limit(),
             uses_token_fee = result.uses_token_fee,
             required_token_amount = ?result.required_token_amount,
             token_balance = ?token_balance,
-            l1_data_fee = ?l1_data_fee,
-            eth_balance = ?eth_balance,
-            tx_value = ?consensus_tx.value(),
+            l1_data_fee = ?input.l1_data_fee,
+            eth_balance = ?input.eth_balance,
+            tx_value = ?input.consensus_tx.value(),
             "MorphTx validation passed"
         );
 
@@ -851,14 +820,17 @@ mod tests {
         BALANCE_OF_RUNTIME, FAILING_BALANCE_OF, call_mode_registry_storage, test_evm_env,
         token_balance_key,
     };
-    use alloy_consensus::{Signed, TxEip1559, TxLegacy};
-    use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{B256, Bytes, Signature, TxKind, address};
+    use alloy_consensus::{Signed, TxEip1559, TxEip2930, TxLegacy};
+    use alloy_eips::{
+        eip2718::Encodable2718,
+        eip2930::{AccessList, AccessListItem},
+    };
+    use alloy_primitives::{Address, Bytes, Signature, TxKind, address};
     use morph_chainspec::{MORPH_MAINNET, MorphChainSpec, MorphHardfork};
     use morph_evm::MorphEvmConfig;
     use morph_primitives::{MorphHeader, MorphPrimitives, TxL1Msg, TxMorph};
     use morph_revm::L2_TOKEN_REGISTRY_ADDRESS;
-    use reth_chainspec::EthChainSpec;
+    use reth_chainspec::{EthChainSpec, ForkCondition};
     use reth_primitives_traits::Recovered;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_transaction_pool::{
@@ -872,6 +844,20 @@ mod tests {
     fn new_mock_provider() -> MockEthProvider<MorphPrimitives, MorphChainSpec> {
         MockEthProvider::<MorphPrimitives, _>::new()
             .with_chain_spec((**MORPH_MAINNET).clone())
+            .with_genesis_block()
+    }
+
+    /// Mainnet with Monteverde at `fork`.
+    fn mock_provider_with_monteverde_at(
+        fork: u64,
+    ) -> MockEthProvider<MorphPrimitives, MorphChainSpec> {
+        let mut chain_spec = (**MORPH_MAINNET).clone();
+        chain_spec
+            .inner
+            .hardforks
+            .insert(MorphHardfork::Monteverde, ForkCondition::Timestamp(fork));
+        MockEthProvider::<MorphPrimitives, _>::new()
+            .with_chain_spec(chain_spec)
             .with_genesis_block()
     }
 
@@ -925,7 +911,7 @@ mod tests {
         let hash = header.hash_slow();
         let block = morph_primitives::Block::new(header, Default::default());
         client.add_block(hash, block);
-        let morph_evm_config = MorphEvmConfig::new_with_default_factory(MORPH_MAINNET.clone());
+        let morph_evm_config = MorphEvmConfig::new_with_default_factory(client.chain_spec());
         let eth_validator = EthTransactionValidatorBuilder::new(client, morph_evm_config)
             .disable_balance_check()
             .with_custom_tx_type(morph_primitives::MORPH_TX_TYPE_ID)
@@ -1200,6 +1186,154 @@ mod tests {
                 .validate_one(TransactionOrigin::Local, tx2)
                 .is_valid()
         );
+    }
+
+    /// The pool follows the rules of its head, so what it accepts changes with the first
+    /// Monteverde block.
+    #[test]
+    fn admission_rules_change_with_the_first_monteverde_block() {
+        const FORK: u64 = 2_000_000_000;
+        let client = mock_provider_with_monteverde_at(FORK);
+        client.add_account(SIGNER, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
+        let validator = validator_at_head(client.clone(), head_at(1, FORK - 1, 45_000_000), 0);
+
+        let pooled = |envelope: MorphTxEnvelope| {
+            let recovered = Recovered::new_unchecked(envelope, SIGNER);
+            let len = recovered.encode_2718_len();
+            MorphPooledTransaction::new(recovered, len)
+        };
+        let tx = |to, gas_limit, input: Bytes| {
+            let tx = TxLegacy {
+                chain_id: Some(MORPH_MAINNET.chain().id()),
+                nonce: 0,
+                gas_price: 1_000,
+                gas_limit,
+                to,
+                value: U256::ZERO,
+                input,
+            };
+            pooled(MorphTxEnvelope::Legacy(Signed::new_unhashed(
+                tx,
+                Signature::test_signature(),
+            )))
+        };
+        // Costs 9.9 million gas before it runs, and 17.2 million after the fork.
+        let access_list_tx = pooled(MorphTxEnvelope::Eip2930(Signed::new_unhashed(
+            TxEip2930 {
+                chain_id: MORPH_MAINNET.chain().id(),
+                nonce: 0,
+                gas_price: 1_000,
+                gas_limit: 40_000_000,
+                to: SIGNER.into(),
+                value: U256::ZERO,
+                access_list: AccessList(vec![AccessListItem::default(); 4_100]),
+                input: Bytes::new(),
+            },
+            Signature::test_signature(),
+        )));
+        let zeros = |len| Bytes::from(vec![0; len]);
+        let other = TxKind::Call(address!("0000000000000000000000000000000000000002"));
+        let cases = [
+            // Name, transaction, whether it is valid before and after the fork.
+            (
+                "self transfer",
+                tx(SIGNER.into(), 12_000, zeros(0)),
+                false,
+                true,
+            ),
+            ("empty call", tx(other, 15_000, zeros(0)), false, true),
+            (
+                "below the floor",
+                tx(other, 78_999, zeros(1_000)),
+                true,
+                false,
+            ),
+            ("at the floor", tx(other, 79_000, zeros(1_000)), true, true),
+            (
+                "gas limit above the execution cap",
+                tx(other, 40_000_000, zeros(0)),
+                true,
+                true,
+            ),
+            (
+                "intrinsic gas above the execution cap",
+                access_list_tx,
+                true,
+                false,
+            ),
+            (
+                "48 KiB of initcode",
+                tx(TxKind::Create, 10_000_000, zeros(48 * 1024)),
+                true,
+                true,
+            ),
+            (
+                "64 KiB of initcode",
+                tx(TxKind::Create, 10_000_000, zeros(64 * 1024)),
+                false,
+                true,
+            ),
+        ];
+        let check = |after: bool| {
+            for (name, tx, valid_before, valid_after) in &cases {
+                let outcome = validator.validate_one(TransactionOrigin::External, tx.clone());
+                let expected = if after { valid_after } else { valid_before };
+                assert_eq!(outcome.is_valid(), *expected, "{name}: {outcome:?}");
+            }
+        };
+        check(false);
+
+        let header = head_at(2, FORK, 45_000_000);
+        let block = morph_primitives::Block::new(header.clone(), Default::default());
+        client.add_block(header.hash_slow(), block.clone());
+        validator.on_new_head_block(&SealedBlock::seal_slow(block));
+        check(true);
+    }
+
+    /// The first transaction of a sender that holds only tokens creates the sender's account. One
+    /// that cannot pay for that is never included, so the pool must not take it.
+    #[test]
+    fn first_token_fee_transaction_pays_for_the_account_of_the_sender() {
+        const FORK: u64 = 2_000_000_000;
+        // 15,000 for an empty call and 183,600 for the account.
+        const REQUIRED: u64 = 198_600;
+        for (timestamp, eth, gas_limit, expected) in [
+            (FORK - 1, 0, 21_000, None),
+            (FORK, 0, REQUIRED - 1, Some(REQUIRED)),
+            (FORK, 0, REQUIRED, None),
+            // Any ETH makes an account.
+            (FORK, 1, 15_000, None),
+        ] {
+            let client = mock_provider_with_monteverde_at(FORK);
+            let tokens = U256::from(REQUIRED * 100);
+            for (address, account) in
+                call_mode_token_accounts(1, FEE_TOKEN, SIGNER, tokens, BALANCE_OF_RUNTIME)
+            {
+                client.add_account(address, account);
+            }
+            if eth > 0 {
+                client.add_account(SIGNER, ExtendedAccount::new(0, U256::from(eth)));
+            }
+            let validator = validator_at_head(client, head_at(1, timestamp, 30_000_000), 0);
+            let tx = pooled_morph_tx(0, 1, gas_limit, 100, U256::ZERO, U256::ZERO);
+
+            match (
+                validator.validate_one(TransactionOrigin::External, tx),
+                expected,
+            ) {
+                (TransactionValidationOutcome::Valid { .. }, None) => {}
+                (TransactionValidationOutcome::Invalid(_, err), Some(required)) => {
+                    assert_eq!(
+                        err.downcast_other_ref::<MorphTxError>(),
+                        Some(&MorphTxError::NewSenderGasTooLow {
+                            gas_limit,
+                            required,
+                        })
+                    );
+                }
+                (outcome, expected) => panic!("{gas_limit}, {expected:?}: {outcome:?}"),
+            }
+        }
     }
 
     #[test]

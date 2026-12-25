@@ -3,7 +3,6 @@
 use alloy_eips::eip1559::calculate_block_gas_limit;
 use core::time::Duration;
 use morph_chainspec::MINIMUM_GAS_LIMIT;
-use reth_chainspec::MIN_TRANSACTION_GAS;
 use reth_primitives_traits::FastInstant as Instant;
 
 /// Minimal data bytes size per transaction.
@@ -118,10 +117,17 @@ impl MorphBuilderConfig {
     }
 
     /// Creates a [`PayloadBuildingBreaker`] for this configuration.
-    pub(crate) fn breaker(&self, block_gas_limit: u64) -> PayloadBuildingBreaker {
+    ///
+    /// `min_tx_gas` is the least gas a transaction needs under the rules of the block.
+    pub(crate) fn breaker(&self, block_gas_limit: u64, min_tx_gas: u64) -> PayloadBuildingBreaker {
         // Use configured gas limit or fall back to block gas limit
         let effective_gas_limit = self.gas_limit.unwrap_or(block_gas_limit);
-        PayloadBuildingBreaker::new(self.time_limit, effective_gas_limit, self.max_da_block_size)
+        PayloadBuildingBreaker::new(
+            self.time_limit,
+            effective_gas_limit,
+            min_tx_gas,
+            self.max_da_block_size,
+        )
     }
 }
 
@@ -139,17 +145,25 @@ pub struct PayloadBuildingBreaker {
     time_limit: Duration,
     /// Gas limit for the payload.
     gas_limit: u64,
+    /// The least gas a transaction needs.
+    min_tx_gas: u64,
     /// Maximum DA block size.
     max_da_block_size: Option<u64>,
 }
 
 impl PayloadBuildingBreaker {
     /// Creates a new [`PayloadBuildingBreaker`].
-    fn new(time_limit: Duration, gas_limit: u64, max_da_block_size: Option<u64>) -> Self {
+    fn new(
+        time_limit: Duration,
+        gas_limit: u64,
+        min_tx_gas: u64,
+        max_da_block_size: Option<u64>,
+    ) -> Self {
         Self {
             start: Instant::now(),
             time_limit,
             gas_limit,
+            min_tx_gas,
             max_da_block_size,
         }
     }
@@ -160,6 +174,9 @@ impl PayloadBuildingBreaker {
     /// - Time limit has been exceeded
     /// - Gas limit has been reached (leaving room for at least one minimal transaction)
     /// - DA size limit has been reached (leaving room for at least one minimal transaction)
+    ///
+    /// `gas_pool_used` is the gas used in the fuller dimension when the block limits execution and
+    /// state gas separately: a transaction has to fit both.
     pub fn should_break(&self, gas_pool_used: u64, cumulative_da_size_used: u64) -> bool {
         // Check time limit
         if self.start.elapsed() >= self.time_limit {
@@ -173,7 +190,7 @@ impl PayloadBuildingBreaker {
         }
 
         // Check gas limit - stop if remaining gas can't fit even the smallest transaction
-        if gas_pool_used > self.gas_limit.saturating_sub(MIN_TRANSACTION_GAS) {
+        if gas_pool_used > self.gas_limit.saturating_sub(self.min_tx_gas) {
             tracing::trace!(
                 target: "payload_builder",
                 gas_pool_used,
@@ -208,6 +225,7 @@ impl PayloadBuildingBreaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_chainspec::MIN_TRANSACTION_GAS;
 
     #[test]
     fn test_config_default() {
@@ -236,8 +254,12 @@ mod tests {
 
     #[test]
     fn test_breaker_should_break_on_time_limit() {
-        let breaker =
-            PayloadBuildingBreaker::new(Duration::from_millis(100), 30_000_000, Some(720 * 1024));
+        let breaker = PayloadBuildingBreaker::new(
+            Duration::from_millis(100),
+            30_000_000,
+            MIN_TRANSACTION_GAS,
+            Some(720 * 1024),
+        );
 
         // Should not break immediately
         assert!(!breaker.should_break(0, 0));
@@ -255,7 +277,12 @@ mod tests {
         // Threshold = 42000 - 21000 = 21000
         // should_break returns true when gas_pool_used > threshold
         let gas_limit = 2 * MIN_TRANSACTION_GAS;
-        let breaker = PayloadBuildingBreaker::new(Duration::from_secs(10), gas_limit, None);
+        let breaker = PayloadBuildingBreaker::new(
+            Duration::from_secs(10),
+            gas_limit,
+            MIN_TRANSACTION_GAS,
+            None,
+        );
 
         // At threshold (21000), should NOT break (21000 > 21000 is false)
         assert!(!breaker.should_break(MIN_TRANSACTION_GAS, 0));
@@ -269,8 +296,12 @@ mod tests {
         // Set max_da = 2 * MIN_TRANSACTION_DATA_SIZE = 230
         // Threshold = 230 - 115 = 115
         let max_da_size = 2 * MIN_TRANSACTION_DATA_SIZE;
-        let breaker =
-            PayloadBuildingBreaker::new(Duration::from_secs(10), 30_000_000, Some(max_da_size));
+        let breaker = PayloadBuildingBreaker::new(
+            Duration::from_secs(10),
+            30_000_000,
+            MIN_TRANSACTION_GAS,
+            Some(max_da_size),
+        );
 
         // At threshold (115), should NOT break (115 > 115 is false)
         assert!(!breaker.should_break(0, MIN_TRANSACTION_DATA_SIZE));
@@ -281,7 +312,12 @@ mod tests {
 
     #[test]
     fn test_breaker_no_da_limit() {
-        let breaker = PayloadBuildingBreaker::new(Duration::from_secs(10), 30_000_000, None);
+        let breaker = PayloadBuildingBreaker::new(
+            Duration::from_secs(10),
+            30_000_000,
+            MIN_TRANSACTION_GAS,
+            None,
+        );
 
         // Should not break even with huge DA size when no limit is set
         assert!(!breaker.should_break(0, u64::MAX));
@@ -293,7 +329,7 @@ mod tests {
         // When gas_limit is None, breaker uses block_gas_limit
         let block_gas_limit = 2 * MIN_TRANSACTION_GAS;
 
-        let breaker = config.breaker(block_gas_limit);
+        let breaker = config.breaker(block_gas_limit, MIN_TRANSACTION_GAS);
 
         // Threshold = 42000 - 21000 = 21000
         // At threshold, should NOT break
@@ -309,7 +345,7 @@ mod tests {
         let config = MorphBuilderConfig::default().with_gas_limit(configured_limit);
         let block_gas_limit = 30_000_000; // Much higher
 
-        let breaker = config.breaker(block_gas_limit);
+        let breaker = config.breaker(block_gas_limit, MIN_TRANSACTION_GAS);
 
         // Should use configured_limit, not block_gas_limit
         // Threshold = 42000 - 21000 = 21000

@@ -6,7 +6,7 @@ use alloy_rpc_types_engine::PayloadAttributes;
 use morph_node::test_utils::MorphTestNode;
 use morph_payload_types::{
     AssembleL2BlockParams, AssembleL2BlockV2Params, ExecutableL2Data, MorphBuiltPayload,
-    MorphPayloadAttributes, MorphPayloadTypes,
+    MorphPayloadAttributes, MorphPayloadTypes, SafeL2Data,
 };
 use morph_primitives::{Block, MorphHeader};
 use morph_reference_index::ReferenceTransactionResult;
@@ -93,6 +93,22 @@ pub(crate) async fn import_l2_block(
         .http_client()
         .request("engine_newL2BlockV2", (data,))
         .await?)
+}
+
+/// Recast a sequencer-assembled block as the `SafeL2Data` that derivation would reconstruct
+/// from an L1 batch: the same inputs, minus every execution output.
+///
+/// `parent_hash` is pinned so the follower reconstructs the block on the intended parent
+/// rather than on whatever its current head happens to be.
+pub(crate) fn safe_data_from(block: &ExecutableL2Data) -> SafeL2Data {
+    SafeL2Data {
+        number: block.number,
+        gas_limit: block.gas_limit,
+        base_fee_per_gas: block.base_fee_per_gas,
+        timestamp: block.timestamp,
+        transactions: block.transactions.clone(),
+        parent_hash: Some(block.parent_hash),
+    }
 }
 
 /// Read a canonical block by number, failing if it is absent.

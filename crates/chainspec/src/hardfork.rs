@@ -14,7 +14,7 @@
 //! 5. Add `MorphHardfork::Vivace => Self::OSAKA` (or appropriate SpecId) in `From<MorphHardfork> for SpecId`
 //! 6. Update `From<SpecId> for MorphHardfork` to check for the new hardfork first
 //! 7. Add the new variant to the `SpecId` mapping tests and to the fork list in
-//!    `test_morph_hardforks_do_not_enable_amsterdam_state_gas`
+//!    `test_amsterdam_state_gas_starts_at_monteverde`
 //!
 //! ### In `genesis.rs`:
 //! 8. Add `vivace_time: Option<u64>` field to `MorphHardforkInfo`, named so its camelCase key
@@ -31,7 +31,7 @@
 //! ## Current State
 //!
 //! Bernoulli and Curie use block-based activation, while Morph203, Viridian,
-//! Emerald, Jade, and Celadon use timestamp-based activation.
+//! Emerald, Jade, Celadon, and Monteverde use timestamp-based activation.
 
 use alloy_hardforks::hardfork;
 use evm2::SpecId;
@@ -41,7 +41,8 @@ hardfork!(
     /// Morph-specific hardforks for network upgrades.
     ///
     /// Note: Bernoulli and Curie use block-based activation, while Morph203, Viridian,
-    /// Emerald, Jade, and Celadon use timestamp-based activation (matching go-ethereum behavior).
+    /// Emerald, Jade, Celadon, and Monteverde use timestamp-based activation. The forks through
+    /// Celadon match go-ethereum; Monteverde exists only in morph-reth.
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Default)]
     MorphHardfork {
@@ -62,6 +63,14 @@ hardfork!(
         ///
         /// Activates MorphTx version 2, which carries an EIP-7702 authorization list.
         Celadon,
+        /// Monteverde hardfork (timestamp-based).
+        ///
+        /// Aligns the EVM with Ethereum's Amsterdam: gas schedule, two-dimensional block gas,
+        /// `SELFDESTRUCT`, ETH transfer logs and contract size. Also adds the post-quantum
+        /// signature precompiles. Amsterdam's block access lists (EIP-7928) are not part of it,
+        /// so [`EthereumHardfork::Amsterdam`](alloy_hardforks::EthereumHardfork::Amsterdam) must
+        /// stay inactive.
+        Monteverde,
     }
 );
 
@@ -106,6 +115,12 @@ impl MorphHardfork {
     #[inline]
     pub fn is_celadon(self) -> bool {
         self >= Self::Celadon
+    }
+
+    /// Returns `true` if this hardfork is Monteverde or later.
+    #[inline]
+    pub fn is_monteverde(self) -> bool {
+        self >= Self::Monteverde
     }
 }
 
@@ -159,12 +174,20 @@ pub trait MorphHardforks: EthereumHardforks {
             .active_at_timestamp(timestamp)
     }
 
+    /// Convenience method to check if Monteverde hardfork is active at a given timestamp.
+    fn is_monteverde_active_at_timestamp(&self, timestamp: u64) -> bool {
+        self.morph_fork_activation(MorphHardfork::Monteverde)
+            .active_at_timestamp(timestamp)
+    }
+
     /// Retrieves the latest Morph hardfork active at a given block and timestamp.
     ///
     /// Note: This method checks both block-based (Bernoulli, Curie) and
-    /// timestamp-based (Morph203, Viridian, Emerald, Jade, Celadon) hardforks.
+    /// timestamp-based (Morph203, Viridian, Emerald, Jade, Celadon, Monteverde) hardforks.
     fn morph_hardfork_at(&self, block_number: u64, timestamp: u64) -> MorphHardfork {
-        if self.is_celadon_active_at_timestamp(timestamp) {
+        if self.is_monteverde_active_at_timestamp(timestamp) {
+            MorphHardfork::Monteverde
+        } else if self.is_celadon_active_at_timestamp(timestamp) {
             MorphHardfork::Celadon
         } else if self.is_jade_active_at_timestamp(timestamp) {
             MorphHardfork::Jade
@@ -186,10 +209,13 @@ pub trait MorphHardforks: EthereumHardforks {
 impl From<MorphHardfork> for SpecId {
     /// Maps a [`MorphHardfork`] to the closest standard [`SpecId`].
     ///
-    /// The mapping must match go-ethereum Morph's EVM instruction sets:
+    /// Through Celadon the mapping must match go-ethereum Morph's EVM instruction sets:
     /// - Bernoulli/Curie/Morph203 = CANCUN gas tables (MCOPY, TSTORE/TLOAD, transient storage)
     /// - Viridian = PRAGUE (adds EIP-7702 delegation designator)
     /// - Emerald/Jade/Celadon = OSAKA (adds EIP-7939 CLZ opcode)
+    ///
+    /// Monteverde = AMSTERDAM, which only selects the EVM rules. Reth reads the Amsterdam header
+    /// and Engine API changes from the chain spec's `EthereumHardfork::Amsterdam` instead.
     fn from(value: MorphHardfork) -> Self {
         match value {
             MorphHardfork::Bernoulli | MorphHardfork::Curie | MorphHardfork::Morph203 => {
@@ -197,6 +223,7 @@ impl From<MorphHardfork> for SpecId {
             }
             MorphHardfork::Viridian => Self::PRAGUE,
             MorphHardfork::Emerald | MorphHardfork::Jade | MorphHardfork::Celadon => Self::OSAKA,
+            MorphHardfork::Monteverde => Self::AMSTERDAM,
         }
     }
 }
@@ -208,7 +235,9 @@ impl From<SpecId> for MorphHardfork {
     /// Bernoulli/Curie/Morph203 all map to CANCUN), this returns the
     /// latest hardfork for the given spec level.
     fn from(spec: SpecId) -> Self {
-        if spec.enables(SpecId::OSAKA) {
+        if spec.enables(SpecId::AMSTERDAM) {
+            Self::Monteverde
+        } else if spec.enables(SpecId::OSAKA) {
             Self::Celadon
         } else if spec.enables(SpecId::PRAGUE) {
             Self::Viridian
@@ -237,47 +266,44 @@ mod tests {
         assert_eq!(SpecId::from(MorphHardfork::Emerald), SpecId::OSAKA);
         assert_eq!(SpecId::from(MorphHardfork::Jade), SpecId::OSAKA);
         assert_eq!(SpecId::from(MorphHardfork::Celadon), SpecId::OSAKA);
+        assert_eq!(SpecId::from(MorphHardfork::Monteverde), SpecId::AMSTERDAM);
     }
 
     #[test]
-    fn test_morph_hardforks_do_not_enable_amsterdam_state_gas() {
+    fn test_amsterdam_state_gas_starts_at_monteverde() {
         let forks = [
-            MorphHardfork::Bernoulli,
-            MorphHardfork::Curie,
-            MorphHardfork::Morph203,
-            MorphHardfork::Viridian,
-            MorphHardfork::Emerald,
-            MorphHardfork::Jade,
-            MorphHardfork::Celadon,
+            (MorphHardfork::Bernoulli, false),
+            (MorphHardfork::Curie, false),
+            (MorphHardfork::Morph203, false),
+            (MorphHardfork::Viridian, false),
+            (MorphHardfork::Emerald, false),
+            (MorphHardfork::Jade, false),
+            (MorphHardfork::Celadon, false),
+            (MorphHardfork::Monteverde, true),
         ];
 
-        for fork in forks {
+        for (fork, amsterdam) in forks {
             let spec = SpecId::from(fork);
-            assert!(
-                !spec.enables(SpecId::AMSTERDAM),
-                "MorphHardfork {fork:?} maps to SpecId {spec:?}, which would enable Amsterdam-era gas semantics"
+            assert_eq!(
+                spec.enables(SpecId::AMSTERDAM),
+                amsterdam,
+                "MorphHardfork {fork:?} maps to SpecId {spec:?}"
             );
 
-            // The Morph EVM version starts from the base version of the mapped spec, so
-            // neither Amsterdam gas model may be switched on there.
+            // The Morph EVM version starts from the base version of the mapped spec, so the
+            // Amsterdam gas models are switched there and nowhere else.
             let version = Version::base(spec);
-            assert!(
-                !version.feature(EvmFeatures::EIP8037),
-                "MorphHardfork {fork:?} must not enable EIP-8037 state gas"
+            assert_eq!(
+                version.feature(EvmFeatures::EIP8037),
+                amsterdam,
+                "MorphHardfork {fork:?}: EIP-8037 state gas"
             );
-            assert!(
-                !version.feature(EvmFeatures::EIP2780),
-                "MorphHardfork {fork:?} must not enable EIP-2780 intrinsic gas"
+            assert_eq!(
+                version.feature(EvmFeatures::EIP2780),
+                amsterdam,
+                "MorphHardfork {fork:?}: EIP-2780 intrinsic gas"
             );
         }
-
-        // Positive control: both flags really are derived from the spec, so the per-fork
-        // assertions above are not vacuously true.
-        let amsterdam = Version::base(SpecId::AMSTERDAM);
-        assert!(
-            amsterdam.feature(EvmFeatures::EIP8037) && amsterdam.feature(EvmFeatures::EIP2780),
-            "Amsterdam gas flags are no longer spec-derived; the guard above would be vacuous"
-        );
     }
 
     /// The whole EIP-7702 per-authorization refund must be the execution-gas refund, i.e.
@@ -305,6 +331,17 @@ mod tests {
         assert_eq!(MorphHardfork::from(SpecId::CANCUN), MorphHardfork::Morph203);
         assert_eq!(MorphHardfork::from(SpecId::PRAGUE), MorphHardfork::Viridian);
         assert_eq!(MorphHardfork::from(SpecId::OSAKA), MorphHardfork::Celadon);
+        assert_eq!(
+            MorphHardfork::from(SpecId::AMSTERDAM),
+            MorphHardfork::Monteverde
+        );
+    }
+
+    #[test]
+    fn test_is_monteverde() {
+        assert!(MorphHardfork::Monteverde.is_monteverde());
+        assert!(MorphHardfork::Monteverde.is_celadon());
+        assert!(!MorphHardfork::Celadon.is_monteverde());
     }
 
     #[test]
