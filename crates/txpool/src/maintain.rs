@@ -250,7 +250,9 @@ fn collect_removable_transactions<DB: Database>(
             let input = crate::MorphTxValidationInput {
                 consensus_tx,
                 sender,
-                sender_exists: !account.is_empty(),
+                // A parked value transfer can execute only once its sender holds ETH.
+                // Use the same projected balance as the value check above.
+                sender_exists: !account.is_empty() || !eth_balance.is_zero(),
                 eth_balance,
                 l1_data_fee,
                 hardfork,
@@ -702,6 +704,34 @@ mod tests {
             );
             let expected = if stays { vec![] } else { vec![*first.hash()] };
             assert_eq!(removed, expected, "{fork:?}, {eth} wei, {gas_limit} gas");
+        }
+    }
+
+    #[test]
+    fn parked_token_fee_value_transfer_stays_in_pool_when_eth_balance_drops_to_zero() {
+        let mut db = call_mode_token_state(
+            TOKEN_ID,
+            FEE_TOKEN,
+            SIGNER,
+            U256::from(20_000_000u64),
+            BALANCE_OF_RUNTIME,
+        );
+        let affordable = token_fee_tx(0, TOKEN_ID, U256::ONE, 30_000);
+        // Parking for ETH must still enforce the fee-token budget.
+        let too_expensive = token_fee_tx(1, TOKEN_ID, U256::ONE, 300_000);
+        for balance in [1u64, 0] {
+            db.insert_account_info(
+                &SIGNER,
+                AccountInfo::default().with_balance(U256::from(balance)),
+            );
+            let removed = collect_removable_transactions(
+                &mut db,
+                &L1BlockInfo::default(),
+                &test_evm_env(MorphHardfork::Monteverde),
+                30_000_000,
+                vec![&affordable, &too_expensive],
+            );
+            assert_eq!(removed, [*too_expensive.hash()], "ETH balance {balance}");
         }
     }
 
