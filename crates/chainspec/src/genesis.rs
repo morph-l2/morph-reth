@@ -41,7 +41,8 @@ impl TryFrom<&OtherFields> for MorphGenesisInfo {
 /// the Morph hardforks were activated.
 ///
 /// Note: Bernoulli and Curie use block-based activation, while Morph203, Viridian,
-/// Emerald, Jade, and Celadon use timestamp-based activation (matching go-ethereum behavior).
+/// Emerald, Jade, Celadon, and Monteverde use timestamp-based activation. The forks through
+/// Celadon match go-ethereum; Monteverde exists only in morph-reth.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MorphHardforkInfo {
@@ -66,6 +67,9 @@ pub struct MorphHardforkInfo {
     /// Celadon hardfork timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub celadon_time: Option<u64>,
+    /// Monteverde hardfork timestamp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monteverde_time: Option<u64>,
 }
 
 impl MorphHardforkInfo {
@@ -156,7 +160,8 @@ mod tests {
           "viridianTime": 4000,
           "emeraldTime": 5000,
           "jadeForkTime": 6000,
-          "celadonTime": 7000
+          "celadonTime": 7000,
+          "monteverdeTime": 8000
         }
         "#;
 
@@ -173,6 +178,7 @@ mod tests {
                 emerald_time: Some(5000),
                 jade_fork_time: Some(6000),
                 celadon_time: Some(7000),
+                monteverde_time: Some(8000),
             }
         );
     }
@@ -196,6 +202,7 @@ mod tests {
 
         assert_eq!(hardfork_info.jade_fork_time, Some(6000));
         assert_eq!(hardfork_info.celadon_time, None);
+        assert_eq!(hardfork_info.monteverde_time, None);
     }
 
     #[test]

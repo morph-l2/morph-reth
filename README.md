@@ -13,7 +13,7 @@ Morph Reth is the next-generation execution client for [Morph](https://www.morph
 
 - **L1 Message Support**: Seamless bridging of assets and messages from Ethereum L1 to Morph L2
 - **Morph Transaction**: Versioned Morph EVM+ transaction with alternative fee-token support and Jade-era reference/memo fields
-- **Morph Hardforks**: Implements Morph hardfork logic through Jade, with bundled Mainnet and Hoodi chainspecs scheduled through Jade
+- **Morph Hardforks**: Implements Morph hardfork logic through Monteverde, with bundled Mainnet and Hoodi chainspecs scheduled through Celadon
 - **Custom Engine API**: L2-specific Engine API for sequencer block building and validation
 - **L1 Fee Validation**: Transaction pool with L1 data fee affordability checks
 - **Bounded Historical Proofs**: Optional forward-only EIP-1186 proof history in an independent MDBX database
@@ -236,11 +236,13 @@ Morph Transaction (`0x7f`) is a versioned custom transaction type that extends E
 | V0 | Always | Requires `fee_token_id > 0`, uses an active fee token from the L2 Token Registry, and does not support `reference` or `memo` |
 | V1 | Jade+ | Adds optional `reference` (32 bytes) and `memo` (max 64 bytes); `fee_token_id == 0` uses the normal ETH-fee path, while `fee_token_id > 0` uses an active registry token |
 
+From Monteverde onward, the first transaction of a sender that holds nothing but tokens also pays for the account it creates for the sender: 183,600 gas on top of its other costs. With a lower gas limit it is invalid. `eth_estimateGas` accounts for this.
+
 ### Hardforks
 
-Bernoulli and Curie use block-based activation; Morph203, Viridian, Emerald, and Jade use timestamp-based activation.
+Bernoulli and Curie use block-based activation; Morph203, Viridian, Emerald, Jade, Celadon, and Monteverde use timestamp-based activation.
 
-The codebase implements hardfork logic through Jade, and the bundled Mainnet and Hoodi chainspecs include activation timestamps through Jade.
+The codebase implements hardfork logic through Monteverde, and the bundled Mainnet and Hoodi chainspecs include activation timestamps through Celadon. Monteverde is not scheduled on either network yet; custom chains activate it with `monteverdeTime` in the genesis config.
 
 | Hardfork | Activation | Description |
 |----------|------------|-------------|
@@ -250,6 +252,8 @@ The codebase implements hardfork logic through Jade, and the bundled Mainnet and
 | Viridian | Timestamp | EIP-7702 EOA delegation support |
 | Emerald | Timestamp | BLS12-381 and P256verify precompiles |
 | Jade | Timestamp | MPT state root validation, MorphTx V1 with reference and memo fields |
+| Celadon | Timestamp | MorphTx V2 with an EIP-7702 authorization list |
+| Monteverde | Timestamp | EVM rules of Ethereum's Amsterdam (gas schedule, separate state gas, `SELFDESTRUCT`, ETH transfer logs, 64 KiB contracts) without block access lists, BN256 pairing without the limit of 4 pairs, and precompiles that verify ML-DSA-65 and SLH-DSA-SHA2-128s signatures |
 
 Before Jade, Morph uses ZK-trie (Poseidon hash) state roots. morph-reth skips ZK-trie state-root validation pre-Jade and enables MPT state-root validation from Jade onward.
 

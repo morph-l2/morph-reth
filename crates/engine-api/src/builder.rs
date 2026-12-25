@@ -1113,8 +1113,7 @@ impl<Provider> RealMorphL2EngineApi<Provider> {
                 blob_gas_used: None,
                 excess_blob_gas: None,
                 requests_hash: None,
-                // Pre-Amsterdam Morph blocks do not carry a block-access-list hash,
-                // and there is no PoS slot number.
+                // No Morph fork has block access lists or PoS slot numbers.
                 block_access_list_hash: None,
                 slot_number: None,
             },

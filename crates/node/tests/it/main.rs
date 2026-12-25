@@ -15,6 +15,7 @@ mod hardfork;
 mod invalid_payload_recovery;
 mod l1_messages;
 mod mixed_block_pressure;
+mod monteverde;
 mod morph_tx;
 mod network;
 mod proof_history;

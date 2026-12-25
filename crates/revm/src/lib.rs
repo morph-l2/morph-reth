@@ -38,6 +38,7 @@ pub mod error;
 pub mod evm;
 pub mod handler;
 pub mod l1block;
+mod pq;
 pub mod precompiles;
 pub mod token_fee;
 mod tx;

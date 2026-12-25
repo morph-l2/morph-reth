@@ -24,9 +24,15 @@ alloy-primitives.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 
+ml-dsa.workspace = true
+slh-dsa.workspace = true
+
 tracing.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 eyre.workspace = true
 alloy-primitives = { workspace = true, features = ["rand"] }
+aws-lc-rs.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

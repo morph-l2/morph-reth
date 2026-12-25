@@ -15,15 +15,16 @@ use std::sync::OnceLock;
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use evm2::{
-    EvmFeatures, SpecId, TxResult,
+    EvmFeatures, SpecId, TxResult, Version,
     bytecode::Bytecode,
     env::TxEnvExt,
     ethereum::{
         access_list_counts,
-        eip7702::{AuthRefunds, apply_auth_list, eip7702_authorization_gas},
-        execute_initial_frame, finalize_gas, initial_gas_and_reservoir, intrinsic_and_floor_gas,
-        prepare_initial_frame, validate_block_gas_limit, validate_chain_id,
-        validate_create_initcode, validate_floor_gas, validate_gas_price, validate_intrinsic_gas,
+        eip7702::{AuthRefunds, RuntimeAuthCharges, apply_auth_list, eip7702_authorization_gas},
+        execute_initial_frame, finalize_gas, halted_initial_frame, initial_gas_and_reservoir,
+        intrinsic_and_floor_gas, prepare_initial_frame, validate_block_gas_limit,
+        validate_chain_id, validate_create_initcode, validate_execution_gas_limit_cap,
+        validate_floor_gas, validate_gas_price, validate_intrinsic_gas,
         validate_nonce_not_overflow, validate_priority_fee, validate_tx_gas_limit_cap,
         warm_access_list, warm_base_accounts,
     },
@@ -133,6 +134,8 @@ pub struct PreparedMorphTx {
     /// Effective gas price of the transaction.
     gas_price: U256,
     intrinsic: u64,
+    /// State gas for the account of a new sender, see [`new_sender_state_gas`].
+    initial_state_gas: u64,
     floor_gas: u64,
     /// The sender's nonce before this transaction bumped it, which names a created contract.
     sender_nonce: u64,
@@ -166,6 +169,9 @@ fn prepare(req: &mut MorphTxRequest<'_, '_>) -> HandlerResult<PreparedMorphTx> {
             caller,
             gas_price,
             intrinsic: intrinsic.min(tx.gas_limit),
+            // The message may create the account of its sender. It has to be included in any case,
+            // so a charge could not prevent that, only make the message fail.
+            initial_state_gas: 0,
             floor_gas: 0,
             sender_nonce,
             l1_data_fee: U256::ZERO,
@@ -175,8 +181,16 @@ fn prepare(req: &mut MorphTxRequest<'_, '_>) -> HandlerResult<PreparedMorphTx> {
 
     validate_env(host, tx)?;
     let (intrinsic, floor_gas) = intrinsic_gas(host, tx, caller);
-    validate_intrinsic_gas(tx.gas_limit, intrinsic, 0)?;
+    let mut initial_state_gas = 0;
+    if tx.uses_token_fee() {
+        let sender = host.state_mut().account_info_untracked(&caller)?;
+        if sender.is_none_or(|account| account.is_empty()) {
+            initial_state_gas = new_sender_state_gas(host.version());
+        }
+    }
+    validate_intrinsic_gas(tx.gas_limit, intrinsic, initial_state_gas)?;
     validate_floor_gas(tx.gas_limit, floor_gas)?;
+    validate_execution_gas_limit_cap(host.version(), tx.gas_limit, intrinsic, floor_gas)?;
 
     let charged = if tx.uses_token_fee() {
         let token_id = tx.fee_token_id.unwrap_or_default();
@@ -190,6 +204,7 @@ fn prepare(req: &mut MorphTxRequest<'_, '_>) -> HandlerResult<PreparedMorphTx> {
         caller,
         gas_price,
         intrinsic,
+        initial_state_gas,
         floor_gas,
         sender_nonce: charged.sender_nonce,
         l1_data_fee: charged.l1_data_fee,
@@ -206,6 +221,7 @@ fn execute(
         caller,
         gas_price,
         intrinsic,
+        initial_state_gas,
         floor_gas,
         sender_nonce,
         l1_data_fee,
@@ -214,28 +230,61 @@ fn execute(
     let tx: &MorphTxEnv = req.tx.inner();
     let host: &mut MorphEvm<'_> = req.host;
 
-    let execution_refund = apply_authorizations(host, tx)?;
-
-    let (execution_gas_limit, reservoir) =
-        initial_gas_and_reservoir(host.version(), tx.gas_limit, intrinsic, 0);
+    // Gas above the EIP-7825 cap can only pay for state gas. L1 messages are exempt from the cap:
+    // their gas limit was bought on L1 and they cannot be split into smaller ones.
+    let (execution_gas_limit, reservoir) = if tx.is_l1_msg() {
+        (tx.gas_limit - intrinsic, 0)
+    } else {
+        initial_gas_and_reservoir(host.version(), tx.gas_limit, intrinsic, initial_state_gas)
+    };
     let mut tx_gas =
         GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
-    let frame = prepare_initial_frame(
-        host,
-        caller,
-        sender_nonce,
-        tx.kind,
-        &tx.data,
-        tx.value,
-        &mut tx_gas,
-    )?;
+
+    let runtime_checkpoint = host.state().checkpoint();
+    let (auth_out_of_gas, execution_refund) = apply_authorizations(host, tx, caller, &mut tx_gas)?;
+    let frame = if auth_out_of_gas {
+        halted_initial_frame(
+            host,
+            caller,
+            sender_nonce,
+            tx.kind,
+            &tx.data,
+            tx.value,
+            &GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir),
+        )
+    } else {
+        prepare_initial_frame(
+            host,
+            caller,
+            sender_nonce,
+            tx.kind,
+            &tx.data,
+            tx.value,
+            &mut tx_gas,
+        )?
+    };
+    if frame.runtime_oog {
+        // EIP-2780: a transaction that cannot pay for what it did before its first frame is
+        // included and fails without any of it, delegations included. The fee and the nonce are
+        // from before the checkpoint, so they stay.
+        let features = host.version().features;
+        host.state_mut().rollback(runtime_checkpoint, features);
+    }
     let mut result =
         execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
 
     if tx.is_l1_msg() {
         // L1 messages follow go-ethereum: no gas refund, so gas used is the gas consumed.
         result.gas.set_refunded(0);
-        return settle(host, tx, caller, gas_price, floor_gas, result);
+        return settle(
+            host,
+            tx,
+            caller,
+            gas_price,
+            initial_state_gas,
+            floor_gas,
+            result,
+        );
     }
 
     let fee_refund = token_fee.map_or(0, |fee| fee.refund_counter);
@@ -243,7 +292,15 @@ fn execute(
     result
         .gas
         .record_refund(i64::try_from(execution_refund).unwrap_or(i64::MAX));
-    let mut output = settle(host, tx, caller, gas_price, floor_gas, result)?;
+    let mut output = settle(
+        host,
+        tx,
+        caller,
+        gas_price,
+        initial_state_gas,
+        floor_gas,
+        result,
+    )?;
 
     let unused_gas = tx.gas_limit.saturating_sub(output.tx_gas_used());
     match token_fee {
@@ -277,6 +334,7 @@ fn settle(
     tx: &MorphTxEnv,
     caller: Address,
     gas_price: U256,
+    initial_state_gas: u64,
     floor_gas: u64,
     result: MessageResult<MorphEvmTypes>,
 ) -> HandlerResult<TxResult<MorphEvmTypes>> {
@@ -287,7 +345,7 @@ fn settle(
             gas_price,
             gas_limit: tx.gas_limit,
             floor_gas,
-            initial_state_gas: 0,
+            initial_state_gas,
             result,
         },
     )
@@ -394,6 +452,21 @@ fn intrinsic_gas(host: &MorphEvm<'_>, tx: &MorphTxEnv, caller: Address) -> (u64,
     )
 }
 
+/// Returns the state gas that the first transaction of a sender pays for the sender's own account,
+/// if the sender pays its fee in tokens and holds nothing else (EIP-8037).
+///
+/// Ethereum has no such charge: a sender holds the ETH for its fee, so its account exists. Here the
+/// nonce of that first transaction creates the account, which has to be paid for like any other.
+/// That happens as soon as the transaction is included, whether it succeeds or not, so one that
+/// cannot pay is invalid rather than failed.
+pub fn new_sender_state_gas(version: &Version) -> u64 {
+    if version.feature(EvmFeatures::EIP8037) {
+        version.gas_params.new_account_state_gas()
+    } else {
+        0
+    }
+}
+
 /// Rejects a sender that cannot send `tx`: a contract (EIP-3607) or the wrong nonce.
 fn validate_sender(host: &mut MorphEvm<'_>, caller: Address, tx_nonce: u64) -> HandlerResult<()> {
     let eip3607 = host.feature(EvmFeatures::EIP3607);
@@ -438,18 +511,39 @@ fn warm_transaction_accounts(
     Ok(())
 }
 
-/// Applies the transaction's EIP-7702 authorization list and returns the gas to refund.
+/// Applies the transaction's EIP-7702 authorization list. Returns whether `tx_gas` ran out, and
+/// the gas to refund.
 ///
-/// A `0x04` transaction and a MorphTx V2 go through the same routine, with the same refund
+/// A `0x04` transaction and a MorphTx V2 go through the same routine, with the same gas
 /// accounting. The list is empty for every other transaction.
-fn apply_authorizations(host: &mut MorphEvm<'_>, tx: &MorphTxEnv) -> HandlerResult<u64> {
+///
+/// Until EIP-2780 the intrinsic gas covers the worst case of every authorization, and part of it
+/// is refunded. With it, each authorization pays for what it changes just before it is applied.
+/// The list stops at the first one `tx_gas` cannot pay for, and the caller has to roll back those
+/// already applied.
+fn apply_authorizations(
+    host: &mut MorphEvm<'_>,
+    tx: &MorphTxEnv,
+    caller: Address,
+    tx_gas: &mut GasTracker,
+) -> HandlerResult<(bool, u64)> {
     if tx.authorization_list.is_empty() {
-        return Ok(0);
+        return Ok((false, 0));
     }
     let chain_id = host.version().chain_id;
+    if host.feature(EvmFeatures::EIP2780) {
+        // The write to the account that receives the value is already paid for, as is that to the
+        // caller. Only a simulation can combine authorizations with a creation, which has no such
+        // account.
+        let recipient = tx.kind.to().copied().unwrap_or(caller);
+        let mut charges =
+            RuntimeAuthCharges::new(host.version(), tx_gas, caller, recipient, tx.value);
+        let out_of_gas = apply_auth_list(host, chain_id, &tx.authorization_list, &mut charges)?;
+        return Ok((out_of_gas, 0));
+    }
     let mut refunds = AuthRefunds::new(host.version());
     apply_auth_list(host, chain_id, &tx.authorization_list, &mut refunds)?;
-    Ok(refunds.execution_refund)
+    Ok((false, refunds.execution_refund))
 }
 
 /// The fee a transaction was charged during [`prepare`].
@@ -553,6 +647,9 @@ fn deduct_eth_fee(
 /// Validates the caller and deducts token-based gas fees.
 ///
 /// This handles gas payment using ERC20 tokens instead of ETH.
+///
+/// The token's `Transfer` log is the first of the receipt. That of the ETH the transaction carries
+/// (EIP-7708) follows it, because the transaction starts after it has paid.
 fn deduct_token_fee(
     host: &mut MorphEvm<'_>,
     tx: &MorphTxEnv,
@@ -1712,6 +1809,16 @@ mod tests {
         assert!(validate_env_of(MorphHardfork::Celadon, &tx).is_ok());
     }
 
+    /// Applies the authorizations of `tx` under the refund rules of the forks before Monteverde.
+    fn authorization_refund(evm: &mut MorphEvm<'_>, tx: &MorphTxEnv) -> u64 {
+        // Without gas, so that charging any would fail.
+        let mut tx_gas = GasTracker::new(0);
+        let (out_of_gas, refund) =
+            apply_authorizations(evm, tx, Address::ZERO, &mut tx_gas).unwrap();
+        assert!(!out_of_gas);
+        refund
+    }
+
     fn account_nonce_and_code(evm: &mut MorphEvm<'_>, address: Address) -> (u64, Bytecode) {
         let mut account = evm.state_mut().account(&address).unwrap();
         (account.nonce(), account.load_code().unwrap())
@@ -1729,7 +1836,7 @@ mod tests {
         let mut evm = evm_on(db, MorphHardfork::Celadon, MorphBlockEnv::default());
         let tx = v2_env_with(vec![recovered_authorization(authority, delegate, 1, 0)]);
 
-        let refund = apply_authorizations(&mut evm, &tx).unwrap();
+        let refund = authorization_refund(&mut evm, &tx);
         assert_eq!(
             refund,
             evm.version().gas_params.get(GasId::TxEip7702AuthRefund),
@@ -1756,7 +1863,7 @@ mod tests {
             recovered_authorization(authority, delegate, 1, 5),
         ]);
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 0);
+        assert_eq!(authorization_refund(&mut evm, &tx), 0);
 
         let (nonce, code) = account_nonce_and_code(&mut evm, authority);
         assert_eq!(nonce, 0);
@@ -1772,7 +1879,7 @@ mod tests {
             vec![],
         );
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 0);
+        assert_eq!(authorization_refund(&mut evm, &tx), 0);
     }
 
     fn evm_with_authority(authority: Address, info: AccountInfo) -> MorphEvm<'static> {
@@ -1791,7 +1898,7 @@ mod tests {
         let mut evm = evm_with_spec(MorphHardfork::Celadon);
         let tx = v2_env_with(vec![recovered_authorization(authority, delegate, 1, 0)]);
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 0);
+        assert_eq!(authorization_refund(&mut evm, &tx), 0);
 
         let (nonce, code) = account_nonce_and_code(&mut evm, authority);
         assert_eq!(nonce, 1);
@@ -1816,7 +1923,7 @@ mod tests {
         );
         let tx = v2_env_with(vec![recovered_authorization(authority, delegate, 1, 3)]);
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 0);
+        assert_eq!(authorization_refund(&mut evm, &tx), 0);
 
         let (nonce, code) = account_nonce_and_code(&mut evm, authority);
         assert_eq!(nonce, 3, "contract authority is left untouched");
@@ -1839,7 +1946,7 @@ mod tests {
         );
         let tx = v2_env_with(vec![recovered_authorization(authority, second, 1, 5)]);
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 12_500);
+        assert_eq!(authorization_refund(&mut evm, &tx), 12_500);
 
         let (nonce, code) = account_nonce_and_code(&mut evm, authority);
         assert_eq!(nonce, 6);
@@ -1865,7 +1972,7 @@ mod tests {
             5,
         )]);
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 12_500);
+        assert_eq!(authorization_refund(&mut evm, &tx), 12_500);
 
         let (nonce, code) = account_nonce_and_code(&mut evm, authority);
         assert_eq!(nonce, 6);
@@ -1892,7 +1999,7 @@ mod tests {
             ),
         )]);
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 0);
+        assert_eq!(authorization_refund(&mut evm, &tx), 0);
         assert!(
             no_state_loaded(&evm),
             "no account may have been loaded for delegation"
@@ -1908,7 +2015,7 @@ mod tests {
         let mut evm = evm_with_spec(MorphHardfork::Celadon);
         let tx = v2_env_with(vec![recovered_authorization(authority, delegate, 0, 0)]);
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 0);
+        assert_eq!(authorization_refund(&mut evm, &tx), 0);
 
         let (nonce, code) = account_nonce_and_code(&mut evm, authority);
         assert_eq!(nonce, 1);
@@ -1929,7 +2036,7 @@ mod tests {
             u64::MAX,
         )]);
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 0);
+        assert_eq!(authorization_refund(&mut evm, &tx), 0);
 
         let (nonce, code) = account_nonce_and_code(&mut evm, authority);
         assert_eq!(nonce, 0);
@@ -1953,7 +2060,7 @@ mod tests {
             recovered_authorization(authority, second, 1, 1),
         ]);
 
-        assert_eq!(apply_authorizations(&mut evm, &tx).unwrap(), 25_000);
+        assert_eq!(authorization_refund(&mut evm, &tx), 25_000);
 
         let (nonce, code) = account_nonce_and_code(&mut evm, authority);
         assert_eq!(nonce, 2);
@@ -2958,10 +3065,11 @@ mod tests {
     }
 
     /// Runs a token-fee transaction whose token logs `0xaa` and whose target logs `0xbb`.
-    fn run_logging_token_fee_tx(reverts: bool) -> Vec<Log> {
+    fn run_logging_token_fee_tx(spec: MorphHardfork, value: u64, reverts: bool) -> Vec<Log> {
         const IMPLEMENTATION: Address = address!("3000000000000000000000000000000000000004");
         let fee = U256::from(FEE_REFUND_TOKEN_FEE);
         let mut db = fee_refund_db(fee);
+        fund(&mut db, FEE_REFUND_CALLER, value);
         insert_contract(&mut db, IMPLEMENTATION, fee_refund_slotless_erc20_code());
         insert_contract(
             &mut db,
@@ -2974,8 +3082,13 @@ mod tests {
             logging_target_code(0xbb, reverts),
         );
 
-        let result = transact(&mut fee_refund_evm(db), fee_refund_tx(), FEE_REFUND_CALLER)
-            .expect("token-fee MorphTx must execute");
+        let tx = MorphTxEnv {
+            value: U256::from(value),
+            ..fee_refund_tx()
+        };
+        let mut evm = evm_on(db, spec, fee_refund_block());
+        let result =
+            transact(&mut evm, tx, FEE_REFUND_CALLER).expect("token-fee MorphTx must execute");
         assert_eq!(result.status, !reverts);
         result.logs
     }
@@ -2983,18 +3096,293 @@ mod tests {
     /// Logs read in the order things happened: deduction, main frame, refund.
     #[test]
     fn fee_logs_surround_the_main_frame_logs() {
-        let logs = run_logging_token_fee_tx(false);
+        let logs = run_logging_token_fee_tx(MorphHardfork::default(), 0, false);
         assert_eq!(
             logs.iter().map(logged_topic).collect::<Vec<_>>(),
             vec![0xaa, 0xbb, 0xaa]
         );
     }
 
+    /// The log of the ETH the transaction carries comes before the logs of its main frame, but
+    /// after that of the fee: the token transfer that pays it happens first.
+    #[test]
+    fn monteverde_eth_transfer_log_follows_the_fee_deduction_log() {
+        const LAST_BYTE_OF_TRANSFER_TOPIC: u8 = 0xef;
+        for (spec, expected) in [
+            (MorphHardfork::Celadon, vec![0xaa, 0xbb, 0xaa]),
+            (
+                MorphHardfork::Monteverde,
+                vec![0xaa, LAST_BYTE_OF_TRANSFER_TOPIC, 0xbb, 0xaa],
+            ),
+        ] {
+            let logs = run_logging_token_fee_tx(spec, 1, false);
+            assert_eq!(
+                logs.iter().map(logged_topic).collect::<Vec<_>>(),
+                expected,
+                "{spec:?}"
+            );
+        }
+        // A main frame that reverts takes the ETH transfer and its log with it.
+        let logs = run_logging_token_fee_tx(MorphHardfork::Monteverde, 1, true);
+        assert_eq!(
+            logs.iter().map(logged_topic).collect::<Vec<_>>(),
+            vec![0xaa, 0xaa]
+        );
+    }
+
+    /// The fee frames are the protocol's work: they add neither execution nor state gas to the
+    /// transaction, not even when the first fee ever creates the recipient's balance slot.
+    #[test]
+    fn monteverde_does_not_meter_fee_frames() {
+        type SlotOf = fn(Address) -> U256;
+        let call_mode: (fn(U256) -> InMemoryDB, SlotOf) = (fee_refund_db, fee_refund_balance_slot);
+        let slot_mode: (fn(U256) -> InMemoryDB, SlotOf) = (slot_mode_token_db, |account| {
+            compute_mapping_slot_for_address(U256::ZERO, account)
+        });
+        for (db, slot_of) in [call_mode, slot_mode] {
+            // The second gas limit is above the execution gas cap.
+            for gas_limit in [FEE_REFUND_GAS_LIMIT, 20_000_000] {
+                let balance = U256::from(u128::from(gas_limit) * FEE_REFUND_GAS_PRICE + 1);
+                let mut db = db(balance);
+                fund(&mut db, FEE_REFUND_CALLER, 1);
+                let mut evm = evm_on(db, MorphHardfork::Monteverde, fee_refund_block());
+                let tx = MorphTxEnv {
+                    gas_limit,
+                    ..fee_refund_tx()
+                };
+                let result = transact(&mut evm, tx, FEE_REFUND_CALLER).unwrap();
+                assert!(result.status);
+                assert_eq!(result.tx_gas_used(), 15_000);
+                assert_eq!(result.execution_gas_spent(), 15_000);
+                assert_eq!(result.state_gas_spent(), 0);
+
+                let fee = U256::from(15_000 * FEE_REFUND_GAS_PRICE);
+                let mut token_balance =
+                    |account| storage_of(&mut evm, FEE_REFUND_TOKEN, slot_of(account));
+                assert_eq!(token_balance(FEE_REFUND_CALLER), balance - fee);
+                assert_eq!(token_balance(FEE_REFUND_BENEFICIARY), fee);
+            }
+        }
+    }
+
+    /// The calldata floor raises what the user pays in tokens as it does for ETH.
+    #[test]
+    fn monteverde_calldata_floor_applies_to_token_fees() {
+        for (spec, gas) in [
+            (MorphHardfork::Celadon, 25_000),
+            (MorphHardfork::Monteverde, 79_000),
+        ] {
+            let balance = U256::from(FEE_REFUND_TOKEN_FEE + 1);
+            let mut db = fee_refund_db(balance);
+            fund(&mut db, FEE_REFUND_CALLER, 1);
+            let mut evm = evm_on(db, spec, fee_refund_block());
+            let tx = MorphTxEnv {
+                data: vec![0; 1_000].into(),
+                ..fee_refund_tx()
+            };
+            let result = transact(&mut evm, tx, FEE_REFUND_CALLER).unwrap();
+            assert_eq!(result.tx_gas_used(), gas, "{spec:?}");
+            let slot = fee_refund_balance_slot(FEE_REFUND_CALLER);
+            let paid = balance - storage_of(&mut evm, FEE_REFUND_TOKEN, slot);
+            assert_eq!(paid, U256::from(u128::from(gas) * FEE_REFUND_GAS_PRICE));
+        }
+    }
+
+    /// A deduction that empties the payer's balance slot still earns the user the storage refund,
+    /// at the new price. The block counts the gas before it.
+    #[test]
+    fn monteverde_deduction_refund_does_not_lower_block_gas() {
+        let mut db = fee_refund_db(U256::from(FEE_REFUND_TOKEN_FEE));
+        fund(&mut db, FEE_REFUND_CALLER, 1);
+        // Uses 10,000 gas: the calldata floor would absorb the refund of a transaction that
+        // executes nothing.
+        insert_contract(&mut db, FEE_REFUND_TARGET, vec![0x5b; 10_000].into());
+        let mut evm = evm_on(db, MorphHardfork::Monteverde, fee_refund_block());
+        let result = transact(&mut evm, fee_refund_tx(), FEE_REFUND_CALLER).unwrap();
+        assert_eq!((result.tx_gas_used(), result.refunded), (20_000, 5_000));
+        assert_eq!(result.execution_gas_spent(), 25_000);
+    }
+
+    const NEW_ACCOUNT_STATE_GAS: u64 = 183_600;
+
+    /// Runs `tx` for a sender that holds tokens and nothing else, so that it has no account yet.
+    /// Returns the result, or the gas that would have been required, and the EVM.
+    fn transact_without_account(
+        spec: MorphHardfork,
+        db: fn(U256) -> InMemoryDB,
+        code: &[u8],
+        tx: MorphTxEnv,
+    ) -> (Result<TxResult<MorphEvmTypes>, u64>, MorphEvm<'static>) {
+        let mut db = db(U256::from(u64::MAX));
+        insert_contract(&mut db, FEE_REFUND_TARGET, Bytes::copy_from_slice(code));
+        let mut evm = evm_on(db, spec, fee_refund_block());
+        let result = match transact(&mut evm, tx, FEE_REFUND_CALLER) {
+            Ok(result) => Ok(result),
+            Err(HandlerError::IntrinsicGasTooLow { required, .. }) => Err(required),
+            Err(error) => panic!("{error:?}"),
+        };
+        (result, evm)
+    }
+
+    /// The first transaction of a sender that holds only tokens creates the sender's account,
+    /// which costs what any new account costs. The second one finds it.
+    #[test]
+    fn monteverde_first_token_fee_transaction_pays_for_the_account_of_the_sender() {
+        for (db, slot) in [
+            (
+                fee_refund_db as fn(U256) -> InMemoryDB,
+                fee_refund_balance_slot(FEE_REFUND_CALLER),
+            ),
+            (
+                slot_mode_token_db,
+                compute_mapping_slot_for_address(U256::ZERO, FEE_REFUND_CALLER),
+            ),
+        ] {
+            let tx = |nonce, gas_limit| MorphTxEnv {
+                nonce,
+                gas_limit,
+                ..fee_refund_tx()
+            };
+            let (before, _) =
+                transact_without_account(MorphHardfork::Celadon, db, &[], tx(0, 21_000));
+            assert_eq!(before.unwrap().tx_gas_used(), 21_000);
+
+            // Not a failed transaction: that would create the account without paying for it.
+            let required = 15_000 + NEW_ACCOUNT_STATE_GAS;
+            let spec = MorphHardfork::Monteverde;
+            let (short, mut evm) = transact_without_account(spec, db, &[], tx(0, required - 1));
+            assert_eq!(short.unwrap_err(), required);
+            let tokens = |evm: &mut MorphEvm<'_>| storage_of(evm, FEE_REFUND_TOKEN, slot);
+            assert_eq!(tokens(&mut evm), U256::from(u64::MAX));
+            assert_eq!(account_nonce_and_code(&mut evm, FEE_REFUND_CALLER).0, 0);
+
+            let (first, mut evm) = transact_without_account(spec, db, &[], tx(0, required));
+            let first = first.unwrap();
+            assert!(first.status);
+            assert_eq!(first.execution_gas_spent(), 15_000);
+            assert_eq!(first.state_gas_spent(), NEW_ACCOUNT_STATE_GAS);
+            assert_eq!(first.tx_gas_used(), required);
+            let fee = U256::from(u128::from(required) * FEE_REFUND_GAS_PRICE);
+            assert_eq!(tokens(&mut evm), U256::from(u64::MAX) - fee);
+
+            let second = transact(&mut evm, tx(1, 15_000), FEE_REFUND_CALLER).unwrap();
+            assert!(second.status);
+            assert_eq!(second.tx_gas_used(), 15_000);
+            assert_eq!(second.state_gas_spent(), 0);
+        }
+    }
+
+    /// The account stays when the transaction fails, and so does what it cost.
+    #[test]
+    fn monteverde_failed_transactions_pay_for_the_account_of_the_sender() {
+        let run = |code: &[u8], gas_limit| {
+            let tx = MorphTxEnv {
+                gas_limit,
+                ..fee_refund_tx()
+            };
+            let spec = MorphHardfork::Monteverde;
+            let (result, mut evm) = transact_without_account(spec, fee_refund_db, code, tx);
+            assert_eq!(account_nonce_and_code(&mut evm, FEE_REFUND_CALLER).0, 1);
+            let result = result.unwrap();
+            assert!(!result.status);
+            result
+        };
+        // PUSH0; PUSH0; REVERT
+        let reverted = run(&[0x5f, 0x5f, 0xfd], 1_000_000);
+        assert_eq!(reverted.execution_gas_spent(), 15_004);
+        assert_eq!(reverted.state_gas_spent(), NEW_ACCOUNT_STATE_GAS);
+        assert_eq!(reverted.tx_gas_used(), 15_004 + NEW_ACCOUNT_STATE_GAS);
+
+        // An invalid opcode uses all the gas that is left. Below the execution cap that is what
+        // the account did not take; above the cap the reservoir pays for the account.
+        const CAP: u64 = 16_777_216;
+        for (gas_limit, execution_gas, gas_used) in [
+            (1_000_000, 1_000_000 - NEW_ACCOUNT_STATE_GAS, 1_000_000),
+            (CAP, CAP - NEW_ACCOUNT_STATE_GAS, CAP),
+            (
+                CAP + NEW_ACCOUNT_STATE_GAS + 5,
+                CAP,
+                CAP + NEW_ACCOUNT_STATE_GAS,
+            ),
+        ] {
+            let halted = run(&[0xfe], gas_limit);
+            assert_eq!(halted.execution_gas_spent(), execution_gas);
+            assert_eq!(halted.state_gas_spent(), NEW_ACCOUNT_STATE_GAS);
+            assert_eq!(halted.tx_gas_used(), gas_used);
+        }
+    }
+
+    /// A sender that also delegates its account pays for the account once.
+    #[test]
+    fn monteverde_account_of_a_delegating_sender_is_charged_once() {
+        const DELEGATION_STATE_GAS: u64 = 35_190;
+        const REQUIRED: u64 = 15_000 + 7_816 + NEW_ACCOUNT_STATE_GAS;
+        let delegate = Address::with_last_byte(0x42);
+        let run = |gas_limit| {
+            let tx = MorphTxEnv {
+                version: Some(MORPH_TX_VERSION_2),
+                authorization_list: vec![recovered_authorization(
+                    FEE_REFUND_CALLER,
+                    delegate,
+                    1,
+                    1,
+                )],
+                gas_limit,
+                ..fee_refund_tx()
+            };
+            let spec = MorphHardfork::Monteverde;
+            let (result, mut evm) = transact_without_account(spec, fee_refund_db, &[], tx);
+            let (_, code) = account_nonce_and_code(&mut evm, FEE_REFUND_CALLER);
+            (result, code.eip7702_address())
+        };
+        assert_eq!(run(REQUIRED - 1).0.unwrap_err(), REQUIRED);
+
+        // The delegation is undone when it cannot be paid, unlike the account.
+        let (short, delegated_to) = run(REQUIRED + DELEGATION_STATE_GAS - 1);
+        let short = short.unwrap();
+        assert!(!short.status);
+        assert_eq!(delegated_to, None);
+        assert_eq!(short.state_gas_spent(), NEW_ACCOUNT_STATE_GAS);
+        assert_eq!(short.tx_gas_used(), REQUIRED + DELEGATION_STATE_GAS - 1);
+
+        let (enough, delegated_to) = run(REQUIRED + DELEGATION_STATE_GAS);
+        let enough = enough.unwrap();
+        assert!(enough.status);
+        assert_eq!(delegated_to, Some(delegate));
+        assert_eq!(enough.execution_gas_spent(), 15_000 + 7_816);
+        let state_gas = NEW_ACCOUNT_STATE_GAS + DELEGATION_STATE_GAS;
+        assert_eq!(enough.state_gas_spent(), state_gas);
+    }
+
+    /// Simulations report the charge where a transaction would pay it. They can also run a
+    /// transaction that pays in ETH for a sender that has none; there is no charge to report then.
+    #[test]
+    fn monteverde_simulations_charge_for_the_account_of_the_sender() {
+        for (fee_token_id, gas) in [
+            (Some(FEE_REFUND_TOKEN_ID), 15_000 + NEW_ACCOUNT_STATE_GAS),
+            (Some(0), 15_000),
+            (None, 15_000),
+        ] {
+            let mut env = test_env(MorphHardfork::Monteverde, fee_refund_block());
+            env.version
+                .features
+                .remove(EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK);
+            let mut evm = morph_evm(fee_refund_db(U256::from(1)), env);
+            let tx = MorphTxEnv {
+                gas_limit: 1_000_000,
+                fee_token_id,
+                ..fee_refund_tx()
+            };
+            let result = transact(&mut evm, tx, FEE_REFUND_CALLER).unwrap();
+            assert_eq!(result.tx_gas_used(), gas, "{fee_token_id:?}");
+        }
+    }
+
     /// go-ethereum's fee logs live outside the state snapshot, so a reverted main frame keeps
     /// them while dropping its own.
     #[test]
     fn fee_logs_survive_a_reverted_main_frame() {
-        let logs = run_logging_token_fee_tx(true);
+        let logs = run_logging_token_fee_tx(MorphHardfork::default(), 0, true);
         assert_eq!(
             logs.iter().map(logged_topic).collect::<Vec<_>>(),
             vec![0xaa, 0xaa]

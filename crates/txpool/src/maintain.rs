@@ -15,7 +15,7 @@
 //! 1. Listening to canonical state changes (new blocks)
 //! 2. Re-validating every pooled transaction, including those parked behind a nonce gap,
 //!    against the sender's current account balances
-//! 3. Removing every transaction with a block-gas-limit, L1 fee, or token-fee violation
+//! 3. Removing every transaction with an initcode size, gas limit, L1 fee, or token fee violation
 //!    that reth cannot handle, letting the pool park surviving descendants
 //!
 //! # Relationship with reth's own maintenance task
@@ -53,11 +53,11 @@ use futures::{FutureExt, StreamExt};
 use morph_chainspec::hardfork::MorphHardforks;
 use morph_revm::{L1BlockInfo, MorphEvmEnv};
 use reth_chainspec::ChainSpecProvider;
-use reth_evm::{ConfigureEvm, Database, EvmEnvFor, database::StateProviderDatabase};
+use reth_evm::{ConfigureEvm, Database, EvmEnv as _, EvmEnvFor, database::StateProviderDatabase};
 use reth_primitives_traits::{AlloyBlockHeader, HeaderTy, NodePrimitives, SealedHeader};
 use reth_provider::CanonStateSubscriptions;
 use reth_storage_api::{BlockReaderIdExt, StateProvider as _, StateProviderFactory};
-use reth_transaction_pool::{PoolTransaction, TransactionPool};
+use reth_transaction_pool::{PoolTransaction, TransactionPool, validate::ensure_intrinsic_gas};
 use std::collections::{HashMap, HashSet};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -68,7 +68,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// separate state per block, which the mock provider cannot do.
 trait FeeStateSource<N: NodePrimitives> {
     /// Opens the state, L1 fee parameters and EVM environment of `header`.
-    fn state_for(&self, header: &HeaderTy<N>) -> Result<MorphValidationState, BoxError>;
+    fn state_for(
+        &self,
+        header: &HeaderTy<N>,
+    ) -> Result<MorphValidationState<HeaderTy<N>>, BoxError>;
 
     /// Returns the current canonical head.
     fn canonical_head(&self) -> Result<Option<SealedHeader<HeaderTy<N>>>, BoxError>;
@@ -89,7 +92,7 @@ where
     fn state_for(
         &self,
         header: &HeaderTy<Evm::Primitives>,
-    ) -> Result<MorphValidationState, BoxError> {
+    ) -> Result<MorphValidationState<HeaderTy<Evm::Primitives>>, BoxError> {
         crate::validator::validation_state_for_header(&self.client, &self.evm_config, header)
     }
 
@@ -146,6 +149,9 @@ fn collect_removable_transactions<DB: Database>(
         }
     }
 
+    let max_initcode_size = evm_env.transaction_validation_limits().max_initcode_size;
+    let gas_rules = evm_env.transaction_validation_gas_rules();
+
     // Cache registry entries, storage reads, and call-mode `balanceOf` results across all
     // transactions in this round only; a later block builds a fresh cache.
     let cache = StateCache::default();
@@ -181,6 +187,29 @@ fn collect_removable_transactions<DB: Database>(
             // Reth only sets its block-gas-limit flag at insertion, so a later
             // limit reduction needs the same explicit removal for both tx types.
             if exceeds_block_gas_limit(consensus_tx.gas_limit(), block_gas_limit) {
+                to_remove.push(*tx.hash());
+                continue;
+            }
+
+            // Reorgs can move the tip back to the 48 KiB limit. Reth validates
+            // initcode at admission but does not recheck transactions still in the pool.
+            if tx.ensure_max_init_code_size(max_initcode_size).is_err() {
+                to_remove.push(*tx.hash());
+                continue;
+            }
+
+            // A hardfork can raise what a transaction costs before it runs: Monteverde does so for
+            // calldata, access lists and authorizations. Transactions admitted before it whose gas
+            // limit is now too low can never be included, and building every block would try them
+            // again. This is the check of admission, so within a fork it removes nothing.
+            if let Err(err) = ensure_intrinsic_gas(tx, &gas_rules) {
+                tracing::debug!(
+                    target: "morph::txpool::maintain",
+                    tx_hash = ?tx.hash(),
+                    ?sender,
+                    %err,
+                    "Removing transaction: gas limit is invalid under the current rules"
+                );
                 to_remove.push(*tx.hash());
                 continue;
             }
@@ -224,6 +253,9 @@ fn collect_removable_transactions<DB: Database>(
             let input = crate::MorphTxValidationInput {
                 consensus_tx,
                 sender,
+                // A parked value transfer can execute only once its sender holds ETH.
+                // Use the same projected balance as the value check above.
+                sender_exists: !account.is_empty() || !eth_balance.is_zero(),
                 eth_balance,
                 l1_data_fee,
                 hardfork,
@@ -343,7 +375,7 @@ where
 /// - Re-validates MorphTx (0x7F) transactions in the pool
 /// - Removes transactions that no longer have sufficient token balance
 /// - Re-validates L1 fee affordability for every sender, including ordinary-only senders
-/// - Removes every transaction whose block gas limit, L1 fee, or token-fee validation fails,
+/// - Removes every transaction whose initcode size, gas limit, L1 fee, or token fee validation fails,
 ///   letting the pool park surviving descendants
 /// - Judges each transaction on its own across each sender's full nonce sequence at or above
 ///   the on-chain nonce, including transactions parked behind a nonce gap or ETH shortfall
@@ -587,6 +619,158 @@ mod tests {
     fn gas_limit_check_rejects_transactions_above_block_limit() {
         assert!(exceeds_block_gas_limit(30_000_001, 30_000_000));
         assert!(!exceeds_block_gas_limit(30_000_000, 30_000_000));
+    }
+
+    /// Transactions admitted before Monteverde can have a gas limit below what it charges before
+    /// they run. They could never be included again, so the pool has to let go of them.
+    #[test]
+    fn monteverde_removes_transactions_with_too_little_gas() {
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            &SIGNER,
+            AccountInfo {
+                nonce: 1,
+                balance: U256::from(100_000_000u64),
+                ..Default::default()
+            },
+        );
+        let with_input = |nonce, gas_limit, gas_price| {
+            let tx = TxLegacy {
+                chain_id: Some(2818),
+                nonce,
+                gas_limit,
+                gas_price,
+                to: TxKind::Call(address!("0000000000000000000000000000000000000002")),
+                value: U256::ZERO,
+                input: Bytes::from(vec![0; 1_000]),
+            };
+            let envelope =
+                MorphTxEnvelope::Legacy(Signed::new_unhashed(tx, Signature::test_signature()));
+            let recovered = Recovered::new_unchecked(envelope, SIGNER);
+            let len = recovered.encode_2718_len();
+            MorphPooledTransaction::new(recovered, len)
+        };
+        // 1,000 zero bytes: 25,000 gas before, a floor of 79,000 after.
+        let mined = with_input(0, 25_000, 100);
+        let too_low = with_input(1, 78_999, 100);
+        let plain_transfer = legacy_tx(2, 21_000, 100, U256::from(1));
+        // Parked because the sender cannot afford it, and invalid nevertheless.
+        let parked_too_low = with_input(3, 78_999, 100_000);
+        let enough = with_input(4, 79_000, 100);
+        let pool = vec![&mined, &too_low, &plain_transfer, &parked_too_low, &enough];
+
+        for (fork, expected) in [
+            (MorphHardfork::Celadon, vec![]),
+            (
+                MorphHardfork::Monteverde,
+                vec![*too_low.hash(), *parked_too_low.hash()],
+            ),
+        ] {
+            let block = morph_revm::MorphBlockEnv::default();
+            let env = morph_revm::morph_evm_env(fork, 2818, 30_000_000, block);
+            let removed = collect_removable_transactions(
+                &mut db,
+                &L1BlockInfo::default(),
+                &env,
+                30_000_000,
+                pool.clone(),
+            );
+            assert_eq!(removed, expected, "{fork:?}");
+        }
+    }
+
+    /// The first transaction of a sender that holds only tokens pays for the sender's account from
+    /// Monteverde on. Those behind it find the account, whatever becomes of the first.
+    #[test]
+    fn monteverde_removes_first_transactions_that_cannot_pay_for_the_sender() {
+        let tokens = U256::from(20_000_000u64);
+        let queued = token_fee_tx(1, TOKEN_ID, U256::ZERO, 21_000);
+        for (fork, eth, gas_limit, stays) in [
+            (MorphHardfork::Celadon, 0, 198_599, true),
+            (MorphHardfork::Monteverde, 0, 198_599, false),
+            (MorphHardfork::Monteverde, 0, 198_600, true),
+            (MorphHardfork::Monteverde, 1, 198_599, true),
+        ] {
+            let mut db =
+                call_mode_token_state(TOKEN_ID, FEE_TOKEN, SIGNER, tokens, BALANCE_OF_RUNTIME);
+            if eth > 0 {
+                let account = AccountInfo::default().with_balance(U256::from(eth));
+                db.insert_account_info(&SIGNER, account);
+            }
+            let first = token_fee_tx(0, TOKEN_ID, U256::ZERO, gas_limit);
+            let removed = collect_removable_transactions(
+                &mut db,
+                &L1BlockInfo::default(),
+                &test_evm_env(fork),
+                30_000_000,
+                vec![&first, &queued],
+            );
+            let expected = if stays { vec![] } else { vec![*first.hash()] };
+            assert_eq!(removed, expected, "{fork:?}, {eth} wei, {gas_limit} gas");
+        }
+    }
+
+    #[test]
+    fn parked_token_fee_value_transfer_stays_in_pool_when_eth_balance_drops_to_zero() {
+        let mut db = call_mode_token_state(
+            TOKEN_ID,
+            FEE_TOKEN,
+            SIGNER,
+            U256::from(20_000_000u64),
+            BALANCE_OF_RUNTIME,
+        );
+        let affordable = token_fee_tx(0, TOKEN_ID, U256::ONE, 30_000);
+        // Parking for ETH must still enforce the fee-token budget.
+        let too_expensive = token_fee_tx(1, TOKEN_ID, U256::ONE, 300_000);
+        for balance in [1u64, 0] {
+            db.insert_account_info(
+                &SIGNER,
+                AccountInfo::default().with_balance(U256::from(balance)),
+            );
+            let removed = collect_removable_transactions(
+                &mut db,
+                &L1BlockInfo::default(),
+                &test_evm_env(MorphHardfork::Monteverde),
+                30_000_000,
+                vec![&affordable, &too_expensive],
+            );
+            assert_eq!(removed, [*too_expensive.hash()], "ETH balance {balance}");
+        }
+    }
+
+    #[test]
+    fn recheck_initcode_after_reorg_across_monteverde() {
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            &SIGNER,
+            AccountInfo::default().with_balance(U256::from(1_000_000_000_000u64)),
+        );
+        let tx = TxLegacy {
+            chain_id: Some(2818),
+            nonce: 0,
+            gas_limit: 10_000_000,
+            gas_price: 100,
+            to: TxKind::Create,
+            value: U256::ZERO,
+            input: Bytes::from(vec![0; 64 * 1024]),
+        };
+        let envelope =
+            MorphTxEnvelope::Legacy(Signed::new_unhashed(tx, Signature::test_signature()));
+        let pooled =
+            MorphPooledTransaction::from_pooled(Recovered::new_unchecked(envelope, SIGNER));
+        for (fork, stays) in [
+            (MorphHardfork::Monteverde, true),
+            (MorphHardfork::Celadon, false),
+        ] {
+            let removed = collect_removable_transactions(
+                &mut db,
+                &L1BlockInfo::default(),
+                &test_evm_env(fork),
+                30_000_000,
+                vec![&pooled],
+            );
+            assert_eq!(removed.is_empty(), stays, "fork {fork:?}");
+        }
     }
 
     #[test]

@@ -70,9 +70,10 @@ pub type MorphTestNode =
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub enum HardforkSchedule {
-    /// All Morph hardforks active at genesis (block 0 / timestamp 0).
+    /// All Morph hardforks through Celadon active at genesis (block 0 / timestamp 0).
     ///
-    /// This is the default. Tests run against the latest protocol version.
+    /// This is the default. Monteverde changes what almost every transaction costs, so tests
+    /// have to ask for it with [`TestNodeBuilder::with_monteverde_time`].
     #[default]
     AllActive,
 
@@ -120,7 +121,7 @@ impl HardforkSchedule {
 
     /// Apply this schedule's fork timestamps to a mutable genesis JSON value.
     ///
-    /// - `AllActive`: no changes (test genesis already has all forks at 0)
+    /// - `AllActive`: no changes (test genesis already has all forks through Celadon at 0)
     /// - `PreCeladon`: set `celadonTime` to `u64::MAX`
     /// - `PreJade`: set `jadeForkTime` and `celadonTime` to `u64::MAX`
     /// - `PreViridian`: set `viridianTime`, `emeraldTime`, `jadeForkTime` and
@@ -131,7 +132,7 @@ impl HardforkSchedule {
     pub fn apply(&self, genesis: &mut serde_json::Value) {
         match self {
             Self::AllActive => {
-                // nothing to do — test genesis has all forks at 0
+                // nothing to do — test genesis has all forks through Celadon at 0
             }
             Self::PreCeladon => {
                 // Disable only Celadon; all other forks remain at 0.
@@ -236,7 +237,7 @@ impl Default for TestNodeBuilder {
 impl TestNodeBuilder {
     /// Create a builder pre-loaded with the test genesis (`tests/assets/test-genesis.json`).
     ///
-    /// The test genesis has all Morph hardforks active at block/timestamp 0 and
+    /// The test genesis has all Morph hardforks through Celadon active at block/timestamp 0 and
     /// funds four test accounts derived from the standard test mnemonic.
     pub fn new() -> Self {
         let genesis_json: serde_json::Value =
@@ -261,6 +262,12 @@ impl TestNodeBuilder {
     /// Set the hardfork schedule.
     pub fn with_schedule(mut self, schedule: HardforkSchedule) -> Self {
         self.schedule = schedule;
+        self
+    }
+
+    /// Schedule Monteverde, which is inactive by default.
+    pub fn with_monteverde_time(mut self, timestamp: u64) -> Self {
+        self.genesis_json["config"]["monteverdeTime"] = serde_json::json!(timestamp);
         self
     }
 
