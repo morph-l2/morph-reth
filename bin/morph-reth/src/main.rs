@@ -107,6 +107,14 @@ fn main() {
     // Install signal handler for segmentation faults
     sigsegv_handler::install();
 
+    // Default worker thread stacks to 8 MiB (matching upstream reth) so deep EVM
+    // call stacks and tracers do not overflow the OS default 2 MiB thread stack.
+    // SAFETY: Called at process startup before any other threads are spawned,
+    // so there are no concurrent readers of the environment.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
+    }
+
     // Enable backtraces by default.
     // SAFETY: Called at process startup before any other threads are spawned,
     // so there are no concurrent readers of the environment.
