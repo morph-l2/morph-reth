@@ -149,7 +149,9 @@ fn collect_removable_transactions<DB: Database>(
         }
     }
 
-    let max_initcode_size = evm_env.transaction_validation_limits().max_initcode_size;
+    let validation_limits = evm_env.transaction_validation_limits();
+    let max_initcode_size = validation_limits.max_initcode_size;
+    let tx_gas_limit_cap = validation_limits.tx_gas_limit_cap;
     let gas_rules = evm_env.transaction_validation_gas_rules();
 
     // Cache registry entries, storage reads, and call-mode `balanceOf` results across all
@@ -187,6 +189,14 @@ fn collect_removable_transactions<DB: Database>(
             // Reth only sets its block-gas-limit flag at insertion, so a later
             // limit reduction needs the same explicit removal for both tx types.
             if exceeds_block_gas_limit(consensus_tx.gas_limit(), block_gas_limit) {
+                to_remove.push(*tx.hash());
+                continue;
+            }
+
+            // A hardfork activation can introduce or tighten the per-transaction gas cap
+            // (e.g. Monteverde's 2^32 - 1 cap when a custom chain's block gas limit exceeds
+            // `u32::MAX`). `0` encodes no cap (`u64::MAX`).
+            if tx_gas_limit_cap > 0 && consensus_tx.gas_limit() > tx_gas_limit_cap {
                 to_remove.push(*tx.hash());
                 continue;
             }
@@ -1099,5 +1109,55 @@ mod tests {
         );
         assert_eq!(db.reads[&L2_TOKEN_REGISTRY_ADDRESS], 5);
         assert_eq!(db.reads[&FEE_TOKEN], 1);
+    }
+
+    #[test]
+    fn maintenance_evicts_transactions_above_fork_tx_gas_limit_cap() {
+        let high_block_gas_limit = u64::from(u32::MAX) + 1_000_000;
+        let oversized_gas_limit = u64::from(u32::MAX) + 1;
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &SIGNER,
+            AccountInfo::default().with_balance(U256::from(u128::MAX)),
+        );
+        let tx = legacy_tx(0, oversized_gas_limit, 1, U256::ZERO);
+
+        // Pre-Monteverde sets `tx_gas_limit_cap = block_gas_limit`, so the transaction fits.
+        let celadon_env = morph_revm::morph_evm_env(
+            MorphHardfork::Celadon,
+            2818,
+            high_block_gas_limit,
+            Default::default(),
+        );
+        assert!(
+            collect_removable_transactions(
+                &mut db,
+                &L1BlockInfo::default(),
+                &celadon_env,
+                high_block_gas_limit,
+                vec![&tx],
+            )
+            .is_empty()
+        );
+
+        // Monteverde enforces the `u32::MAX` (`2^32 - 1`) transaction gas cap even when the
+        // chain's block gas limit is higher.
+        let monteverde_env = morph_revm::morph_evm_env(
+            MorphHardfork::Monteverde,
+            2818,
+            high_block_gas_limit,
+            Default::default(),
+        );
+        assert_eq!(
+            collect_removable_transactions(
+                &mut db,
+                &L1BlockInfo::default(),
+                &monteverde_env,
+                high_block_gas_limit,
+                vec![&tx],
+            ),
+            vec![*tx.hash()]
+        );
     }
 }
