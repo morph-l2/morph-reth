@@ -673,3 +673,94 @@ async fn supplied_and_pooled_l2_transactions_share_the_da_limit() -> eyre::Resul
     import_l2_block(follower, next).await?;
     Ok(())
 }
+
+/// Under Monteverde (EIP-8037 + EIP-8038 + EIP-7623), clearing multiple access-list-warmed slots
+/// yields a per-slot refund (`11,616`) exceeding its warm clear execution cost (`10,105`). When
+/// `floor_gas` binds (`final_refunded() == 0`) while `floor_gas < intrinsic + initial_state_gas`,
+/// the optimistic retry probe falls below the intrinsic requirement; `eth_estimateGas` must treat
+/// that rejection as a lower bound and still find an executable gas limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_recovers_when_optimistic_probe_falls_below_intrinsic() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let target = Address::with_last_byte(0x99);
+    // Runtime bytecode that clears slots 0..6 (`PUSH0 PUSH1 <i> SSTORE` * 6, then `STOP`).
+    let mut clear_six_code = Vec::new();
+    for slot in 0..6u8 {
+        clear_six_code.extend_from_slice(&[0x5f, 0x60, slot, 0x55]);
+    }
+    clear_six_code.push(0x00);
+
+    let payer = PrivateKeySigner::random();
+    let clear_six_hex = hex::encode_prefixed(&clear_six_code);
+    let mut builder = TestNodeBuilder::new()
+        .with_monteverde_time(0)
+        .with_account_code(target, &clear_six_hex)
+        .with_account_storage(
+            TEST_TOKEN_ADDRESS,
+            test_token_balance_slot(payer.address()),
+            U256::from(10u128.pow(22)),
+        );
+    for slot in 0..6u64 {
+        builder = builder.with_account_storage(target, U256::from(slot), U256::from(1));
+    }
+    let (nodes, wallet) = builder.build().await?;
+    let node = &nodes[0];
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    let mut access_list = vec![json!({
+        "address": target,
+        "storageKeys": (0..6u64).map(|s| B256::from(U256::from(s))).collect::<Vec<_>>(),
+    })];
+    for i in 1..16u8 {
+        access_list.push(json!({
+            "address": Address::with_last_byte(0xa0 + i),
+            "storageKeys": [],
+        }));
+    }
+    let zero_calldata = Bytes::from(vec![0u8; 3_890]);
+    let request = json!({
+        "from": payer.address(),
+        "to": target,
+        "input": &zero_calldata,
+        "accessList": access_list,
+        "feeTokenID": U64::from(TEST_TOKEN_ID),
+    });
+
+    let call_out: Bytes = client.request("eth_call", (&request, "latest")).await?;
+    assert_eq!(call_out, Bytes::new());
+
+    let estimated: U64 = client
+        .request("eth_estimateGas", (&request, "latest"))
+        .await?;
+    let estimated_gas = estimated.to::<u64>();
+
+    // Verify the estimated gas limit actually passes admission and executes on-chain.
+    let mut typed_access_list = vec![alloy_eips::eip2930::AccessListItem {
+        address: target,
+        storage_keys: (0..6u64).map(|s| B256::from(U256::from(s))).collect(),
+    }];
+    for i in 1..16u8 {
+        typed_access_list.push(alloy_eips::eip2930::AccessListItem {
+            address: Address::with_last_byte(0xa0 + i),
+            storage_keys: Vec::new(),
+        });
+    }
+    let raw_tx = MorphTxBuilder::new(wallet.chain_id, payer, 0)
+        .with_v1_token_fee(TEST_TOKEN_ID)
+        .with_to(target)
+        .with_data(zero_calldata)
+        .with_access_list(typed_access_list.into())
+        .with_gas_limit(estimated_gas)
+        .build_signed()?;
+    let tx_hash = node.rpc.inject_tx(raw_tx).await?;
+    produce(node, vec![]).await?;
+
+    let receipt: Value = client
+        .request("eth_getTransactionReceipt", (tx_hash,))
+        .await?;
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    Ok(())
+}

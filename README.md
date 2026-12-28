@@ -236,7 +236,7 @@ Morph Transaction (`0x7f`) is a versioned custom transaction type that extends E
 | V0 | Always | Requires `fee_token_id > 0`, uses an active fee token from the L2 Token Registry, and does not support `reference` or `memo` |
 | V1 | Jade+ | Adds optional `reference` (32 bytes) and `memo` (max 64 bytes); `fee_token_id == 0` uses the normal ETH-fee path, while `fee_token_id > 0` uses an active registry token |
 
-From Monteverde onward, the first transaction of a sender that holds nothing but tokens also pays for the account it creates for the sender: 183,600 gas on top of its other costs. With a lower gas limit it is invalid. `eth_estimateGas` accounts for this.
+From Monteverde onward, the first transaction of a sender that holds nothing but tokens also pays for the account it creates for the sender: 183,600 gas on top of its other costs. With a lower gas limit it is invalid. `eth_estimateGas` accounts for this when the request specifies `feeTokenID` (> 0); requests omitting `feeTokenID` are simulated on the ETH-fee path and do not include this 183,600-gas charge.
 
 ### Hardforks
 

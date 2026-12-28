@@ -210,7 +210,7 @@ where
             return Ok(U256::from(res.tx_gas_used()));
         }
 
-        let mut res = match execute(highest_gas_limit) {
+        let res = match execute(highest_gas_limit) {
             Err(err) if err.is_gas_too_high() && gas_constrained => {
                 let retry = execute(max_gas_limit)?;
                 return map_out_of_gas_result::<_, EvmTypesFor<Self::Evm>>(
@@ -249,14 +249,29 @@ where
 
         let optimistic_gas_limit = (gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63;
         if optimistic_gas_limit < highest_gas_limit {
-            res = execute(optimistic_gas_limit)?;
-            gas_used = res.tx_gas_used();
-            update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
-                res,
-                optimistic_gas_limit,
-                &mut highest_gas_limit,
-                &mut lowest_gas_limit,
-            )?;
+            // Under EIP-8037 + EIP-8038 + EIP-7623, warm slot-clearing refunds can push
+            // `total_gas_spent - refunded` below `floor_gas` (making `final_refunded() == 0`)
+            // while `floor_gas < intrinsic + initial_state_gas`, leaving `optimistic_gas_limit`
+            // below the intrinsic minimum. Treat gas-bound rejections as search bounds rather
+            // than aborting estimation.
+            match execute(optimistic_gas_limit) {
+                Ok(optimistic_res) => {
+                    gas_used = optimistic_res.tx_gas_used();
+                    update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
+                        optimistic_res,
+                        optimistic_gas_limit,
+                        &mut highest_gas_limit,
+                        &mut lowest_gas_limit,
+                    )?;
+                }
+                Err(err) if err.is_gas_too_low() => {
+                    lowest_gas_limit = lowest_gas_limit.max(optimistic_gas_limit);
+                }
+                Err(err) if err.is_gas_too_high() => {
+                    highest_gas_limit = optimistic_gas_limit;
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         let mut mid_gas_limit = std::cmp::min(
