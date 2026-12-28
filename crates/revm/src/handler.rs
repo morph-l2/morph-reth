@@ -920,6 +920,12 @@ fn reimburse_token_fee(
             balance_slot,
         )
     } else {
+        // Deduction markers only apply during user execution. Drop them before calling the
+        // token because nested calls (e.g. a proxy's DELEGATECALL) do not inherit `fee_frame`.
+        if host.feature(EvmFeatures::EIP8037) {
+            host.state_mut()
+                .take_transient_storage(&FEE_CREATED_SLOT_SENTINEL);
+        }
         transfer_erc20_with_evm(
             host,
             beneficiary,
@@ -3969,9 +3975,8 @@ mod tests {
         let beneficiary_slot = compute_mapping_slot_for_address(U256::ZERO, FEE_REFUND_BENEFICIARY);
         let slot_bytes = beneficiary_slot.to_be_bytes::<32>();
 
-        // 1. Subcall clears `beneficiary_slot` and REVERTs when `calldatasize == 0`; when
-        //    `calldatasize > 0` (top-level), it CALLs itself with empty input, ignores the revert,
-        //    burns ~145k loop gas, and then clears `beneficiary_slot` in the parent frame.
+        // 1. The parent calls itself with empty input. The child clears `beneficiary_slot` and
+        //    reverts. The parent ignores the revert, burns ~145k gas, then clears the same slot.
         let mut subcall_revert_code = Vec::new();
         // JUMPI to parent path (0x2a) if CALLDATASIZE != 0
         subcall_revert_code.extend_from_slice(&[0x36, 0x60, 0x2a, 0x57]);
@@ -4148,6 +4153,81 @@ mod tests {
             "unused upfront tokens must be reimbursed to caller"
         );
         assert_eq!(beneficiary_after, net_fee);
+    }
+
+    /// Clearing a checkpoint created by fee deduction must refill the reimbursement's
+    /// state-gas reservoir even when the fee token uses `DELEGATECALL`.
+    #[test]
+    fn monteverde_fee_reimbursement_through_a_proxy_matches_direct_execution() {
+        const IMPLEMENTATION: Address = address!("3000000000000000000000000000000000000004");
+        const FIRST_NEW_SLOT: u8 = 0xa0;
+
+        fn token_code(fresh: u8) -> Bytes {
+            // Insert checkpoint writes just after the ERC20 fixture's transfer JUMPDEST.
+            let mut code = fee_refund_slotless_erc20_code().to_vec();
+            assert_eq!(code[19], 0x5b);
+            let transfer = code.split_off(20);
+            code.extend_from_slice(&[
+                0x33, 0x41, 0x14, 0x15, // CALLER != COINBASE (deduction)
+                0x80, 0x60, 0x90, 0x55, // SSTORE(0x90, is_deduction)
+                0x60, 0, 0x57, // skip the new checkpoints on deduction
+            ]);
+            let jump_target = code.len() - 2;
+            for i in 0..fresh {
+                code.extend_from_slice(&[0x60, 1, 0x60, FIRST_NEW_SLOT + i, 0x55]);
+            }
+            code[jump_target] = u8::try_from(code.len()).unwrap();
+            code.push(0x5b); // JUMPDEST
+            code.extend_from_slice(&transfer);
+            code.into()
+        }
+
+        let run = |fresh, proxy| {
+            let balance = U256::from(100_000_000u64);
+            let mut db = fee_refund_db(balance);
+            fund(&mut db, FEE_REFUND_CALLER, 1);
+            // Only the checkpoint should go from zero to non-zero during deduction.
+            db.insert_account_storage(
+                &FEE_REFUND_TOKEN,
+                &fee_refund_balance_slot(FEE_REFUND_BENEFICIARY),
+                &U256::from(1_000),
+            );
+            let code = token_code(fresh);
+            if proxy {
+                insert_contract(&mut db, IMPLEMENTATION, code);
+                insert_contract(
+                    &mut db,
+                    FEE_REFUND_TOKEN,
+                    delegating_proxy_code(IMPLEMENTATION),
+                );
+            } else {
+                insert_contract(&mut db, FEE_REFUND_TOKEN, code);
+            }
+            let mut evm = evm_on(db, MorphHardfork::Monteverde, fee_refund_block());
+            let tx = MorphTxEnv {
+                gas_limit: 5_000_000,
+                ..fee_refund_tx()
+            };
+            let result = transact(&mut evm, tx, FEE_REFUND_CALLER).unwrap();
+            assert!(result.status);
+            assert_eq!(result.tx_gas_used(), 15_000);
+
+            let caller_slot = fee_refund_balance_slot(FEE_REFUND_CALLER);
+            let charged = balance - storage_of(&mut evm, FEE_REFUND_TOKEN, caller_slot);
+            let last_slot = U256::from(FIRST_NEW_SLOT + fresh - 1);
+            (charged, storage_of(&mut evm, FEE_REFUND_TOKEN, last_slot))
+        };
+
+        // Six writes fit without the refill. The seventh needs the cleared slot's 97,920 gas.
+        for fresh in [6, 7] {
+            let direct = run(fresh, false);
+            assert_eq!(
+                direct,
+                (U256::from(150_000), U256::ONE),
+                "direct with {fresh} slots"
+            );
+            assert_eq!(run(fresh, true), direct, "proxy with {fresh} slots");
+        }
     }
 }
 
