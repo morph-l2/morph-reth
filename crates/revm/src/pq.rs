@@ -84,7 +84,10 @@ impl SignatureScheme {
     fn run(&self, input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
         let message_offset = self.public_key_len + self.signature_len;
         let message_words = input.len().saturating_sub(message_offset).div_ceil(32) as u64;
-        gas.spend(self.base_gas + GAS_PER_MESSAGE_WORD * message_words)?;
+        let cost = self
+            .base_gas
+            .saturating_add(GAS_PER_MESSAGE_WORD.saturating_mul(message_words));
+        gas.spend(cost)?;
 
         let valid = input
             .split_at_checked(message_offset)
@@ -452,5 +455,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gas_cost_saturates_on_extreme_base_or_input_size() {
+        let huge_base = SignatureScheme {
+            base_gas: u64::MAX - 2,
+            ..ML_DSA_65
+        };
+        let input = vec![0u8; ML_DSA_65.public_key_len + ML_DSA_65.signature_len + 32];
+        let mut gas = GasTracker::new(u64::MAX - 1);
+        assert!(huge_base.run(&input, &mut gas).is_err());
     }
 }

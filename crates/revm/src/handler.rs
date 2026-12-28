@@ -57,6 +57,22 @@ const EIP7702_TX_TYPE: u8 = 0x04;
 /// Gas limit for internal EVM calls (ERC20 transfer, balanceOf).
 const EVM_CALL_GAS_LIMIT: u64 = 200_000;
 
+/// State-gas reservoir budget for internal mutable fee-token EVM calls under EIP-8037.
+///
+/// Invisible to the `GAS` opcode and unusable for computation loops, while allowing call-mode fee
+/// tokens whose `transfer` initializes multiple fresh (`original == 0`) slots to complete without
+/// spilling state-creation charges out of [`EVM_CALL_GAS_LIMIT`].
+const EVM_CALL_STATE_GAS_RESERVOIR: u64 = 500_000;
+
+/// Reserved protocol sentinel address whose transient storage tracks `0 -> X` slots created by
+/// unmetered pre-transaction token-fee deduction under EIP-8037.
+///
+/// User contracts cannot read or write this address's transient storage because `TLOAD`/`TSTORE`
+/// operate exclusively on `message.destination`, and `State::tstore` never materializes an entry
+/// in `State::accounts` (leaving `PendingState`, state roots, and execution witnesses untouched).
+pub(crate) const FEE_CREATED_SLOT_SENTINEL: Address =
+    alloy_primitives::address!("53000000000000000000000000000000000000ff");
+
 /// A transaction request as seen by the Morph handler.
 type MorphTxRequest<'a, 'host> = TxRequest<'a, 'host, MorphEvmTypes, MorphTxEnv>;
 
@@ -759,6 +775,9 @@ fn deduct_token_fee(
     // Everything the deduction touched stays, but none of its access metadata may reach
     // the main transaction. A zero fee still ran `balanceOf`, which warmed the token.
     cool_loaded_state(host.state_mut());
+    if host.feature(EvmFeatures::EIP8037) {
+        mark_unmetered_fee_created_slots(host.state_mut())?;
+    }
 
     let sender_nonce = bump_sender_nonce(host, caller)?;
 
@@ -796,6 +815,38 @@ fn cool_loaded_state(state: &mut State<'_>) {
         }
         state.take_transient_storage(&address);
     }
+}
+
+/// Derives the transient-storage key on [`FEE_CREATED_SLOT_SENTINEL`] for `(address, slot)`.
+#[inline]
+pub(crate) fn fee_created_slot_marker_key(address: &Address, slot: &Word) -> Word {
+    let mut buf = [0u8; 52];
+    buf[..20].copy_from_slice(address.as_slice());
+    buf[20..].copy_from_slice(&slot.to_be_bytes::<32>());
+    Word::from_be_bytes(alloy_primitives::keccak256(buf).0)
+}
+
+/// Records a one-time transient marker for every storage slot that pre-transaction fee deduction
+/// transitioned from `0` to a non-zero value without charging EIP-8037 state gas.
+fn mark_unmetered_fee_created_slots(state: &mut State<'_>) -> DbResult<()> {
+    let loaded: Vec<(Address, Vec<Word>)> = state
+        .loaded_accounts()
+        .map(|(address, slots)| (*address, slots.copied().collect()))
+        .collect();
+
+    let mut markers = Vec::new();
+    for (address, slots) in loaded {
+        for slot in slots {
+            let handle = state.storage_slot(&address, slot)?;
+            if handle.original().is_zero() && !handle.current().is_zero() {
+                markers.push(fee_created_slot_marker_key(&address, &slot));
+            }
+        }
+    }
+    for marker in markers {
+        state.tstore(&FEE_CREATED_SLOT_SENTINEL, &marker, &Word::ONE);
+    }
+    Ok(())
 }
 
 /// Reimburse unused gas fees in ERC20 tokens.
@@ -995,6 +1046,12 @@ fn evm_call(
         code_address = delegate;
     }
 
+    let reservoir = if !is_static && host.feature(EvmFeatures::EIP8037) {
+        EVM_CALL_STATE_GAS_RESERVOIR
+    } else {
+        0
+    };
+
     let mut message: Message<MorphEvmTypes> = MessageExt {
         kind: if is_static {
             MessageKind::StaticCall
@@ -1003,7 +1060,7 @@ fn evm_call(
         },
         depth: host.initial_call_depth(),
         gas_limit: EVM_CALL_GAS_LIMIT,
-        reservoir: 0,
+        reservoir,
         destination: target,
         call_target: target,
         caller,
@@ -3811,6 +3868,286 @@ mod tests {
             Vec::<Address>::new(),
             "zero slot-mode token fee"
         );
+    }
+
+    /// Clearing a `0 -> X` slot created by unmetered pre-tx token-fee deduction must not grant
+    /// an EIP-8037 `97,920` state-gas reservoir refill or an `SstoreSet` refund, and the transient
+    /// sentinel address must not appear in `PendingState`.
+    #[test]
+    fn unmetered_fee_created_slot_clear_does_not_refill_reservoir_or_refund() {
+        let mut base_db = slot_mode_token_db(U256::from(10_000_000u64));
+        // Pre-exist the caller so `initial_state_gas == 0`, while keeping `FEE_REFUND_BENEFICIARY`
+        // at zero initial token balance (`original == 0`).
+        fund(&mut base_db, FEE_REFUND_CALLER, 1);
+        // Runtime on `FEE_REFUND_TOKEN`: burn ~145k execution gas in a 5,000-iteration loop (well
+        // above EIP-7623 floor gas), then `SSTORE(slot = calldataload(0), val = calldataload(32))`.
+        //   0x00: PUSH2 0x1388 (5000)
+        //   0x03: JUMPDEST
+        //   0x04: PUSH1 0x01; SWAP1; SUB; DUP1; PUSH1 0x03; JUMPI; POP
+        //   0x0c: PUSH1 0x20; CALLDATALOAD; PUSH1 0x00; CALLDATALOAD; SSTORE; STOP
+        insert_contract(
+            &mut base_db,
+            FEE_REFUND_TOKEN,
+            Bytes::from_static(&[
+                0x61, 0x13, 0x88, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x03, 0x57, 0x50, 0x60,
+                0x20, 0x35, 0x60, 0x00, 0x35, 0x55, 0x00,
+            ]),
+        );
+
+        let beneficiary_slot = compute_mapping_slot_for_address(U256::ZERO, FEE_REFUND_BENEFICIARY);
+        let run_write = |new_val: U256| {
+            let mut calldata = Vec::with_capacity(64);
+            calldata.extend_from_slice(&beneficiary_slot.to_be_bytes::<32>());
+            calldata.extend_from_slice(&new_val.to_be_bytes::<32>());
+
+            let mut evm = evm_on(
+                base_db.clone(),
+                MorphHardfork::Monteverde,
+                fee_refund_block(),
+            );
+            let tx = Recovered::new_unchecked(
+                MorphTxEnv {
+                    kind: TxKind::Call(FEE_REFUND_TOKEN),
+                    gas_limit: 300_000,
+                    gas_price: 10,
+                    data: Bytes::from(calldata),
+                    ..fee_refund_tx()
+                },
+                FEE_REFUND_CALLER,
+            );
+            evm.transact(&tx).expect("Monteverde token-fee tx").detach()
+        };
+
+        // Control: dirty `X -> 1` modification on the same slot.
+        let control = run_write(U256::from(1));
+        assert!(control.result.status);
+        assert!(control.result.execution_gas_spent() > 140_000);
+        assert_eq!(control.result.state_gas_spent(), 0);
+        assert_eq!(control.result.refunded, 0);
+
+        // Clearing `X -> 0` on the unmetered `0 -> X` fee slot must neither refill `97,920` into
+        // the reservoir (which would subtract 97,920 from `execution_gas_spent`) nor record
+        // `SstoreSetRefund`.
+        let cleared = run_write(U256::ZERO);
+        assert!(cleared.result.status);
+        assert_eq!(cleared.result.state_gas_spent(), 0);
+        assert_eq!(cleared.result.refunded, 0);
+        assert!(
+            control
+                .result
+                .execution_gas_spent()
+                .abs_diff(cleared.result.execution_gas_spent())
+                <= 64,
+            "control={} vs cleared={}: execution gas must not drop by 97,920",
+            control.result.execution_gas_spent(),
+            cleared.result.execution_gas_spent(),
+        );
+        assert!(
+            control
+                .result
+                .tx_gas_used()
+                .abs_diff(cleared.result.tx_gas_used())
+                <= 64
+        );
+        assert!(
+            cleared
+                .pending_state
+                .account_changes_for(&FEE_CREATED_SLOT_SENTINEL)
+                .is_none(),
+            "transient sentinel must never materialize in PendingState"
+        );
+    }
+
+    /// Verifies two journaled transient-marker invariants for unmetered `0 -> X` fee slots:
+    /// 1. A reverting child `CALL` that clears `X -> 0` rolls back the marker consumption, so a
+    ///    subsequent clear in the parent frame still gets no phantom reservoir refill.
+    /// 2. Once cleared (`X -> 0`), a subsequent `0 -> Y` write in the main frame pays full
+    ///    `SstoreSet` + state gas, and clearing `Y -> 0` again legitimately refills that paid
+    ///    state gas.
+    #[test]
+    fn unmetered_fee_created_slot_marker_survives_subcall_revert_and_allows_paid_recreation() {
+        let beneficiary_slot = compute_mapping_slot_for_address(U256::ZERO, FEE_REFUND_BENEFICIARY);
+        let slot_bytes = beneficiary_slot.to_be_bytes::<32>();
+
+        // 1. Subcall clears `beneficiary_slot` and REVERTs when `calldatasize == 0`; when
+        //    `calldatasize > 0` (top-level), it CALLs itself with empty input, ignores the revert,
+        //    burns ~145k loop gas, and then clears `beneficiary_slot` in the parent frame.
+        let mut subcall_revert_code = Vec::new();
+        // JUMPI to parent path (0x2a) if CALLDATASIZE != 0
+        subcall_revert_code.extend_from_slice(&[0x36, 0x60, 0x2a, 0x57]);
+        // Child path (offset 4..42, 38 bytes): PUSH0, PUSH32 slot, SSTORE, PUSH0, PUSH0, REVERT
+        subcall_revert_code.push(0x5f);
+        subcall_revert_code.push(0x7f);
+        subcall_revert_code.extend_from_slice(&slot_bytes);
+        subcall_revert_code.extend_from_slice(&[0x55, 0x5f, 0x5f, 0xfd]);
+        assert_eq!(subcall_revert_code.len(), 0x2a);
+        // Parent path (offset 0x2a): JUMPDEST, self-CALL(gas, ADDRESS, 0, 0, 0, 0, 0), POP,
+        // 5000-iter loop (JUMPDEST at 0x37), PUSH0, PUSH32 slot, SSTORE, STOP
+        subcall_revert_code.extend_from_slice(&[
+            0x5b, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x50, 0x61, 0x13, 0x88, 0x5b,
+            0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x37, 0x57, 0x50, 0x5f, 0x7f,
+        ]);
+        subcall_revert_code.extend_from_slice(&slot_bytes);
+        subcall_revert_code.extend_from_slice(&[0x55, 0x00]);
+
+        let mut db1 = slot_mode_token_db(U256::from(10_000_000u64));
+        fund(&mut db1, FEE_REFUND_CALLER, 1);
+        insert_contract(&mut db1, FEE_REFUND_TOKEN, Bytes::from(subcall_revert_code));
+        let mut evm1 = evm_on(db1, MorphHardfork::Monteverde, fee_refund_block());
+        let res1 = transact(
+            &mut evm1,
+            MorphTxEnv {
+                kind: TxKind::Call(FEE_REFUND_TOKEN),
+                gas_limit: 400_000,
+                gas_price: 10,
+                data: Bytes::from_static(&[0x01]),
+                ..fee_refund_tx()
+            },
+            FEE_REFUND_CALLER,
+        )
+        .expect("subcall-revert tx");
+        assert!(res1.status);
+        assert!(
+            res1.execution_gas_spent() > 140_000,
+            "reverting subcall must not allow parent clear to discount execution gas: {}",
+            res1.execution_gas_spent()
+        );
+        assert_eq!(res1.state_gas_spent(), 0);
+        assert_eq!(res1.refunded, 0);
+
+        // 2. Paid recreation cycle in one frame: `X -> 0` (unpaid clear), then `0 -> 7` (paid new
+        //    slot creation: 10,000 set + 97,920 state gas), then `7 -> 0` (legitimate refill of
+        //    97,920 state gas + 10,000 SstoreSetRefund).
+        let mut cycle_code = Vec::new();
+        // Step 1: SSTORE(slot, 0)
+        cycle_code.push(0x5f);
+        cycle_code.push(0x7f);
+        cycle_code.extend_from_slice(&slot_bytes);
+        cycle_code.push(0x55);
+        // Step 2: SSTORE(slot, 7)
+        cycle_code.extend_from_slice(&[0x60, 0x07, 0x7f]);
+        cycle_code.extend_from_slice(&slot_bytes);
+        cycle_code.push(0x55);
+        // Step 3: SSTORE(slot, 0)
+        cycle_code.push(0x5f);
+        cycle_code.push(0x7f);
+        cycle_code.extend_from_slice(&slot_bytes);
+        cycle_code.extend_from_slice(&[0x55, 0x00]);
+
+        let mut db2 = slot_mode_token_db(U256::from(10_000_000u64));
+        fund(&mut db2, FEE_REFUND_CALLER, 1);
+        insert_contract(&mut db2, FEE_REFUND_TOKEN, Bytes::from(cycle_code));
+        let mut evm2_inst = evm_on(db2, MorphHardfork::Monteverde, fee_refund_block());
+        let res2 = transact(
+            &mut evm2_inst,
+            MorphTxEnv {
+                kind: TxKind::Call(FEE_REFUND_TOKEN),
+                gas_limit: 400_000,
+                gas_price: 10,
+                ..fee_refund_tx()
+            },
+            FEE_REFUND_CALLER,
+        )
+        .expect("recreation-cycle tx");
+        assert!(res2.status);
+        assert_eq!(
+            res2.state_gas_spent(),
+            0,
+            "state gas paid in 0 -> 7 must be refilled on 7 -> 0"
+        );
+        assert!(
+            res2.refunded > 0,
+            "SstoreSetRefund paid in 0 -> 7 must be refunded on 7 -> 0"
+        );
+    }
+
+    /// Under Monteverde (`EIP-8037`), a call-mode fee token whose `transfer` initializes multiple
+    /// fresh (`original == 0`) storage slots during `reimburse_token_fee` must succeed via the
+    /// internal state-gas reservoir rather than running out of gas and dropping the user's refund.
+    #[test]
+    fn call_mode_reimbursement_with_multiple_fresh_storage_writes_succeeds_on_monteverde() {
+        // Minimal ERC-20 bytecode (balance slot = `uint256(uint160(account))`) that additionally
+        // initializes two fresh checkpoint slots (`0x9001` and `0x9002`) when `CALLER` is
+        // `FEE_REFUND_BENEFICIARY` (post-execution reimbursement):
+        //   selector = calldataload(0) >> 224
+        //   if selector == 0x70a08231 (balanceOf): return sload(calldataload(4))
+        //   else (transfer(to, amount)):
+        //     sstore(caller, sload(caller) - amount)
+        //     sstore(to, sload(to) + amount)
+        //     if caller == FEE_REFUND_BENEFICIARY:
+        //       sstore(0x9001, 1); sstore(0x9002, 1)
+        //     return 1
+        let mut code = Vec::new();
+        code.extend_from_slice(&[
+            0x5f, 0x35, 0x60, 0xe0, 0x1c, // selector
+            0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x52, 0x57, // JUMPI balanceOf (0x52)
+            // transfer(to = calldataload(4), amount = calldataload(36)):
+            0x60, 0x24, 0x35, // [amount]
+            0x33, 0x54, // [sload(caller), amount]
+            0x81, 0x90, 0x03, // [sload(caller) - amount, amount]
+            0x33, 0x55, // sstore(caller, new_from); stack: [amount]
+            0x60, 0x04, 0x35, // [to, amount]
+            0x80, 0x54, // [sload(to), to, amount]
+            0x90, 0x91, 0x01, // [amount + sload(to), to]
+            0x90, 0x55, // sstore(to, new_to); stack: []
+            // if caller != FEE_REFUND_BENEFICIARY jump to return_true (0x49)
+            0x33, 0x73,
+        ]);
+        code.extend_from_slice(FEE_REFUND_BENEFICIARY.as_slice());
+        code.extend_from_slice(&[
+            0x14, 0x15, 0x60, 0x49, 0x57, // JUMPI 0x49
+            0x60, 0x01, 0x61, 0x90, 0x01, 0x55, // sstore(0x9001, 1)
+            0x60, 0x01, 0x61, 0x90, 0x02, 0x55, // sstore(0x9002, 1)
+        ]);
+        assert_eq!(code.len(), 0x49);
+        // 0x49: return_true
+        code.extend_from_slice(&[0x5b, 0x60, 0x01, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        assert_eq!(code.len(), 0x52);
+        // 0x52: balanceOf
+        code.extend_from_slice(&[
+            0x5b, 0x60, 0x04, 0x35, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        ]);
+
+        let initial_tokens = U256::from(100_000_000u64);
+        let mut db = fee_refund_db(initial_tokens);
+        fund(&mut db, FEE_REFUND_CALLER, 1);
+        insert_contract(&mut db, FEE_REFUND_TOKEN, Bytes::from(code));
+        // Seed caller balance at `uint256(uint160(FEE_REFUND_CALLER))` matching the contract layout.
+        let caller_key = U256::from_be_slice(FEE_REFUND_CALLER.as_slice());
+        let beneficiary_key = U256::from_be_slice(FEE_REFUND_BENEFICIARY.as_slice());
+        db.insert_account_storage(&FEE_REFUND_TOKEN, &caller_key, &initial_tokens);
+
+        let mut evm = evm_on(db, MorphHardfork::Monteverde, fee_refund_block());
+        let gas_limit = 5_000_000u64;
+        let gas_price = 10u128;
+        let result = transact(
+            &mut evm,
+            MorphTxEnv {
+                gas_limit,
+                gas_price,
+                ..fee_refund_tx()
+            },
+            FEE_REFUND_CALLER,
+        )
+        .expect("call-mode Monteverde tx");
+        assert!(result.status);
+        assert_eq!(result.tx_gas_used(), 15_000);
+
+        let net_fee = U256::from(result.tx_gas_used()) * U256::from(gas_price);
+        let caller_after = evm
+            .state_mut()
+            .storage_slot_untracked(&FEE_REFUND_TOKEN, &caller_key)
+            .unwrap();
+        let beneficiary_after = evm
+            .state_mut()
+            .storage_slot_untracked(&FEE_REFUND_TOKEN, &beneficiary_key)
+            .unwrap();
+        assert_eq!(
+            caller_after,
+            initial_tokens - net_fee,
+            "unused upfront tokens must be reimbursed to caller"
+        );
+        assert_eq!(beneficiary_after, net_fee);
     }
 }
 

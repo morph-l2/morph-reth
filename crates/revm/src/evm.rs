@@ -10,7 +10,11 @@ use evm2::{
     OpcodeConfig, SpecId, Version,
     constants::BLOCK_HASH_HISTORY,
     evm::DynDatabase,
-    interpreter::{Interpreter, Message, MessageResult, Word, instructions::invalid, op},
+    interpreter::{
+        Host, Interpreter, Message, MessageResult, Word,
+        instructions::{invalid, sstore_with},
+        op,
+    },
 };
 use evm2_macros::instruction;
 use morph_chainspec::hardfork::MorphHardfork;
@@ -93,6 +97,9 @@ const fn morph_opcode_config<const BASE_SPEC_ID: u32, const CUSTOM_SPEC_ID: u32>
         // SLOTNUM returns the beacon chain slot, which Morph does not have. The inherited
         // instruction would push zero instead of failing.
         config.set_instruction::<invalid<MorphEvmTypes>>(op::SLOTNUM, 0);
+        // Prevent unmetered 0 -> X pre-tx token-fee writes from granting phantom EIP-8037
+        // reservoir refills or SstoreSet refunds if main execution clears them back to zero.
+        config.set_instruction::<morph_sstore>(op::SSTORE, 0);
     }
     config
 }
@@ -162,6 +169,59 @@ pub fn morph_blockhash(cx: _, [number]: [Word]) -> out {
     let current_number = cx.state.host().block().number.saturating_to::<u64>();
     let chain_id = cx.state.host().tx_env().chain_id.saturating_to::<u64>();
     *out = morph_blockhash_result(chain_id, current_number, requested_number);
+}
+
+/// Morph custom `SSTORE` wrapper for Monteverde+ (`EIP-8037`).
+///
+/// Delegates all gas, warmth, state-gas, and refund calculations to upstream [`sstore_with`].
+/// When a non-fee frame clears (`X -> 0`) a storage slot that `deduct_token_fee` transitioned
+/// from `0 -> X` without charging gas, consumes the journaled one-time transient marker and
+/// reverses the unpaid state-gas reservoir refill and `SstoreSet` refund.
+#[instruction(EvmTypes = MorphEvmTypes, dynamic_gas)]
+pub fn morph_sstore(cx: _, [key, value]: [Word]) -> Result {
+    let mut undo_unmetered_refill: Option<(u64, i64)> = None;
+
+    sstore_with(
+        cx.gas,
+        cx.state,
+        key,
+        value,
+        |_, state, destination, state_load| {
+            if state.feature(EvmFeatures::EIP8037)
+                && !state.message().ext.fee_frame
+                && !state_load.is_noop()
+                && state_load.resets_original()
+                && state_load.original_is_zero()
+            {
+                let marker = crate::handler::fee_created_slot_marker_key(destination, key);
+                if state
+                    .host()
+                    .tload(&crate::handler::FEE_CREATED_SLOT_SENTINEL, &marker)
+                    == Word::ONE
+                {
+                    // Journaled in transient storage: rolls back automatically if this sub-frame
+                    // subsequently reverts or runs out of gas.
+                    state.host().tstore(
+                        &crate::handler::FEE_CREATED_SLOT_SENTINEL,
+                        &marker,
+                        &Word::ZERO,
+                    );
+                    let is_eip2200 = state.feature(EvmFeatures::EIP2200);
+                    let params = state.gas_params();
+                    let refill = params.sstore_state_gas_refill(state_load);
+                    let refund = params.sstore_refund(is_eip2200, state_load);
+                    undo_unmetered_refill = Some((refill, refund));
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    if let Some((refill, refund)) = undo_unmetered_refill {
+        cx.gas.spend_state(refill)?;
+        cx.gas.record_refund(-refund);
+    }
+    Ok(())
 }
 
 /// Returns the runtime version of a Morph block with the given chain id and gas limit.
