@@ -764,3 +764,61 @@ async fn estimate_gas_recovers_when_optimistic_probe_falls_below_intrinsic() -> 
     assert_eq!(receipt["status"], "0x1", "{receipt}");
     Ok(())
 }
+
+/// `eth_estimateGas` applies `--rpc.evm-memory-limit` so requests that expand EVM memory past the
+/// configured simulation ceiling halt with out-of-gas instead of allocating unbounded memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_gas_enforces_rpc_evm_memory_limit() -> eyre::Result<()> {
+    let within_limit = address!("00000000000000000000000000000000000b0040");
+    let over_limit = address!("00000000000000000000000000000000000b0041");
+
+    // `PUSH2 0x0300; MLOAD; STOP` expands memory to 800 bytes (<= 1024).
+    // `PUSH2 0x0400; MLOAD; STOP` expands memory to 1056 bytes (> 1024).
+    let (nodes, wallet) = TestNodeBuilder::new()
+        .with_monteverde_time(0)
+        .with_rpc_evm_memory_limit(1024)
+        .with_account_code(within_limit, "0x6103005100")
+        .with_account_code(over_limit, "0x6104005100")
+        .build()
+        .await?;
+    let node = &nodes[0];
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+    let sender = wallet_at_index(0, wallet.chain_id).address();
+
+    let ok_estimate: U64 = client
+        .request(
+            "eth_estimateGas",
+            (
+                json!({
+                    "from": sender,
+                    "to": within_limit,
+                }),
+                "latest",
+            ),
+        )
+        .await?;
+    // Under Monteverde (EIP-2780), base intrinsic tx gas is 4,500 (+ cold target access + MLOAD).
+    assert!(ok_estimate.to::<u64>() >= 4_500);
+
+    let err = client
+        .request::<_, U64>(
+            "eth_estimateGas",
+            (
+                json!({
+                    "from": sender,
+                    "to": over_limit,
+                }),
+                "latest",
+            ),
+        )
+        .await
+        .expect_err("memory expansion above --rpc.evm-memory-limit must fail estimation");
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("memory limit exceeded"),
+        "expected memory-limit rejection, got: {err}"
+    );
+    Ok(())
+}

@@ -128,6 +128,8 @@ where
             EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP,
         );
 
+        evm_env.version_mut().memory_limit = self.evm_memory_limit();
+
         // Done before block overrides so that `blockOverrides.gasLimit` above the header limit
         // takes effect.
         let gas_cap = self.call_gas_limit();
