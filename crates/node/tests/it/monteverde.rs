@@ -641,6 +641,37 @@ async fn assembly_rejects_supplied_l2_transaction_above_the_da_limit() -> eyre::
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn assembly_rejects_supplied_l2_transaction_above_remaining_block_gas() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (nodes, wallet) = TestNodeBuilder::new()
+        .with_monteverde_time(0)
+        .build()
+        .await?;
+    let node = &nodes[0];
+    let signer = wallet_at_index(0, wallet.chain_id);
+    // L1 message reserves 25M of the 30M block gas limit, leaving 5M state gas.
+    let message = L1MessageBuilder::new(0)
+        .with_target(signer.address())
+        .with_gas_limit(25_000_000)
+        .build_encoded();
+    let oversized_l2 = transaction(&signer, 0, 6_000_000, signer.address(), 0, vec![]);
+    let mut params = AssembleL2BlockParams::new(1, vec![message, oversized_l2]);
+    params.timestamp = Some(1);
+    let error = assemble_l2_block(node, params)
+        .await
+        .expect_err("supplied L2 transaction exceeding remaining block gas must be rejected");
+    let error = error.to_string();
+    assert!(
+        error.contains("exceeds remaining block gas")
+            || error.contains("failed to get built payload"),
+        "{error}"
+    );
+    assert_eq!(canonical_snapshot(node)?.number, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn supplied_and_pooled_l2_transactions_share_the_da_limit() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

@@ -440,11 +440,14 @@ impl MorphPayloadBuilderCtx {
     ///
     /// Behaviour when a transaction does not fit the remaining block gas depends on the policy:
     ///
-    /// - assembly: packing stops and the leftover messages roll over to the next block via
-    ///   `next_l1_msg_index`. A single message larger than the whole block gas limit is skipped
-    ///   for this height (not included, index not advanced) so assemble still returns a block.
-    /// - deterministic build: this is a hard error, mirroring go-ethereum's `ProcessBlock`
-    ///   returning `ErrGasLimitReached` and rejecting the whole block.
+    /// - assembly (`!no_tx_pool`): an L1 message that does not fit stops L1 packing and rolls
+    ///   over (with any subsequent L1 messages) to the next block via `next_l1_msg_index`; a
+    ///   single L1 message larger than the whole block gas limit is skipped for this height so
+    ///   assembly still produces a block. By contrast, a caller-supplied L2 transaction that
+    ///   does not fit remaining block gas is rejected as [`MorphPayloadBuilderError::InvalidSuppliedTransaction`].
+    /// - deterministic build (`no_tx_pool`): this is a hard error for both L1 and L2
+    ///   transactions, mirroring go-ethereum's `ProcessBlock` returning `ErrGasLimitReached`
+    ///   and rejecting the whole block.
     ///
     /// Returns the executed transaction bytes for inclusion in ExecutableL2Data.
     fn execute_supplied_transactions(
@@ -461,29 +464,23 @@ impl MorphPayloadBuilderCtx {
         let base_fee = builder.evm_env().block_base_fee();
         let supplied_tx_count = self.attributes().transactions.len();
         let mut executed_txs: Vec<Bytes> = Vec::with_capacity(supplied_tx_count);
+
+        // Validate ordering, L1 queue-index continuity/overflow, blob rejection, and MorphTx
+        // hardfork/structural gates across the entire supplied list *before* executing anything.
+        // Checking the full slice up front guarantees that an L1 gas-rollover stop cannot skip
+        // structural errors in later elements (e.g. a trailing L1 message after an L2 tx), and
+        // avoids mutating block state when supplied attributes are structurally malformed.
         let mut saw_l2_transaction = false;
         let mut first_l1_msg = true;
-
-        for (tx_idx, tx_with_encoded) in self.attributes().transactions.iter().enumerate() {
-            // The transaction is already recovered in `try_new` via `try_into_recovered()`.
-            // For L1 message transactions (which have no signature), this extracts
-            // the `from` address directly from the transaction.
+        let mut expected_l1_index = info.next_l1_message_index;
+        for tx_with_encoded in &self.attributes().transactions {
             let recovered_tx = tx_with_encoded.value();
-            let tx_bytes = tx_with_encoded.encoded_bytes();
-
-            // Blob transactions are not supported on L2
             if recovered_tx.is_eip4844() {
                 return Err(PayloadBuilderError::other(
                     MorphPayloadBuilderError::BlobTransactionRejected,
                 ));
             }
-
-            // L1 messages must precede every L2 transaction and carry strictly sequential
-            // queue indices. Validate ordering, queue index, overflow, and MorphTx hardfork /
-            // structural gates *before* EVM execution so invalid supplied transactions are
-            // rejected cleanly without mutating block state.
-            let is_l1_msg = recovered_tx.is_l1_msg();
-            let next_l1_message_index = if is_l1_msg {
+            if recovered_tx.is_l1_msg() {
                 if saw_l2_transaction {
                     return Err(PayloadBuilderError::other(
                         MorphPayloadBuilderError::L1MessageAfterRegularTx,
@@ -505,28 +502,26 @@ impl MorphPayloadBuilderCtx {
                 let allow_forward_skip = self.attributes().no_tx_pool && first_l1_msg;
                 first_l1_msg = false;
                 let invalid_queue_index = if allow_forward_skip {
-                    queue_index < info.next_l1_message_index
+                    queue_index < expected_l1_index
                 } else {
-                    queue_index != info.next_l1_message_index
+                    queue_index != expected_l1_index
                 };
                 if invalid_queue_index {
                     return Err(PayloadBuilderError::other(
                         MorphPayloadBuilderError::InvalidSuppliedTransaction {
                             error: format!(
-                                "invalid L1 message queue index: expected {}, got {}",
-                                info.next_l1_message_index, queue_index
+                                "invalid L1 message queue index: expected {expected_l1_index}, got {queue_index}",
                             ),
                         },
                     ));
                 }
-                let next_index = queue_index.checked_add(1).ok_or_else(|| {
+                expected_l1_index = queue_index.checked_add(1).ok_or_else(|| {
                     PayloadBuilderError::other(
                         MorphPayloadBuilderError::InvalidSuppliedTransaction {
                             error: format!("L1 message queue index overflow: {queue_index}"),
                         },
                     )
                 })?;
-                Some(next_index)
             } else {
                 saw_l2_transaction = true;
                 if let Err(reason) = validate_morph_tx_for_block(
@@ -538,17 +533,31 @@ impl MorphPayloadBuilderCtx {
                         MorphPayloadBuilderError::InvalidSuppliedTransaction { error: reason },
                     ));
                 }
-                if self.attributes().include_tx_pool()
-                    && info.exceeds_da_limit(tx_bytes.len() as u64)
-                {
-                    return Err(PayloadBuilderError::other(
-                        MorphPayloadBuilderError::InvalidSuppliedTransaction {
-                            error: format!("L2 transaction {tx_idx} exceeds the block DA limit"),
-                        },
-                    ));
+            }
+        }
+
+        let mut l1_packing_stopped = false;
+        for (tx_idx, tx_with_encoded) in self.attributes().transactions.iter().enumerate() {
+            // The transaction is already recovered in `try_new` via `try_into_recovered()`.
+            // For L1 message transactions (which have no signature), this extracts
+            // the `from` address directly from the transaction.
+            let recovered_tx = tx_with_encoded.value();
+            let tx_bytes = tx_with_encoded.encoded_bytes();
+            let is_l1_msg = recovered_tx.is_l1_msg();
+
+            if is_l1_msg {
+                if l1_packing_stopped {
+                    continue;
                 }
-                None
-            };
+            } else if self.attributes().include_tx_pool()
+                && info.exceeds_da_limit(tx_bytes.len() as u64)
+            {
+                return Err(PayloadBuilderError::other(
+                    MorphPayloadBuilderError::InvalidSuppliedTransaction {
+                        error: format!("L2 transaction {tx_idx} exceeds the block DA limit"),
+                    },
+                ));
+            }
 
             let tx_gas = recovered_tx.gas_limit();
 
@@ -575,6 +584,18 @@ impl MorphPayloadBuilderCtx {
                     ));
                 }
 
+                if !is_l1_msg {
+                    return Err(PayloadBuilderError::other(
+                        MorphPayloadBuilderError::InvalidSuppliedTransaction {
+                            error: format!(
+                                "L2 transaction {tx_idx} exceeds remaining block gas: \
+                                 tx_gas={tx_gas}, block_available_gas={block_available_gas}, \
+                                 block_gas_limit={block_gas_limit}"
+                            ),
+                        },
+                    ));
+                }
+
                 if info.transaction_count == 0 {
                     tracing::warn!(
                         target: "payload_builder",
@@ -594,7 +615,8 @@ impl MorphPayloadBuilderCtx {
                         "L1 message would exceed remaining block gas; stopping L1 packing"
                     );
                 }
-                break;
+                l1_packing_stopped = true;
+                continue;
             }
 
             // Execute the transaction and record EVM execution time.
@@ -650,8 +672,9 @@ impl MorphPayloadBuilderCtx {
 
             // For L1 messages, advance the next L1 message index.
             // L1 gas is prepaid on L1, so no fees are collected here.
-            if let Some(next_index) = next_l1_message_index {
-                info.next_l1_message_index = next_index;
+            if is_l1_msg {
+                info.next_l1_message_index =
+                    recovered_tx.queue_index().expect("validated above") + 1;
             } else {
                 info.cumulative_da_bytes_used += tx_bytes.len() as u64;
                 // Calculate fees for L2 transactions: effective_tip * gas_used
@@ -2738,6 +2761,121 @@ mod tests {
         assert_eq!(packed_indices(&packed, &pool), [1]);
         // The header reports only what was used.
         assert_eq!(packed.output.result.gas_used, 3 * 15_000);
+    }
+
+    #[test]
+    fn monteverde_assembly_rejects_oversized_supplied_l2_and_validates_tail_after_l1_rollover() {
+        let evm_config = monteverde_evm_config();
+        let supplied_l2 = |index: u8, gas_limit: u64| -> Bytes {
+            pool_tx(index, EXISTING, 0, gas_limit)
+                .into_consensus()
+                .encoded_2718()
+                .into()
+        };
+        let run = |block_gas_limit: u64, supplied: Vec<Bytes>| {
+            let mut ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, supplied);
+            ctx.evm_config = evm_config.clone();
+            let mut state = monteverde_state();
+            for tx in &ctx.attributes().transactions {
+                if !tx.value().is_l1_msg() {
+                    state.insert_account_info(
+                        &tx.value().signer(),
+                        evm2::evm::AccountInfo::default().with_balance(U256::from(10u128.pow(18))),
+                    );
+                }
+            }
+            let parent = parent_header(block_gas_limit);
+            let attributes = MorphNextBlockEnvAttributes {
+                inner: NextBlockEnvAttributes {
+                    timestamp: 1_800_000_000,
+                    suggested_fee_recipient: Address::ZERO,
+                    prev_randao: B256::ZERO,
+                    gas_limit: parent.gas_limit(),
+                    withdrawals: None,
+                    parent_beacon_block_root: None,
+                    extra_data: Default::default(),
+                    slot_number: None,
+                },
+                base_fee_per_gas: Some(1),
+            };
+            let mut builder = evm_config
+                .builder_for_next_block(state, &parent, attributes)
+                .unwrap();
+            let mut info = ExecutionInfo::new(0, None);
+            ctx.execute_supplied_transactions(&mut builder, &mut info)
+                .map(|txs| (txs, info))
+        };
+
+        // 1. Supplied L2 transaction exceeding remaining block gas after an L1 message is rejected
+        //    rather than silently dropped as an L1 rollover.
+        let err = run(
+            30_000_000,
+            vec![
+                l1_message(0, EXISTING, 25_000_000),
+                supplied_l2(0, 6_000_000),
+            ],
+        )
+        .expect_err("supplied L2 tx exceeding remaining block gas must error");
+        assert!(
+            err.to_string().contains("exceeds remaining block gas"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Supplied L2 transaction exceeding the whole block gas limit on Monteverde is rejected
+        //    up front rather than breaking out of supplied packing.
+        let err = run(30_000_000, vec![supplied_l2(0, 30_000_001)])
+            .expect_err("supplied L2 tx above block gas limit must error");
+        assert!(
+            err.to_string().contains("exceeds remaining block gas"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Structural errors after an oversized L1 message (such as a trailing L1 message placed
+        //    after an L2 transaction, or a non-sequential L1 queue index) are still rejected.
+        let err = run(
+            30_000_000,
+            vec![
+                l1_message(0, EXISTING, 40_000_000),
+                supplied_l2(0, 50_000),
+                l1_message(1, EXISTING, 50_000),
+            ],
+        )
+        .expect_err("trailing L1 message after L2 tx must still fail when leading L1 rolls over");
+        assert!(
+            err.to_string()
+                .contains("L1 message appears after regular transaction"),
+            "unexpected error: {err}"
+        );
+
+        let err = run(
+            30_000_000,
+            vec![
+                l1_message(0, EXISTING, 40_000_000),
+                l1_message(5, EXISTING, 50_000),
+            ],
+        )
+        .expect_err("non-sequential L1 queue index after an oversized L1 message must fail");
+        assert!(
+            err.to_string().contains("invalid L1 message queue index"),
+            "unexpected error: {err}"
+        );
+
+        // 4. When an oversized L1 message rolls over, a fitting supplied L2 transaction after the
+        //    L1 prefix is still executed and `next_l1_message_index` stops at the rolled-over L1.
+        let fit_l2 = supplied_l2(0, 50_000);
+        let (executed, info) = run(
+            30_000_000,
+            vec![
+                l1_message(0, EXISTING, 1_000_000),
+                l1_message(1, EXISTING, 40_000_000),
+                l1_message(2, EXISTING, 100_000),
+                fit_l2.clone(),
+            ],
+        )
+        .expect("fitting supplied L2 tx after rolled-over L1 suffix should succeed");
+        assert_eq!(info.next_l1_message_index, 1);
+        assert_eq!(executed.len(), 2);
+        assert_eq!(executed[1], fit_l2);
     }
 
     /// Whatever the pool holds, other nodes can execute the block the builder packs, and get the
