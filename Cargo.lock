@@ -5098,7 +5098,7 @@ checksum = "1fafa6961cabd9c63bcd77a45d7e3b7f3b552b70417831fb0f56db717e72407e"
 
 [[package]]
 name = "morph-chainspec"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -5121,7 +5121,7 @@ dependencies = [
 
 [[package]]
 name = "morph-consensus"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -5140,7 +5140,7 @@ dependencies = [
 
 [[package]]
 name = "morph-engine-api"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -5169,7 +5169,7 @@ dependencies = [
 
 [[package]]
 name = "morph-evm"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -5198,7 +5198,7 @@ dependencies = [
 
 [[package]]
 name = "morph-node"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -5270,7 +5270,7 @@ dependencies = [
 
 [[package]]
 name = "morph-payload-builder"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -5305,7 +5305,7 @@ dependencies = [
 
 [[package]]
 name = "morph-payload-types"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -5325,7 +5325,7 @@ dependencies = [
 
 [[package]]
 name = "morph-primitives"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -5345,7 +5345,7 @@ dependencies = [
 
 [[package]]
 name = "morph-proofs"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -5377,7 +5377,7 @@ dependencies = [
 
 [[package]]
 name = "morph-proofs-exex"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -5400,7 +5400,7 @@ dependencies = [
 
 [[package]]
 name = "morph-reference-index"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -5428,7 +5428,7 @@ dependencies = [
 
 [[package]]
 name = "morph-reth"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -5457,7 +5457,7 @@ dependencies = [
 
 [[package]]
 name = "morph-revm"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -5480,7 +5480,7 @@ dependencies = [
 
 [[package]]
 name = "morph-rpc"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -5530,7 +5530,7 @@ dependencies = [
 
 [[package]]
 name = "morph-statetest"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -5551,7 +5551,7 @@ dependencies = [
 
 [[package]]
 name = "morph-txpool"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
