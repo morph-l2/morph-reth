@@ -112,12 +112,12 @@ fn l1_message(to: Address, gas_limit: u64) -> MorphTxEnv {
 }
 
 /// An authorization of `authority` to run the code of `delegate`.
-fn authorization(authority: Address, delegate: Address, nonce: u64) -> MorphAuthorization {
+fn authorization(authority: Address, delegate: Address, auth_nonce: u64) -> MorphAuthorization {
     MorphAuthorization::Recovered(RecoveredAuthorization::new_unchecked(
         Authorization {
             chain_id: U256::from(CHAIN_ID),
             address: delegate,
-            nonce,
+            nonce: auth_nonce,
         },
         RecoveredAuthority::Valid(authority),
     ))

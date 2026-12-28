@@ -550,14 +550,14 @@ mod tests {
     }
 
     fn token_fee_tx(
-        nonce: u64,
+        tx_nonce: u64,
         token_id: u16,
         value: U256,
         gas_limit: u64,
     ) -> MorphPooledTransaction {
         let tx = TxMorph {
             chain_id: 2818,
-            nonce,
+            nonce: tx_nonce,
             gas_limit,
             max_fee_per_gas: 100,
             max_priority_fee_per_gas: 10,
@@ -575,14 +575,14 @@ mod tests {
     }
 
     fn legacy_tx(
-        nonce: u64,
+        tx_nonce: u64,
         gas_limit: u64,
         gas_price: u128,
         value: U256,
     ) -> MorphPooledTransaction {
         let tx = TxLegacy {
             chain_id: Some(2818),
-            nonce,
+            nonce: tx_nonce,
             gas_limit,
             gas_price,
             to: TxKind::Call(address!("0000000000000000000000000000000000000002")),

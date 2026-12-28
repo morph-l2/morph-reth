@@ -380,7 +380,7 @@ impl Case {
                     authorities.collect(),
                 ))
             }
-            other => unreachable!("transaction type {other}"),
+            _ => unreachable!("not a transaction type of the generator"),
         }
     }
 
