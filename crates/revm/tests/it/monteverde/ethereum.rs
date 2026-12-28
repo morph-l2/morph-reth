@@ -5,7 +5,7 @@
 //! state. The one difference allowed is where the fee goes: Ethereum burns the base fee, Morph
 //! pays all of it to the fee vault.
 
-use crate::*;
+use super::*;
 use alloy_consensus::{TxEip1559, TxEip2930, TxEip7702, TxLegacy};
 use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_primitives::{B256, Log, Signature};

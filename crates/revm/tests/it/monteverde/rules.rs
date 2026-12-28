@@ -1,6 +1,6 @@
 //! Every rule Monteverde changes, next to the behavior it replaces.
 
-use crate::*;
+use super::*;
 use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_primitives::{B256, Log, address, b256, keccak256};
 use evm2::{interpreter::InstrStop, registry::HandlerError};
@@ -910,7 +910,7 @@ fn signature_precompiles_answer_from_the_fork_on() {
         signature: Bytes,
     }
     let suite: Suite = serde_json::from_str(include_str!(
-        "../../testdata/pq/eip8538_slh_dsa_sha2_128s.json"
+        "../../../testdata/pq/eip8538_slh_dsa_sha2_128s.json"
     ))
     .unwrap();
     let Group { public_key, tests } = &suite.groups[0];
