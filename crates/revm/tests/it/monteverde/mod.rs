@@ -3,9 +3,11 @@
 //! - [`rules`] pins every rule next to the behavior it replaces.
 //! - [`ethereum`] runs random standard transactions through evm2's own Ethereum handler and through
 //!   Morph's, which must agree on everything but where the fee goes.
+//! - [`token_fee`] covers what is particular to fees paid with a token.
 
 mod ethereum;
 mod rules;
+mod token_fee;
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip7702::{Authorization, RecoveredAuthority, RecoveredAuthorization};

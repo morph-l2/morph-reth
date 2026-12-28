@@ -5469,6 +5469,7 @@ dependencies = [
  "ml-dsa",
  "morph-chainspec",
  "morph-primitives",
+ "morph-revm",
  "reth-evm",
  "reth-evm-ethereum",
  "serde",

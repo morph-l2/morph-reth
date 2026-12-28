@@ -36,3 +36,8 @@ alloy-primitives = { workspace = true, features = ["rand"] }
 aws-lc-rs.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+# The integration tests use the fixtures of the unit tests.
+morph-revm = { workspace = true, features = ["test-utils"] }
+
+[features]
+test-utils = []
