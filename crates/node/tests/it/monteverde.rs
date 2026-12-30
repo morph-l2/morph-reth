@@ -468,7 +468,19 @@ async fn rpc_follows_the_fork() -> eyre::Result<()> {
         assert_eq!(blocks[0].get("slotNumber"), None);
     }
 
-    // No block has an access list, whichever way it is asked for.
+    // No block has an access list, whichever way it is asked for, and the answer says so: a
+    // `null` would read as a list that is not there yet.
+    let access_list = async |method: &'static str, block: Value| -> Result<Value, (i64, String)> {
+        let response: Result<Value, _> = client.request(method, (block,)).await;
+        response.map_err(|error| match error {
+            alloy_json_rpc::RpcError::ErrorResp(error) => (error.code, error.message.into_owned()),
+            error => panic!("{method}: {error}"),
+        })
+    };
+    let not_available = (
+        -32001,
+        "Block access list is not available on Morph".to_owned(),
+    );
     for (number, hash) in [
         (BEFORE, canonical_block(node, 1)?.header.hash_slow()),
         (AFTER, canonical_block(node, 2)?.header.hash_slow()),
@@ -477,11 +489,40 @@ async fn rpc_follows_the_fork() -> eyre::Result<()> {
             ("eth_getBlockAccessListByBlockNumber", json!(number)),
             ("eth_getBlockAccessListByBlockHash", json!(hash)),
             ("eth_getBlockAccessList", json!(number)),
+            ("eth_getBlockAccessList", json!(hash)),
             ("eth_getBlockAccessListRaw", json!(number)),
+            ("debug_getRawBlockAccessList", json!(number)),
         ] {
-            let response: Value = client.request(method, (block,)).await?;
-            assert_eq!(response, Value::Null, "{method}");
+            let response = access_list(method, block).await;
+            assert_eq!(response, Err(not_available.clone()), "{method}");
         }
+    }
+
+    // A block the node does not have is not found, as for any other request about it.
+    let unknown_hash = B256::repeat_byte(0xab);
+    for (method, block) in [
+        ("eth_getBlockAccessListByBlockNumber", json!("0x64")),
+        ("eth_getBlockAccessListByBlockHash", json!(unknown_hash)),
+        ("eth_getBlockAccessList", json!("0x64")),
+        ("eth_getBlockAccessListRaw", json!("0x64")),
+        ("debug_getRawBlockAccessList", json!(unknown_hash)),
+    ] {
+        let (code, message) = access_list(method, block).await.unwrap_err();
+        assert_eq!(code, -32001, "{method}");
+        assert!(
+            message.starts_with("block not found"),
+            "{method}: {message}"
+        );
+    }
+
+    // The pending block has no access list yet on any chain.
+    for method in [
+        "eth_getBlockAccessListByBlockNumber",
+        "eth_getBlockAccessList",
+        "eth_getBlockAccessListRaw",
+    ] {
+        let response = access_list(method, json!("pending")).await;
+        assert_eq!(response, Ok(Value::Null), "{method}");
     }
 
     // The pending block is built with the rules of the fork.

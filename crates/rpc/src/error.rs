@@ -86,11 +86,21 @@ pub enum MorphEthApiError {
     /// a misconfigured `price_ratio` / `scale`.
     #[error("invalid fee token")]
     InvalidFeeToken,
+
+    /// The block exists, but Morph blocks have no block access list (EIP-7928).
+    #[error("block access list is not available on Morph")]
+    BlockAccessListNotAvailable,
 }
 
 impl MorphEthApiError {
     /// JSON-RPC error code reported for [`Self::StateNotAvailable`].
     pub const STATE_NOT_AVAILABLE_CODE: i32 = -32005;
+
+    /// JSON-RPC error code reported for [`Self::BlockAccessListNotAvailable`].
+    ///
+    /// The code reth and the execution APIs use for a missing resource, and for a block from
+    /// before block access lists in particular.
+    pub const BLOCK_ACCESS_LIST_NOT_AVAILABLE_CODE: i32 = -32001;
 }
 
 /// Converts [`MorphEthApiError`] to a JSON-RPC error object.
@@ -158,6 +168,11 @@ impl From<MorphEthApiError> for jsonrpsee::types::ErrorObject<'static> {
             MorphEthApiError::InvalidFeeToken => {
                 jsonrpsee::types::ErrorObject::owned(-32000, "invalid fee token", None::<()>)
             }
+            MorphEthApiError::BlockAccessListNotAvailable => jsonrpsee::types::ErrorObject::owned(
+                MorphEthApiError::BLOCK_ACCESS_LIST_NOT_AVAILABLE_CODE,
+                "Block access list is not available on Morph",
+                None::<()>,
+            ),
         }
     }
 }
@@ -295,6 +310,14 @@ mod tests {
         check(MorphEthApiError::Internal("x".into()), -32603);
         check(MorphEthApiError::Database("x".into()), -32006);
         check(MorphEthApiError::Provider("x".into()), -32007);
+    }
+
+    #[test]
+    fn missing_block_access_list_is_a_missing_resource() {
+        let err: jsonrpsee::types::ErrorObject<'static> =
+            MorphEthApiError::BlockAccessListNotAvailable.into();
+        assert_eq!(err.code(), -32001);
+        assert_eq!(err.message(), "Block access list is not available on Morph");
     }
 
     #[test]

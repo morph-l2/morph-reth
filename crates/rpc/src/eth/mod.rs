@@ -12,7 +12,7 @@ use morph_evm::MorphEvmConfig;
 use morph_primitives::{MorphHeader, MorphPrimitives};
 use reth_node_api::{FullNodeComponents, NodeTypes};
 use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx, RpcNodeCoreFor};
-use reth_provider::ChainSpecProvider;
+use reth_provider::{BlockReaderIdExt, ChainSpecProvider};
 use reth_rpc::EthApi;
 use reth_rpc_convert::{RpcConvert, RpcConverter, RpcTypes};
 use reth_rpc_eth_api::{
@@ -508,8 +508,11 @@ where
     }
 }
 
-/// No Morph block has an access list. The default methods would execute the whole block again to
+/// No Morph block has an access list (EIP-7928), and the answer says so instead of looking like
+/// a list that has not arrived yet. The default methods would execute the whole block again to
 /// find that out, for every request.
+///
+/// `debug_getRawBlockAccessList` is served from the raw method here as well.
 impl<N, Rpc> GetBlockAccessList for MorphEthApi<N, Rpc>
 where
     N: MorphNodeCore,
@@ -519,17 +522,37 @@ where
 {
     async fn get_block_access_list(
         &self,
-        _block_id: BlockId,
+        block_id: BlockId,
     ) -> Result<Option<BlockAccessList>, Self::Error> {
-        Ok(None)
+        no_block_access_list(self.provider(), block_id)
     }
 
     async fn get_raw_block_access_list(
         &self,
-        _block_id: BlockId,
+        block_id: BlockId,
     ) -> Result<Option<Bytes>, Self::Error> {
-        Ok(None)
+        no_block_access_list(self.provider(), block_id)
     }
+}
+
+/// Answers a request for the block access list of `block_id`, which no Morph block has.
+///
+/// - The pending block has none yet on any chain: `None`, as upstream.
+/// - An unknown block is reported as not found, as for any other request about it.
+/// - A known block fails with [`MorphEthApiError::BlockAccessListNotAvailable`].
+///
+/// Reads the header only, never the block or its state.
+fn no_block_access_list<T>(
+    provider: &impl BlockReaderIdExt,
+    block_id: BlockId,
+) -> Result<Option<T>, MorphEthApiError> {
+    if block_id.is_pending() {
+        return Ok(None);
+    }
+    if provider.header_by_id(block_id)?.is_none() {
+        return Err(EthApiError::HeaderNotFound(block_id).into());
+    }
+    Err(MorphEthApiError::BlockAccessListNotAvailable)
 }
 
 // ===== Internal container =====
