@@ -840,6 +840,35 @@ impl<Provider> RealMorphL2EngineApi<Provider> {
             });
         }
 
+        // Sequencer assembly (`engine_assembleL2Block` / `engine_assembleL2BlockV2`) only accepts
+        // L1 messages as caller-supplied transactions; L2 transactions must come from the txpool.
+        // Rejecting at the RPC boundary surfaces an explicit `-32002` error instead of letting
+        // reth's `ResolveBestPayload` mask the builder rejection as `missing payload`.
+        if tx_pool_policy == TxPoolPolicy::Include {
+            for (index, tx_bytes) in params.transactions.iter().enumerate() {
+                let mut buf = tx_bytes.as_ref();
+                let tx = MorphTxEnvelope::decode_2718(&mut buf).map_err(|e| {
+                    MorphEngineApiError::InvalidTransaction {
+                        index,
+                        message: e.to_string(),
+                    }
+                })?;
+                if !buf.is_empty() {
+                    return Err(MorphEngineApiError::InvalidTransaction {
+                        index,
+                        message: "trailing bytes after tx RLP decoding".to_string(),
+                    });
+                }
+                if !tx.is_l1_msg() {
+                    return Err(MorphEngineApiError::InvalidTransaction {
+                        index,
+                        message: "sequencer assembly only accepts L1 message transactions"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+
         // 3. Build payload attributes.
         let timestamp = payload_timestamp(
             params.timestamp,

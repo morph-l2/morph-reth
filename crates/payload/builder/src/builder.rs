@@ -159,10 +159,10 @@ impl<T: PoolTransaction> MorphPayloadTransactions<T> for () {
 /// 1. the transactions supplied in the payload attributes, in order
 /// 2. the best pool transactions — unless the attributes set `no_tx_pool`
 ///
-/// The sequencer normally supplies only L1 messages in step 1. Any supplied L2 transactions
-/// count toward the same DA limit as the pool transactions in step 2. Derivation sets
-/// `no_tx_pool` and supplies the complete committed transaction list, matching go-ethereum's
-/// `NewSafeL2Block`.
+/// Sequencer assembly supplies only L1 messages in step 1 and relies on step 2 for L2
+/// transactions. Derivation sets `no_tx_pool` and supplies the complete committed transaction
+/// list, matching go-ethereum's `NewSafeL2Block`, which executes the block through
+/// `BlockChain.ProcessBlock` rather than the miner.
 #[derive(Clone, Debug)]
 pub struct MorphPayloadBuilder<Pool, Client, Txs = ()> {
     /// The EVM configuration.
@@ -433,18 +433,16 @@ impl MorphPayloadBuilderCtx {
 
     /// Executes the transactions supplied in the payload attributes, in order.
     ///
-    /// L1 messages execute first and carry strictly sequential queue indices. During
-    /// sequencer assembly, any supplied L2 transactions share the DA limit with the pool.
-    /// A deterministic build (`no_tx_pool`) reproduces the complete L1-committed list
-    /// regardless of the local DA limit.
+    /// Under sequencer assembly (`!no_tx_pool`) these must be L1 messages only, carrying strictly
+    /// sequential queue indices; any supplied L2 transaction is rejected up front. Under a
+    /// deterministic build (`no_tx_pool`) the list is the complete L1-committed block, so it may
+    /// also contain L2 transactions after the L1 messages.
     ///
     /// Behaviour when a transaction does not fit the remaining block gas depends on the policy:
     ///
-    /// - assembly (`!no_tx_pool`): an L1 message that does not fit stops L1 packing and rolls
-    ///   over (with any subsequent L1 messages) to the next block via `next_l1_msg_index`; a
-    ///   single L1 message larger than the whole block gas limit is skipped for this height so
-    ///   assembly still produces a block. By contrast, a caller-supplied L2 transaction that
-    ///   does not fit remaining block gas is rejected as [`MorphPayloadBuilderError::InvalidSuppliedTransaction`].
+    /// - assembly (`!no_tx_pool`): L1 packing stops and the leftover L1 messages roll over to the
+    ///   next block via `next_l1_msg_index`; a single L1 message larger than the whole block gas
+    ///   limit is skipped for this height so assembly still produces a block.
     /// - deterministic build (`no_tx_pool`): this is a hard error for both L1 and L2
     ///   transactions, mirroring go-ethereum's `ProcessBlock` returning `ErrGasLimitReached`
     ///   and rejecting the whole block.
@@ -523,6 +521,14 @@ impl MorphPayloadBuilderCtx {
                     )
                 })?;
             } else {
+                if self.attributes().include_tx_pool() {
+                    return Err(PayloadBuilderError::other(
+                        MorphPayloadBuilderError::InvalidSuppliedTransaction {
+                            error: "sequencer assembly only accepts L1 message transactions"
+                                .to_string(),
+                        },
+                    ));
+                }
                 saw_l2_transaction = true;
                 if let Err(reason) = validate_morph_tx_for_block(
                     recovered_tx.inner(),
@@ -536,7 +542,6 @@ impl MorphPayloadBuilderCtx {
             }
         }
 
-        let mut l1_packing_stopped = false;
         for (tx_idx, tx_with_encoded) in self.attributes().transactions.iter().enumerate() {
             // The transaction is already recovered in `try_new` via `try_into_recovered()`.
             // For L1 message transactions (which have no signature), this extracts
@@ -544,21 +549,6 @@ impl MorphPayloadBuilderCtx {
             let recovered_tx = tx_with_encoded.value();
             let tx_bytes = tx_with_encoded.encoded_bytes();
             let is_l1_msg = recovered_tx.is_l1_msg();
-
-            if is_l1_msg {
-                if l1_packing_stopped {
-                    continue;
-                }
-            } else if self.attributes().include_tx_pool()
-                && info.exceeds_da_limit(tx_bytes.len() as u64)
-            {
-                return Err(PayloadBuilderError::other(
-                    MorphPayloadBuilderError::InvalidSuppliedTransaction {
-                        error: format!("L2 transaction {tx_idx} exceeds the block DA limit"),
-                    },
-                ));
-            }
-
             let tx_gas = recovered_tx.gas_limit();
 
             // Match morph-geth: stop L1 packing when the next message does not fit
@@ -584,18 +574,10 @@ impl MorphPayloadBuilderCtx {
                     ));
                 }
 
-                if !is_l1_msg {
-                    return Err(PayloadBuilderError::other(
-                        MorphPayloadBuilderError::InvalidSuppliedTransaction {
-                            error: format!(
-                                "L2 transaction {tx_idx} exceeds remaining block gas: \
-                                 tx_gas={tx_gas}, block_available_gas={block_available_gas}, \
-                                 block_gas_limit={block_gas_limit}"
-                            ),
-                        },
-                    ));
-                }
-
+                debug_assert!(
+                    is_l1_msg,
+                    "non-L1 transactions are rejected above during sequencer assembly"
+                );
                 if info.transaction_count == 0 {
                     tracing::warn!(
                         target: "payload_builder",
@@ -615,8 +597,7 @@ impl MorphPayloadBuilderCtx {
                         "L1 message would exceed remaining block gas; stopping L1 packing"
                     );
                 }
-                l1_packing_stopped = true;
-                continue;
+                break;
             }
 
             // Execute the transaction and record EVM execution time.
@@ -985,7 +966,7 @@ impl ExecutionInfo {
             || self.exceeds_da_limit(tx_size)
     }
 
-    /// Check the encoded L2 bytes from both sources. Overflow exceeds any configured limit.
+    /// Returns true when adding `tx_size` encoded L2 bytes would exceed the block DA limit.
     fn exceeds_da_limit(&self, tx_size: u64) -> bool {
         self.max_da_block_size.is_some_and(|limit| {
             self.cumulative_da_bytes_used
@@ -1709,9 +1690,18 @@ mod tests {
         timestamp: u64,
         transactions: Vec<Bytes>,
     ) -> MorphPayloadBuilderCtx {
+        test_ctx_with_timestamp_txs_and_policy(timestamp, transactions, false)
+    }
+
+    fn test_ctx_with_timestamp_txs_and_policy(
+        timestamp: u64,
+        transactions: Vec<Bytes>,
+        no_tx_pool: bool,
+    ) -> MorphPayloadBuilderCtx {
         let mut rpc_attrs = morph_payload_types::MorphPayloadAttributes::default();
         rpc_attrs.inner.timestamp = timestamp;
         rpc_attrs.transactions = Some(transactions);
+        rpc_attrs.no_tx_pool = no_tx_pool;
         let attrs = MorphPayloadBuilderAttributes::try_new(
             B256::ZERO,
             rpc_attrs,
@@ -1729,7 +1719,7 @@ mod tests {
             cancel: Default::default(),
             best_payload: None,
             builder_config: MorphBuilderConfig::default(),
-            can_evict_from_pool: true,
+            can_evict_from_pool: !no_tx_pool,
             metrics: MorphPayloadBuilderMetrics::default(),
         }
     }
@@ -1983,18 +1973,32 @@ mod tests {
     }
 
     #[test]
-    fn supplied_l2_over_da_limit_is_rejected_before_execution() {
+    fn assembly_rejects_non_l1_supplied_transactions_before_execution() {
         let tx = pool_tx(0, EXISTING, 0, 30_000).into_consensus();
-        let encoded = Bytes::from(tx.encoded_2718());
-        let mut info = ExecutionInfo::new(0, Some(encoded.len() as u64 - 1));
-        let ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, vec![encoded]);
-        let mut builder = ScriptedBlockBuilder::new(Default::default());
-        let error = ctx
-            .execute_supplied_transactions(&mut builder, &mut info)
-            .expect_err("the supplied L2 transaction exceeds the block DA limit");
-        assert!(error.to_string().contains("block DA limit"), "{error}");
-        assert_eq!(builder.executed_count, 0);
-        assert_eq!(info.cumulative_da_bytes_used, 0);
+        let encoded_l2 = Bytes::from(tx.encoded_2718());
+        let valid_l1 = l1_message(0, EXISTING, 50_000);
+        let oversized_l1 = l1_message(0, EXISTING, 40_000_000);
+
+        for supplied in [
+            vec![encoded_l2.clone()],
+            vec![valid_l1, encoded_l2.clone()],
+            vec![oversized_l1, encoded_l2],
+        ] {
+            let mut info = ExecutionInfo::new(0, None);
+            let ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, supplied);
+            let mut builder = ScriptedBlockBuilder::new(Default::default());
+            let error = ctx
+                .execute_supplied_transactions(&mut builder, &mut info)
+                .expect_err("sequencer assembly must reject non-L1 supplied transactions");
+            assert!(
+                error
+                    .to_string()
+                    .contains("sequencer assembly only accepts L1 message transactions"),
+                "{error}"
+            );
+            assert_eq!(builder.executed_count, 0);
+            assert_eq!(info.cumulative_da_bytes_used, 0);
+        }
     }
 
     #[test]
@@ -2022,8 +2026,8 @@ mod tests {
             ))
             .encoded_2718(),
         );
-        // Pre-Celadon timestamp on MORPH_MAINNET.
-        let ctx = test_ctx_with_timestamp_and_txs(1_793_771_999, vec![encoded]);
+        // Pre-Celadon timestamp on MORPH_MAINNET under deterministic safe build (`no_tx_pool`).
+        let ctx = test_ctx_with_timestamp_txs_and_policy(1_793_771_999, vec![encoded], true);
         let mut builder = ScriptedBlockBuilder::new(std::collections::HashMap::new());
         let mut info = ExecutionInfo::default();
 
@@ -2764,7 +2768,7 @@ mod tests {
     }
 
     #[test]
-    fn monteverde_assembly_rejects_oversized_supplied_l2_and_validates_tail_after_l1_rollover() {
+    fn monteverde_assembly_validates_all_l1_queue_indices_before_rollover() {
         let evm_config = monteverde_evm_config();
         let supplied_l2 = |index: u8, gas_limit: u64| -> Bytes {
             pool_tx(index, EXISTING, 0, gas_limit)
@@ -2772,8 +2776,9 @@ mod tests {
                 .encoded_2718()
                 .into()
         };
-        let run = |block_gas_limit: u64, supplied: Vec<Bytes>| {
-            let mut ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, supplied);
+        let run = |block_gas_limit: u64, supplied: Vec<Bytes>, no_tx_pool: bool| {
+            let mut ctx =
+                test_ctx_with_timestamp_txs_and_policy(1_800_000_000, supplied, no_tx_pool);
             ctx.evm_config = evm_config.clone();
             let mut state = monteverde_state();
             for tx in &ctx.attributes().transactions {
@@ -2806,53 +2811,31 @@ mod tests {
                 .map(|txs| (txs, info))
         };
 
-        // 1. Supplied L2 transaction exceeding remaining block gas after an L1 message is rejected
-        //    rather than silently dropped as an L1 rollover.
+        // 1. Sequencer assembly (`!no_tx_pool`) rejects any supplied L2 transaction up front.
         let err = run(
             30_000_000,
             vec![
                 l1_message(0, EXISTING, 25_000_000),
                 supplied_l2(0, 6_000_000),
             ],
+            false,
         )
-        .expect_err("supplied L2 tx exceeding remaining block gas must error");
-        assert!(
-            err.to_string().contains("exceeds remaining block gas"),
-            "unexpected error: {err}"
-        );
-
-        // 2. Supplied L2 transaction exceeding the whole block gas limit on Monteverde is rejected
-        //    up front rather than breaking out of supplied packing.
-        let err = run(30_000_000, vec![supplied_l2(0, 30_000_001)])
-            .expect_err("supplied L2 tx above block gas limit must error");
-        assert!(
-            err.to_string().contains("exceeds remaining block gas"),
-            "unexpected error: {err}"
-        );
-
-        // 3. Structural errors after an oversized L1 message (such as a trailing L1 message placed
-        //    after an L2 transaction, or a non-sequential L1 queue index) are still rejected.
-        let err = run(
-            30_000_000,
-            vec![
-                l1_message(0, EXISTING, 40_000_000),
-                supplied_l2(0, 50_000),
-                l1_message(1, EXISTING, 50_000),
-            ],
-        )
-        .expect_err("trailing L1 message after L2 tx must still fail when leading L1 rolls over");
+        .expect_err("supplied L2 tx during sequencer assembly must error");
         assert!(
             err.to_string()
-                .contains("L1 message appears after regular transaction"),
+                .contains("sequencer assembly only accepts L1 message transactions"),
             "unexpected error: {err}"
         );
 
+        // 2. Non-sequential L1 queue indices after an oversized L1 message are still rejected up
+        //    front during sequencer assembly rather than skipped by rollover.
         let err = run(
             30_000_000,
             vec![
                 l1_message(0, EXISTING, 40_000_000),
                 l1_message(5, EXISTING, 50_000),
             ],
+            false,
         )
         .expect_err("non-sequential L1 queue index after an oversized L1 message must fail");
         assert!(
@@ -2860,22 +2843,39 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // 4. When an oversized L1 message rolls over, a fitting supplied L2 transaction after the
-        //    L1 prefix is still executed and `next_l1_message_index` stops at the rolled-over L1.
-        let fit_l2 = supplied_l2(0, 50_000);
+        // 3. Deterministic derivation (`no_tx_pool`) still validates structural ordering across the
+        //    entire supplied slice before failing on gas.
+        let err = run(
+            30_000_000,
+            vec![
+                l1_message(0, EXISTING, 40_000_000),
+                supplied_l2(0, 50_000),
+                l1_message(1, EXISTING, 50_000),
+            ],
+            true,
+        )
+        .expect_err("trailing L1 message after L2 tx must fail in deterministic build");
+        assert!(
+            err.to_string()
+                .contains("L1 message appears after regular transaction"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Valid sequential L1 messages during sequencer assembly execute the prefix that fits
+        //    and roll the oversized message and everything after it over to the next block.
+        let first_l1 = l1_message(0, EXISTING, 1_000_000);
         let (executed, info) = run(
             30_000_000,
             vec![
-                l1_message(0, EXISTING, 1_000_000),
+                first_l1.clone(),
                 l1_message(1, EXISTING, 40_000_000),
                 l1_message(2, EXISTING, 100_000),
-                fit_l2.clone(),
             ],
+            false,
         )
-        .expect("fitting supplied L2 tx after rolled-over L1 suffix should succeed");
+        .expect("oversized L1 suffix must roll over cleanly");
         assert_eq!(info.next_l1_message_index, 1);
-        assert_eq!(executed.len(), 2);
-        assert_eq!(executed[1], fit_l2);
+        assert_eq!(executed, vec![first_l1]);
     }
 
     /// Whatever the pool holds, other nodes can execute the block the builder packs, and get the

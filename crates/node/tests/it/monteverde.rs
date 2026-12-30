@@ -614,34 +614,7 @@ async fn signature_precompile_answers_from_the_fork_on() -> eyre::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn assembly_rejects_supplied_l2_transaction_above_the_da_limit() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-
-    let (nodes, wallet) = TestNodeBuilder::new()
-        .with_genesis_max_tx_payload_bytes(128)
-        .with_monteverde_time(1)
-        .build()
-        .await?;
-    let node = &nodes[0];
-    let signer = wallet_at_index(0, wallet.chain_id);
-    let tx = transaction(&signer, 0, 100_000, new_account(0), 0, vec![1; 256]);
-    let mut params = AssembleL2BlockParams::new(1, vec![tx]);
-    params.timestamp = Some(1);
-    let error = assemble_l2_block(node, params)
-        .await
-        .expect_err("DA limit must also cover supplied L2 transactions");
-    // The payload job may close before the engine can retrieve its detailed builder error.
-    let error = error.to_string();
-    assert!(
-        error.contains("DA limit") || error.contains("failed to get built payload"),
-        "{error}"
-    );
-    assert_eq!(canonical_snapshot(node)?.number, 0);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn assembly_rejects_supplied_l2_transaction_above_remaining_block_gas() -> eyre::Result<()> {
+async fn assembly_rejects_supplied_l2_transactions() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let (nodes, wallet) = TestNodeBuilder::new()
@@ -650,29 +623,47 @@ async fn assembly_rejects_supplied_l2_transaction_above_remaining_block_gas() ->
         .await?;
     let node = &nodes[0];
     let signer = wallet_at_index(0, wallet.chain_id);
-    // L1 message reserves 25M of the 30M block gas limit, leaving 5M state gas.
     let message = L1MessageBuilder::new(0)
         .with_target(signer.address())
-        .with_gas_limit(25_000_000)
+        .with_gas_limit(100_000)
         .build_encoded();
-    let oversized_l2 = transaction(&signer, 0, 6_000_000, signer.address(), 0, vec![]);
-    let mut params = AssembleL2BlockParams::new(1, vec![message, oversized_l2]);
-    params.timestamp = Some(1);
-    let error = assemble_l2_block(node, params)
-        .await
-        .expect_err("supplied L2 transaction exceeding remaining block gas must be rejected");
-    let error = error.to_string();
-    assert!(
-        error.contains("exceeds remaining block gas")
-            || error.contains("failed to get built payload"),
-        "{error}"
-    );
+    let l2_tx = transaction(&signer, 0, 100_000, signer.address(), 0, vec![]);
+    let genesis_hash = canonical_snapshot(node)?.hash;
+
+    for txs in [vec![l2_tx.clone()], vec![message.clone(), l2_tx.clone()]] {
+        let mut params = AssembleL2BlockParams::new(1, txs.clone());
+        params.timestamp = Some(1);
+        let error = assemble_l2_block(node, params)
+            .await
+            .expect_err("sequencer assembly must reject supplied L2 transactions")
+            .to_string();
+        assert!(
+            error.contains("sequencer assembly only accepts L1 message transactions"),
+            "{error}"
+        );
+
+        let v2_params = morph_payload_types::AssembleL2BlockV2Params {
+            parent_hash: genesis_hash,
+            transactions: txs,
+            timestamp: Some(1),
+        };
+        let v2_error = super::helpers::assemble_l2_block_v2(node, v2_params)
+            .await
+            .expect_err("sequencer assembly V2 must reject supplied L2 transactions")
+            .to_string();
+        assert!(
+            v2_error.contains("sequencer assembly only accepts L1 message transactions"),
+            "{v2_error}"
+        );
+    }
+
     assert_eq!(canonical_snapshot(node)?.number, 0);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn supplied_and_pooled_l2_transactions_share_the_da_limit() -> eyre::Result<()> {
+async fn l1_messages_are_exempt_from_da_limit_while_pooled_l2_transactions_respect_it()
+-> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let (nodes, wallet) = TestNodeBuilder::new()
@@ -684,23 +675,40 @@ async fn supplied_and_pooled_l2_transactions_share_the_da_limit() -> eyre::Resul
     let [sequencer, follower] = &nodes[..] else {
         panic!("two nodes requested");
     };
-    let make_tx = |idx| {
+    let make_tx = |idx, tip| {
         let signer = wallet_at_index(idx, wallet.chain_id);
-        transaction(&signer, 0, 12_000, signer.address(), 0, vec![])
+        let tx = TxEip1559 {
+            chain_id: wallet.chain_id,
+            nonce: 0,
+            gas_limit: 12_000,
+            max_fee_per_gas: tip,
+            max_priority_fee_per_gas: tip,
+            to: signer.address().into(),
+            value: U256::ZERO,
+            access_list: Default::default(),
+            input: Bytes::new(),
+        };
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        Bytes::from(MorphTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718())
     };
-    // The L1 message alone is larger than the DA limit and must be exempt.
+    // The L1 message alone is larger than the 200-byte DA limit and must be exempt.
     let message = L1MessageBuilder::new(0)
         .with_data(vec![1; 256])
         .build_encoded();
-    let supplied = make_tx(0);
-    let pooled = make_tx(1);
-    assert!(supplied.len() + pooled.len() > 200);
-    sequencer.rpc.inject_tx(pooled.clone()).await?;
-    let block = produce(sequencer, vec![message.clone(), supplied.clone()]).await?;
-    assert_eq!(block.transactions, [message, supplied]);
+    let first_pooled = make_tx(0, 30_000_000_000);
+    let second_pooled = make_tx(1, 20_000_000_000);
+    assert!(first_pooled.len() <= 200);
+    assert!(first_pooled.len() + second_pooled.len() > 200);
+
+    sequencer.rpc.inject_tx(first_pooled.clone()).await?;
+    sequencer.rpc.inject_tx(second_pooled.clone()).await?;
+
+    let block = produce(sequencer, vec![message.clone()]).await?;
+    assert_eq!(block.transactions, [message, first_pooled]);
     import_l2_block(follower, block).await?;
+
     let next = produce(sequencer, vec![]).await?;
-    assert_eq!(next.transactions, [pooled]);
+    assert_eq!(next.transactions, [second_pooled]);
     import_l2_block(follower, next).await?;
     Ok(())
 }

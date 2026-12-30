@@ -11,12 +11,13 @@
 //!
 //! The `no_tx_pool` attribute selects between two behaviours:
 //!
-//! **Sequencer assembly** (`no_tx_pool == false`, `engine_assembleL2Block`):
-//! 1. L1 messages from payload attributes (must have sequential queue indices)
+//! **Sequencer assembly** (`no_tx_pool == false`, `engine_assembleL2Block` / `V2`):
+//! 1. L1 messages from payload attributes (must have sequential queue indices; non-L1
+//!    supplied transactions are rejected)
 //! 2. Best pool transactions (L2 transactions from mempool)
 //!
-//! This matches go-ethereum's usual `AssembleL2Block` inputs. If the caller also supplies
-//! L2 transactions after the L1 messages, they share the DA limit with pool transactions.
+//! This matches Morph's sequencer block-assembly contract, where L1 messages arrive via
+//! payload attributes and all L2 transactions are pulled from the txpool.
 //!
 //! **Deterministic build** (`no_tx_pool == true`, `engine_newSafeL2Block`): the attributes
 //! carry the complete ordered transaction list of an L1-committed block, and nothing is taken
