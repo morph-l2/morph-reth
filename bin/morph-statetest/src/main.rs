@@ -19,6 +19,11 @@ struct Cli {
 }
 
 fn main() -> eyre::Result<()> {
+    // SAFETY: Called at process startup before any other threads are spawned.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
+    }
+
     let cli = Cli::parse();
     let paths = collect_json_files(&cli.path)?;
     if paths.is_empty() {

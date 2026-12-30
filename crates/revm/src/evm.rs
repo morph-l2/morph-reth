@@ -10,7 +10,11 @@ use evm2::{
     OpcodeConfig, SpecId, Version,
     constants::BLOCK_HASH_HISTORY,
     evm::DynDatabase,
-    interpreter::{Interpreter, Message, MessageResult, Word, instructions::invalid, op},
+    interpreter::{
+        Host, Interpreter, Message, MessageResult, Word,
+        instructions::{invalid, sstore_with},
+        op,
+    },
 };
 use evm2_macros::instruction;
 use morph_chainspec::hardfork::MorphHardfork;
@@ -84,11 +88,19 @@ const fn morph_opcode_config<const BASE_SPEC_ID: u32, const CUSTOM_SPEC_ID: u32>
     // Morph geth does not read header hashes for BLOCKHASH.
     let blockhash_gas = config.static_gas(op::BLOCKHASH);
     config.set_instruction::<morph_blockhash>(op::BLOCKHASH, blockhash_gas);
-    // SELFDESTRUCT, BLOBHASH and BLOBBASEFEE are disabled on Morph: they halt like an
-    // undefined opcode, which consumes all gas of the frame.
-    config.set_instruction::<invalid<MorphEvmTypes>>(op::SELFDESTRUCT, 0);
+    // Disabled opcodes halt like an undefined one, which consumes all gas of the frame.
     config.set_instruction::<invalid<MorphEvmTypes>>(op::BLOBHASH, 0);
     config.set_instruction::<invalid<MorphEvmTypes>>(op::BLOBBASEFEE, 0);
+    if BASE_SPEC_ID < SpecId::AMSTERDAM as u32 {
+        config.set_instruction::<invalid<MorphEvmTypes>>(op::SELFDESTRUCT, 0);
+    } else {
+        // SLOTNUM returns the beacon chain slot, which Morph does not have. The inherited
+        // instruction would push zero instead of failing.
+        config.set_instruction::<invalid<MorphEvmTypes>>(op::SLOTNUM, 0);
+        // Prevent unmetered 0 -> X pre-tx token-fee writes from granting phantom EIP-8037
+        // reservoir refills or SstoreSet refunds if main execution clears them back to zero.
+        config.set_instruction::<morph_sstore>(op::SSTORE, 0);
+    }
     config
 }
 
@@ -97,8 +109,8 @@ const fn morph_opcode_config<const BASE_SPEC_ID: u32, const CUSTOM_SPEC_ID: u32>
 #[non_exhaustive]
 pub struct MorphConfigSelector;
 
-/// Morph's opcode overrides do not vary between its hardforks, so the only table parameter is
-/// the inherited base spec.
+/// Morph's opcode overrides only vary with the inherited base spec, so it is the only table
+/// parameter.
 const MORPH_CUSTOM_SPEC_ID: u32 = 0;
 
 impl EvmConfigSelector<MorphEvmTypes> for MorphConfigSelector {
@@ -107,7 +119,11 @@ impl EvmConfigSelector<MorphEvmTypes> for MorphConfigSelector {
 
     fn execution_config(spec_id: MorphHardfork) -> ExecutionConfig<MorphEvmTypes> {
         let base = SpecId::from(spec_id);
-        if base.enables(SpecId::OSAKA) {
+        if base.enables(SpecId::AMSTERDAM) {
+            ExecutionConfig::for_config::<
+                MorphConfig<{ SpecId::AMSTERDAM as u32 }, MORPH_CUSTOM_SPEC_ID>,
+            >()
+        } else if base.enables(SpecId::OSAKA) {
             ExecutionConfig::for_config::<MorphConfig<{ SpecId::OSAKA as u32 }, MORPH_CUSTOM_SPEC_ID>>(
             )
         } else if base.enables(SpecId::PRAGUE) {
@@ -155,9 +171,62 @@ pub fn morph_blockhash(cx: _, [number]: [Word]) -> out {
     *out = morph_blockhash_result(chain_id, current_number, requested_number);
 }
 
+/// Morph custom `SSTORE` wrapper for Monteverde+ (`EIP-8037`).
+///
+/// Delegates all gas, warmth, state-gas, and refund calculations to upstream [`sstore_with`].
+/// When a non-fee frame clears (`X -> 0`) a storage slot that `deduct_token_fee` transitioned
+/// from `0 -> X` without charging gas, consumes the journaled one-time transient marker and
+/// reverses the unpaid state-gas reservoir refill and `SstoreSet` refund.
+#[instruction(EvmTypes = MorphEvmTypes, dynamic_gas)]
+pub fn morph_sstore(cx: _, [key, value]: [Word]) -> Result {
+    let mut undo_unmetered_refill: Option<(u64, i64)> = None;
+
+    sstore_with(
+        cx.gas,
+        cx.state,
+        key,
+        value,
+        |_, state, destination, state_load| {
+            if state.feature(EvmFeatures::EIP8037)
+                && !state.message().ext.fee_frame
+                && !state_load.is_noop()
+                && state_load.resets_original()
+                && state_load.original_is_zero()
+            {
+                let marker = crate::handler::fee_created_slot_marker_key(destination, key);
+                if state
+                    .host()
+                    .tload(&crate::handler::FEE_CREATED_SLOT_SENTINEL, &marker)
+                    == Word::ONE
+                {
+                    // Journaled in transient storage: rolls back automatically if this sub-frame
+                    // subsequently reverts or runs out of gas.
+                    state.host().tstore(
+                        &crate::handler::FEE_CREATED_SLOT_SENTINEL,
+                        &marker,
+                        &Word::ZERO,
+                    );
+                    let is_eip2200 = state.feature(EvmFeatures::EIP2200);
+                    let params = state.gas_params();
+                    let refill = params.sstore_state_gas_refill(state_load);
+                    let refund = params.sstore_refund(is_eip2200, state_load);
+                    undo_unmetered_refill = Some((refill, refund));
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    if let Some((refill, refund)) = undo_unmetered_refill {
+        cx.gas.spend_state(refill)?;
+        cx.gas.record_refund(-refund);
+    }
+    Ok(())
+}
+
 /// Returns the runtime version of a Morph block with the given chain id and gas limit.
 ///
-/// Two standard rules do not apply to Morph:
+/// Monteverde uses the standard rules. Before it, two of them do not apply to Morph:
 /// - EIP-7623 is off, matching Morph geth's calldata pricing.
 /// - The EIP-7825 transaction gas cap is the block gas limit. Historical mainnet transactions
 ///   (e.g. block 20459477, `gas_limit=21,165,068`) exceed the EIP-7825 cap of 2^24 even though
@@ -165,8 +234,10 @@ pub fn morph_blockhash(cx: _, [number]: [Word]) -> out {
 pub fn morph_version(spec: MorphHardfork, chain_id: u64, block_gas_limit: u64) -> Version {
     let mut version = Version::new(spec.into());
     version.chain_id = chain_id;
-    version.features.remove(EvmFeatures::EIP7623);
-    version.tx_gas_limit_cap = block_gas_limit;
+    if !spec.is_monteverde() {
+        version.features.remove(EvmFeatures::EIP7623);
+        version.tx_gas_limit_cap = block_gas_limit;
+    }
     version
 }
 
@@ -467,6 +538,19 @@ mod tests {
     }
 
     #[test]
+    fn monteverde_version_is_ethereum_amsterdam() {
+        let version = morph_version(MorphHardfork::Monteverde, 2818, 45_000_000);
+        let mut amsterdam = Version::new(SpecId::AMSTERDAM);
+        amsterdam.chain_id = 2818;
+        assert_eq!(format!("{version:?}"), format!("{amsterdam:?}"));
+
+        // Pin the values Morph used to override, so an evm2 upgrade cannot move them silently.
+        assert!(version.feature(EvmFeatures::EIP7623));
+        assert_eq!(version.tx_gas_limit_cap, 1 << 24);
+        assert_eq!(version.tx_total_gas_cap, u64::from(u32::MAX));
+    }
+
+    #[test]
     fn execution_config_maps_each_hardfork_to_its_base_spec() {
         for (fork, spec) in [
             (MorphHardfork::Bernoulli, SpecId::CANCUN),
@@ -476,6 +560,7 @@ mod tests {
             (MorphHardfork::Emerald, SpecId::OSAKA),
             (MorphHardfork::Jade, SpecId::OSAKA),
             (MorphHardfork::Celadon, SpecId::OSAKA),
+            (MorphHardfork::Monteverde, SpecId::AMSTERDAM),
         ] {
             assert_eq!(
                 MorphConfigSelector::execution_config(fork).base_spec_id(),

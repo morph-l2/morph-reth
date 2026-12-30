@@ -31,7 +31,7 @@ pub struct MorphPayloadAttributes {
     ///
     /// - `no_tx_pool == false` (sequencer assembly): **only L1 messages** (L1→L2 deposits).
     ///   They are executed first, then the builder appends the best transactions from the
-    ///   local pool. This matches go-ethereum's `AssembleL2Block`.
+    ///   local pool. Supplying any non-L1-message transaction is rejected.
     /// - `no_tx_pool == true` (derivation import): the **complete ordered transaction list**
     ///   of the block, L1 messages first followed by the committed L2 transactions. Nothing
     ///   is appended from the pool. This matches go-ethereum's `NewSafeL2Block`, which

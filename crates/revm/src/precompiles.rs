@@ -1,7 +1,8 @@
 //! Morph-specific precompile provider.
 //!
-//! This module provides Morph-specific precompile sets that match the Go implementation
-//! at <https://github.com/morph-l2/go-ethereum/blob/main/core/vm/contracts.go>.
+//! This module provides Morph-specific precompile sets. Through Celadon they match the Go
+//! implementation at <https://github.com/morph-l2/go-ethereum/blob/main/core/vm/contracts.go>;
+//! Monteverde exists only in morph-reth.
 //!
 //! ## Precompile Sets by Hardfork (Incremental Evolution)
 //!
@@ -9,7 +10,9 @@
 //! Berlin (base)
 //!   └── Bernoulli/Curie = Berlin with ripemd160/blake2f replaced by disabled stubs
 //!         └── Morph203/Viridian = Bernoulli with ripemd160/blake2f re-enabled (working)
-//!               └── Emerald = Morph203 + Osaka precompiles
+//!               └── Emerald/Jade/Celadon = Morph203 + Osaka precompiles
+//!                     └── Monteverde = Emerald without the pairing limit
+//!                                      + post-quantum signature verification
 //! ```
 //!
 //! | Hardfork         | Base      | Changes                                                   | Notes                         |
@@ -17,6 +20,7 @@
 //! | Bernoulli/Curie  | Berlin    | ripemd160/blake2f as disabled stubs; modexp 32B limit    | -                             |
 //! | Morph203/Viridian| Bernoulli | blake2f/ripemd160 re-enabled; BN256 pairing 4-pair limit | -                             |
 //! | Emerald          | Morph203  | BLS12-381, P256verify; modexp EIP-7823/7883 upgrade      | NO KZG (0x0a)                 |
+//! | Monteverde       | Emerald   | no pairing limit; ML-DSA-65 (0x0113), SLH-DSA (0x0115)   | NO KZG (0x0a)                 |
 //!
 //! ## Why Disabled Stubs?
 //!
@@ -33,16 +37,19 @@
 //! Omitting these stubs causes morph-reth to treat 0x03/0x09 as cold empty accounts (2600
 //! base cost, forwarded gas returned), creating a gas mismatch vs go-ethereum.
 
-use crate::evm::{MorphEvm, MorphEvmTypes};
+use crate::{
+    evm::{MorphEvm, MorphEvmTypes},
+    pq,
+};
 use alloy_primitives::Address;
 use evm2::{
     SpecId,
     interpreter::{GasTracker, Message},
     precompiles::{
         BLS12_381_G1_ADD, BLS12_381_G1_MSM, BLS12_381_G2_ADD, BLS12_381_G2_MSM,
-        BLS12_381_MAP_FP_TO_G1, BLS12_381_MAP_FP2_TO_G2, BLS12_381_PAIRING, MODEXP_OSAKA,
-        P256VERIFY_OSAKA, Precompile, PrecompileError, PrecompileHalt, PrecompileId, PrecompileMap,
-        PrecompileResult, Precompiles, bn254, modexp,
+        BLS12_381_MAP_FP_TO_G1, BLS12_381_MAP_FP2_TO_G2, BLS12_381_PAIRING, BN254_PAIR_ISTANBUL,
+        MODEXP_OSAKA, P256VERIFY_OSAKA, Precompile, PrecompileError, PrecompileHalt, PrecompileId,
+        PrecompileMap, PrecompileResult, Precompiles, bn254, modexp,
     },
     utils::u64_to_address,
 };
@@ -89,6 +96,10 @@ pub mod addresses {
     pub const BLS12_MAP_FP2_TO_G2: Address = u64_to_address(0x11);
     /// P256verify precompile address (256) - RIP-7212
     pub const P256_VERIFY: Address = u64_to_address(256);
+    /// ML-DSA-65 signature verification precompile address (0x0113)
+    pub const ML_DSA_65_VERIFY: Address = u64_to_address(0x0113);
+    /// SLH-DSA-SHA2-128s signature verification precompile address (0x0115)
+    pub const SLH_DSA_SHA2_128S_VERIFY: Address = u64_to_address(0x0115);
 }
 
 /// Precompile table of a Morph hardfork.
@@ -96,7 +107,7 @@ type MorphPrecompileMap = PrecompileMap<MorphEvmTypes>;
 
 /// Returns the precompile provider of a Morph hardfork.
 ///
-/// Maps hardforks to their precompile sets based on the Go implementation:
+/// Through Celadon, hardforks map to their precompile sets as in the Go implementation:
 /// <https://github.com/morph-l2/go-ethereum/blob/main/core/vm/contracts.go>
 pub fn morph_precompiles(spec: MorphHardfork) -> Precompiles<MorphEvmTypes> {
     Precompiles::new(Cow::Borrowed(precompiles_for(spec)))
@@ -110,8 +121,9 @@ fn precompiles_for(spec: MorphHardfork) -> &'static MorphPrecompileMap {
         MorphHardfork::Bernoulli | MorphHardfork::Curie => bernoulli(),
         // Morph203 and Viridian share the same precompile set
         MorphHardfork::Morph203 | MorphHardfork::Viridian => morph203(),
-        // Emerald and Jade share the same precompile set.
+        // Emerald, Jade and Celadon share the same precompile set.
         MorphHardfork::Emerald | MorphHardfork::Jade | MorphHardfork::Celadon => emerald(),
+        MorphHardfork::Monteverde => monteverde(),
         hardfork => unreachable!("unsupported Morph hardfork: {hardfork:?}"),
     }
 }
@@ -201,10 +213,10 @@ fn modexp_with_32byte_limit(
 /// Wraps BN256 pairing with go-ethereum's 4-pair input length limit.
 ///
 /// go-ethereum limits BN256 pairing to at most 4 pairs (768 bytes) from Morph203
-/// onwards via `limitInputLength: true`. Without this limit, morph-reth would
-/// accept larger pairing inputs, which can cause a consensus split if gas
-/// accounting differs (the underlying computation is the same, but block gas
-/// limits and metering become inconsistent).
+/// onwards via `limitInputLength: true`; Monteverde lifts the limit again. Without
+/// this limit, morph-reth would accept larger pairing inputs, which can cause a
+/// consensus split if gas accounting differs (the underlying computation is the
+/// same, but block gas limits and metering become inconsistent).
 ///
 /// Ref: <https://github.com/morph-l2/go-ethereum/blob/main/core/vm/contracts.go#L860-L865>
 fn bn256_pairing_with_4pair_limit(
@@ -328,6 +340,38 @@ pub fn emerald() -> &'static MorphPrecompileMap {
 
         // NOTE: KZG Point Evaluation (0x0a) is intentionally NOT included.
         // go-ethereum's PrecompiledContractsEmerald skips 0x0a entirely.
+
+        precompiles
+    })
+}
+
+/// Returns precompiles for Monteverde hardfork.
+///
+/// The precompiles of Ethereum's Amsterdam, except for KZG point evaluation, plus the two
+/// post-quantum signature verifiers of [`crate::pq`]. Those are Morph's own; their addresses are in
+/// the range EIP-7587 reserves for L2s.
+pub fn monteverde() -> &'static MorphPrecompileMap {
+    static INSTANCE: OnceLock<MorphPrecompileMap> = OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        let mut precompiles = emerald().clone();
+
+        // The standard pairing. The limit of 4 pairs is no Ethereum rule: it came from Scroll,
+        // which has lifted it as well (Feynman).
+        precompiles.extend([BN254_PAIR_ISTANBUL::<MorphEvmTypes>()]);
+
+        // `eth_config` reports these names, so they follow the EIP-8355 and EIP-8538 drafts.
+        precompiles.extend([
+            Precompile::new(
+                addresses::ML_DSA_65_VERIFY,
+                PrecompileId::custom("VERIFY_MLDSA65"),
+                pq::ml_dsa_65_verify,
+            ),
+            Precompile::new(
+                addresses::SLH_DSA_SHA2_128S_VERIFY,
+                PrecompileId::custom("VERIFY_SLHDSA_SHA2_128S"),
+                pq::slh_dsa_sha2_128s_verify,
+            ),
+        ]);
 
         precompiles
     })
@@ -808,6 +852,78 @@ mod tests {
             !emerald().contains(&addresses::POINT_EVALUATION),
             "emerald must not include KZG (0x0a)"
         );
+        assert!(
+            !monteverde().contains(&addresses::POINT_EVALUATION),
+            "monteverde must not include KZG (0x0a)"
+        );
+    }
+
+    #[test]
+    fn test_monteverde_adds_only_the_signature_verifiers() {
+        let monteverde = precompiles_for(MorphHardfork::Monteverde);
+        let celadon = precompiles_for(MorphHardfork::Celadon);
+
+        for (address, name) in [
+            (addresses::ML_DSA_65_VERIFY, "VERIFY_MLDSA65"),
+            (
+                addresses::SLH_DSA_SHA2_128S_VERIFY,
+                "VERIFY_SLHDSA_SHA2_128S",
+            ),
+        ] {
+            assert_eq!(monteverde.get(&address).unwrap().id().name(), name);
+            assert!(!celadon.contains(&address), "{name} before Monteverde");
+        }
+        assert_eq!(monteverde.len(), celadon.len() + 2);
+        assert!(
+            celadon
+                .addresses()
+                .all(|address| monteverde.contains(&address))
+        );
+    }
+
+    #[test]
+    fn test_monteverde_lifts_the_pairing_limit() {
+        // The largest input that the execution gas cap of a transaction pays for.
+        const PAIRS: usize = (16_777_216 - 45_000) / 34_000;
+        for (pairs, before) in [(4, true), (5, false), (PAIRS, false)] {
+            let gas = 45_000 + 34_000 * pairs as u64;
+            for (precompiles, succeeds) in [(emerald(), before), (monteverde(), true)] {
+                let pairing = precompiles.get(&addresses::BN256_PAIRING).unwrap();
+                let result = execute(&pairing, &vec![0; pairs * 192], gas);
+                assert_eq!(!is_call_failure(&result), succeeds, "{pairs} pairs");
+                let result = execute(&pairing, &vec![0; pairs * 192], gas - 1);
+                assert!(is_call_failure(&result), "{pairs} pairs");
+            }
+        }
+    }
+
+    /// Apart from KZG point evaluation, which needs blobs, every precompile of Amsterdam is there
+    /// and answers alike.
+    #[test]
+    fn test_monteverde_has_the_precompiles_of_amsterdam() {
+        let amsterdam = Precompiles::<MorphEvmTypes>::base(SpecId::AMSTERDAM);
+        let amsterdam = amsterdam.as_map();
+        assert_eq!(amsterdam.len() + 1, monteverde().len());
+
+        let inputs = [
+            0, 1, 32, 64, 96, 128, 160, 192, 213, 256, 288, 384, 960, 1_152,
+        ]
+        .map(|len| (0..len).map(|i| (i * 37 % 251) as u8).collect::<Vec<_>>());
+        for address in amsterdam.addresses() {
+            if address == addresses::POINT_EVALUATION {
+                continue;
+            }
+            let ethereum = amsterdam.get(&address).unwrap();
+            let morph = monteverde().get(&address).unwrap();
+            assert_eq!(morph.id(), ethereum.id());
+            for zeros in [false, true] {
+                for input in &inputs {
+                    let input = if zeros { &vec![0; input.len()] } else { input };
+                    let run = |precompile| format!("{:?}", execute(precompile, input, 1_000_000));
+                    assert_eq!(run(&morph), run(&ethereum), "{address}, {}", input.len());
+                }
+            }
+        }
     }
 
     #[test]

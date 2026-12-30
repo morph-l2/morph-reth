@@ -120,13 +120,14 @@ fn build_hardforks(mut hardforks: ChainHardforks, chain_info: &MorphGenesisInfo)
     .into_iter()
     .filter_map(|(fork, block)| block.map(|b| (fork, ForkCondition::Block(b))));
 
-    // Morph timestamp-based hardforks (Morph203, Viridian, Emerald, Jade, Celadon)
+    // Morph timestamp-based hardforks (Morph203, Viridian, Emerald, Jade, Celadon, Monteverde)
     let time_forks = vec![
         (MorphHardfork::Morph203, hardfork_info.morph203_time),
         (MorphHardfork::Viridian, hardfork_info.viridian_time),
         (MorphHardfork::Emerald, hardfork_info.emerald_time),
         (MorphHardfork::Jade, hardfork_info.jade_fork_time),
         (MorphHardfork::Celadon, hardfork_info.celadon_time),
+        (MorphHardfork::Monteverde, hardfork_info.monteverde_time),
     ]
     .into_iter()
     .filter_map(|(fork, time)| time.map(|t| (fork, ForkCondition::Timestamp(t))));
@@ -775,6 +776,71 @@ mod tests {
         let chainspec = MorphChainSpec::from(create_test_genesis());
         assert!(!chainspec.is_celadon_active_at_timestamp(0));
         assert!(!chainspec.is_celadon_active_at_timestamp(u64::MAX));
+    }
+
+    #[test]
+    fn test_monteverde_activation_from_genesis() {
+        let genesis_json = json!({
+            "config": {
+                "chainId": 1337,
+                "bernoulliBlock": 0,
+                "curieBlock": 0,
+                "morph203Time": 0,
+                "viridianTime": 0,
+                "emeraldTime": 0,
+                "jadeForkTime": 0,
+                "celadonTime": 7000,
+                "monteverdeTime": 8000,
+                "morph": {}
+            },
+            "alloc": {}
+        });
+        let genesis: Genesis =
+            serde_json::from_value(genesis_json).expect("genesis should be valid");
+        let chainspec = MorphChainSpec::from(genesis);
+
+        assert_eq!(
+            chainspec.fork(MorphHardfork::Monteverde),
+            ForkCondition::Timestamp(8000)
+        );
+        assert!(!chainspec.is_monteverde_active_at_timestamp(7999));
+        assert!(chainspec.is_monteverde_active_at_timestamp(8000));
+        assert_eq!(chainspec.morph_hardfork_at(1, 7999), MorphHardfork::Celadon);
+        assert_eq!(
+            chainspec.morph_hardfork_at(1, 8000),
+            MorphHardfork::Monteverde
+        );
+        // Peers on the wrong side of the fork must be told apart by their fork id.
+        let fork_id_at = |timestamp| {
+            chainspec.fork_id(&Head {
+                number: 1,
+                timestamp,
+                ..Default::default()
+            })
+        };
+        assert_eq!(fork_id_at(7999).next, 8000);
+        assert_ne!(fork_id_at(7999).hash, fork_id_at(8000).hash);
+    }
+
+    /// Monteverde takes Amsterdam's EVM rules without its block access lists. Reth turns those
+    /// on from `EthereumHardfork::Amsterdam`, which Monteverde must therefore leave inactive.
+    #[test]
+    fn test_monteverde_does_not_activate_ethereum_amsterdam() {
+        let genesis_json = json!({
+            "config": {
+                "chainId": 1337,
+                "viridianTime": 0,
+                "monteverdeTime": 0,
+                "morph": {}
+            },
+            "alloc": {}
+        });
+        let genesis: Genesis =
+            serde_json::from_value(genesis_json).expect("genesis should be valid");
+        let chainspec = MorphChainSpec::from(genesis);
+
+        assert!(chainspec.is_monteverde_active_at_timestamp(0));
+        assert!(!chainspec.is_amsterdam_active_at_timestamp(u64::MAX));
     }
 
     #[test]

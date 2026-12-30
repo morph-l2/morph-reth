@@ -38,7 +38,10 @@ pub mod error;
 pub mod evm;
 pub mod handler;
 pub mod l1block;
+mod pq;
 pub mod precompiles;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
 pub mod token_fee;
 mod tx;
 

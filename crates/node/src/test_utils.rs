@@ -70,9 +70,10 @@ pub type MorphTestNode =
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub enum HardforkSchedule {
-    /// All Morph hardforks active at genesis (block 0 / timestamp 0).
+    /// All Morph hardforks through Celadon active at genesis (block 0 / timestamp 0).
     ///
-    /// This is the default. Tests run against the latest protocol version.
+    /// This is the default. Monteverde changes what almost every transaction costs, so tests
+    /// have to ask for it with [`TestNodeBuilder::with_monteverde_time`].
     #[default]
     AllActive,
 
@@ -120,7 +121,7 @@ impl HardforkSchedule {
 
     /// Apply this schedule's fork timestamps to a mutable genesis JSON value.
     ///
-    /// - `AllActive`: no changes (test genesis already has all forks at 0)
+    /// - `AllActive`: no changes (test genesis already has all forks through Celadon at 0)
     /// - `PreCeladon`: set `celadonTime` to `u64::MAX`
     /// - `PreJade`: set `jadeForkTime` and `celadonTime` to `u64::MAX`
     /// - `PreViridian`: set `viridianTime`, `emeraldTime`, `jadeForkTime` and
@@ -131,7 +132,7 @@ impl HardforkSchedule {
     pub fn apply(&self, genesis: &mut serde_json::Value) {
         match self {
             Self::AllActive => {
-                // nothing to do — test genesis has all forks at 0
+                // nothing to do — test genesis has all forks through Celadon at 0
             }
             Self::PreCeladon => {
                 // Disable only Celadon; all other forks remain at 0.
@@ -222,6 +223,7 @@ pub struct TestNodeBuilder {
     debug_tip: Option<B256>,
     trusted_peer: Option<String>,
     http_api: Option<RpcModuleSelection>,
+    rpc_evm_memory_limit: Option<u64>,
     minimal_protocol_basefee: u64,
     startup_sync_state_idle: Option<bool>,
     morph_args: Option<MorphArgs>,
@@ -236,7 +238,7 @@ impl Default for TestNodeBuilder {
 impl TestNodeBuilder {
     /// Create a builder pre-loaded with the test genesis (`tests/assets/test-genesis.json`).
     ///
-    /// The test genesis has all Morph hardforks active at block/timestamp 0 and
+    /// The test genesis has all Morph hardforks through Celadon active at block/timestamp 0 and
     /// funds four test accounts derived from the standard test mnemonic.
     pub fn new() -> Self {
         let genesis_json: serde_json::Value =
@@ -252,6 +254,7 @@ impl TestNodeBuilder {
             debug_tip: None,
             trusted_peer: None,
             http_api: None,
+            rpc_evm_memory_limit: None,
             minimal_protocol_basefee: morph_chainspec::MORPH_BASE_FEE,
             startup_sync_state_idle: None,
             morph_args: None,
@@ -261,6 +264,12 @@ impl TestNodeBuilder {
     /// Set the hardfork schedule.
     pub fn with_schedule(mut self, schedule: HardforkSchedule) -> Self {
         self.schedule = schedule;
+        self
+    }
+
+    /// Schedule Monteverde, which is inactive by default.
+    pub fn with_monteverde_time(mut self, timestamp: u64) -> Self {
+        self.genesis_json["config"]["monteverdeTime"] = serde_json::json!(timestamp);
         self
     }
 
@@ -375,6 +384,12 @@ impl TestNodeBuilder {
         self
     }
 
+    /// Override the RPC EVM simulation memory limit (`--rpc.evm-memory-limit`), in bytes.
+    pub fn with_rpc_evm_memory_limit(mut self, limit: u64) -> Self {
+        self.rpc_evm_memory_limit = Some(limit);
+        self
+    }
+
     /// Override the txpool minimal protocol base fee, as `--txpool.minimal-protocol-fee` would.
     ///
     /// Defaults to [`morph_chainspec::MORPH_BASE_FEE`] to match the `morph-reth` CLI.
@@ -428,6 +443,7 @@ impl TestNodeBuilder {
                 self.minimal_protocol_basefee,
                 args,
                 self.http_api,
+                self.rpc_evm_memory_limit,
             )
             .await?;
             return Ok((vec![node], wallet));
@@ -440,6 +456,7 @@ impl TestNodeBuilder {
         let debug_tip = self.debug_tip;
         let trusted_peer = self.trusted_peer;
         let http_api = self.http_api;
+        let rpc_evm_memory_limit = self.rpc_evm_memory_limit;
         let minimal_protocol_basefee = self.minimal_protocol_basefee;
         let startup_sync_state_idle = self.startup_sync_state_idle;
         reth_e2e_test_utils::E2ETestSetupBuilder::<MorphNode>::new_with_attributes_generator(
@@ -459,6 +476,9 @@ impl TestNodeBuilder {
             }
             if let Some(ref http_api) = http_api {
                 config.rpc.http_api = Some(http_api.clone());
+            }
+            if let Some(limit) = rpc_evm_memory_limit {
+                config.rpc.rpc_evm_memory_limit = limit;
             }
             config.set_dev(is_dev)
         })
@@ -480,6 +500,7 @@ async fn launch_test_node_with_args(
     minimal_protocol_basefee: u64,
     args: MorphArgs,
     http_api: Option<RpcModuleSelection>,
+    rpc_evm_memory_limit: Option<u64>,
 ) -> eyre::Result<(MorphTestNode, Wallet)> {
     use reth_chainspec::EthChainSpec;
 
@@ -491,15 +512,17 @@ async fn launch_test_node_with_args(
         },
         ..NetworkArgs::default()
     };
+    let mut rpc_args = RpcServerArgs::default()
+        .with_unused_ports()
+        .with_http()
+        .with_http_api(http_api.unwrap_or(RpcModuleSelection::All));
+    if let Some(limit) = rpc_evm_memory_limit {
+        rpc_args.rpc_evm_memory_limit = limit;
+    }
     let mut node_config = NodeConfig::new(chain_spec.clone())
         .with_network(network)
         .with_unused_ports()
-        .with_rpc(
-            RpcServerArgs::default()
-                .with_unused_ports()
-                .with_http()
-                .with_http_api(http_api.unwrap_or(RpcModuleSelection::All)),
-        )
+        .with_rpc(rpc_args)
         .set_dev(is_dev);
     node_config.txpool.minimal_protocol_basefee = minimal_protocol_basefee;
     let node = MorphNode::new(args);

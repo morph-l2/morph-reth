@@ -5,12 +5,14 @@ use crate::{MorphBuilderConfig, MorphPayloadBuilderError, config::PayloadBuildin
 use alloy_consensus::{BlockHeader, Transaction, Typed2718, transaction::TxHashRef};
 use alloy_eips::{BlockId, eip2718::Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, U256};
-use evm2::{DatabaseError, evm::State, registry::HandlerError};
+use evm2::{DatabaseError, Version, evm::State, registry::HandlerError, version::GasId};
 use morph_chainspec::{
     L2_MESSAGE_QUEUE_ADDRESS, L2_MESSAGE_QUEUE_WITHDRAW_TRIE_ROOT_SLOT, MorphChainSpec,
     MorphHardforks,
 };
-use morph_evm::{MorphEvmConfig, MorphInvalidTransaction, MorphNextBlockEnvAttributes};
+use morph_evm::{
+    BlockGasPool, MorphEvmConfig, MorphInvalidTransaction, MorphNextBlockEnvAttributes,
+};
 use morph_payload_types::{
     ExecutableL2Data, MorphBuiltPayload, MorphPayloadAttributes, MorphPayloadBuilderAttributes,
 };
@@ -111,6 +113,12 @@ fn validate_morph_tx_for_block(
     morph_tx.validate().map_err(str::to_string)
 }
 
+/// Returns the least gas a transaction can have: 21,000 before Monteverde, and the 12,000 of a
+/// transaction to oneself from then on (EIP-2780).
+fn min_tx_gas(version: &Version) -> u64 {
+    version.gas_params.get(GasId::TxBaseStipend)
+}
+
 /// Reads the withdraw trie root from the L2MessageQueue contract storage.
 fn read_withdraw_trie_root(state: &mut State<'_>) -> Result<B256, DatabaseError> {
     let value = state.storage_slot_untracked(
@@ -152,9 +160,9 @@ impl<T: PoolTransaction> MorphPayloadTransactions<T> for () {
 /// 2. the best pool transactions — unless the attributes set `no_tx_pool`
 ///
 /// Sequencer assembly supplies only L1 messages in step 1 and relies on step 2 for L2
-/// transactions, matching go-ethereum's `AssembleL2Block`. Derivation sets `no_tx_pool` and
-/// supplies the complete committed transaction list, matching go-ethereum's `NewSafeL2Block`,
-/// which executes the block through `BlockChain.ProcessBlock` rather than the miner.
+/// transactions. Derivation sets `no_tx_pool` and supplies the complete committed transaction
+/// list, matching go-ethereum's `NewSafeL2Block`, which executes the block through
+/// `BlockChain.ProcessBlock` rather than the miner.
 #[derive(Clone, Debug)]
 pub struct MorphPayloadBuilder<Pool, Client, Txs = ()> {
     /// The EVM configuration.
@@ -425,18 +433,19 @@ impl MorphPayloadBuilderCtx {
 
     /// Executes the transactions supplied in the payload attributes, in order.
     ///
-    /// Under sequencer assembly these are the L1 messages from the L1 bridge, which must be
-    /// executed first and carry strictly sequential queue indices. Under a deterministic build
-    /// (`no_tx_pool`) the list is the complete committed block, so it may also contain L2
-    /// transactions after the L1 messages; those are charged fees normally.
+    /// Under sequencer assembly (`!no_tx_pool`) these must be L1 messages only, carrying strictly
+    /// sequential queue indices; any supplied L2 transaction is rejected up front. Under a
+    /// deterministic build (`no_tx_pool`) the list is the complete L1-committed block, so it may
+    /// also contain L2 transactions after the L1 messages.
     ///
     /// Behaviour when a transaction does not fit the remaining block gas depends on the policy:
     ///
-    /// - assembly: packing stops and the leftover messages roll over to the next block via
-    ///   `next_l1_msg_index`. A single message larger than the whole block gas limit is skipped
-    ///   for this height (not included, index not advanced) so assemble still returns a block.
-    /// - deterministic build: this is a hard error, mirroring go-ethereum's `ProcessBlock`
-    ///   returning `ErrGasLimitReached` and rejecting the whole block.
+    /// - assembly (`!no_tx_pool`): L1 packing stops and the leftover L1 messages roll over to the
+    ///   next block via `next_l1_msg_index`; a single L1 message larger than the whole block gas
+    ///   limit is skipped for this height so assembly still produces a block.
+    /// - deterministic build (`no_tx_pool`): this is a hard error for both L1 and L2
+    ///   transactions, mirroring go-ethereum's `ProcessBlock` returning `ErrGasLimitReached`
+    ///   and rejecting the whole block.
     ///
     /// Returns the executed transaction bytes for inclusion in ExecutableL2Data.
     fn execute_supplied_transactions(
@@ -449,32 +458,27 @@ impl MorphPayloadBuilderCtx {
             .block_env()
             .gas_limit
             .saturating_to::<u64>();
+        let version = *builder.evm_env().version();
         let base_fee = builder.evm_env().block_base_fee();
         let supplied_tx_count = self.attributes().transactions.len();
         let mut executed_txs: Vec<Bytes> = Vec::with_capacity(supplied_tx_count);
+
+        // Validate ordering, L1 queue-index continuity/overflow, blob rejection, and MorphTx
+        // hardfork/structural gates across the entire supplied list *before* executing anything.
+        // Checking the full slice up front guarantees that an L1 gas-rollover stop cannot skip
+        // structural errors in later elements (e.g. a trailing L1 message after an L2 tx), and
+        // avoids mutating block state when supplied attributes are structurally malformed.
         let mut saw_l2_transaction = false;
         let mut first_l1_msg = true;
-
-        for (tx_idx, tx_with_encoded) in self.attributes().transactions.iter().enumerate() {
-            // The transaction is already recovered in `try_new` via `try_into_recovered()`.
-            // For L1 message transactions (which have no signature), this extracts
-            // the `from` address directly from the transaction.
+        let mut expected_l1_index = info.next_l1_message_index;
+        for tx_with_encoded in &self.attributes().transactions {
             let recovered_tx = tx_with_encoded.value();
-            let tx_bytes = tx_with_encoded.encoded_bytes();
-
-            // Blob transactions are not supported on L2
             if recovered_tx.is_eip4844() {
                 return Err(PayloadBuilderError::other(
                     MorphPayloadBuilderError::BlobTransactionRejected,
                 ));
             }
-
-            // L1 messages must precede every L2 transaction and carry strictly sequential
-            // queue indices. Validate ordering, queue index, overflow, and MorphTx hardfork /
-            // structural gates *before* EVM execution so invalid supplied transactions are
-            // rejected cleanly without mutating block state.
-            let is_l1_msg = recovered_tx.is_l1_msg();
-            let next_l1_message_index = if is_l1_msg {
+            if recovered_tx.is_l1_msg() {
                 if saw_l2_transaction {
                     return Err(PayloadBuilderError::other(
                         MorphPayloadBuilderError::L1MessageAfterRegularTx,
@@ -496,29 +500,35 @@ impl MorphPayloadBuilderCtx {
                 let allow_forward_skip = self.attributes().no_tx_pool && first_l1_msg;
                 first_l1_msg = false;
                 let invalid_queue_index = if allow_forward_skip {
-                    queue_index < info.next_l1_message_index
+                    queue_index < expected_l1_index
                 } else {
-                    queue_index != info.next_l1_message_index
+                    queue_index != expected_l1_index
                 };
                 if invalid_queue_index {
                     return Err(PayloadBuilderError::other(
                         MorphPayloadBuilderError::InvalidSuppliedTransaction {
                             error: format!(
-                                "invalid L1 message queue index: expected {}, got {}",
-                                info.next_l1_message_index, queue_index
+                                "invalid L1 message queue index: expected {expected_l1_index}, got {queue_index}",
                             ),
                         },
                     ));
                 }
-                let next_index = queue_index.checked_add(1).ok_or_else(|| {
+                expected_l1_index = queue_index.checked_add(1).ok_or_else(|| {
                     PayloadBuilderError::other(
                         MorphPayloadBuilderError::InvalidSuppliedTransaction {
                             error: format!("L1 message queue index overflow: {queue_index}"),
                         },
                     )
                 })?;
-                Some(next_index)
             } else {
+                if self.attributes().include_tx_pool() {
+                    return Err(PayloadBuilderError::other(
+                        MorphPayloadBuilderError::InvalidSuppliedTransaction {
+                            error: "sequencer assembly only accepts L1 message transactions"
+                                .to_string(),
+                        },
+                    ));
+                }
                 saw_l2_transaction = true;
                 if let Err(reason) = validate_morph_tx_for_block(
                     recovered_tx.inner(),
@@ -529,15 +539,25 @@ impl MorphPayloadBuilderCtx {
                         MorphPayloadBuilderError::InvalidSuppliedTransaction { error: reason },
                     ));
                 }
-                None
-            };
+            }
+        }
 
+        for (tx_idx, tx_with_encoded) in self.attributes().transactions.iter().enumerate() {
+            // The transaction is already recovered in `try_new` via `try_into_recovered()`.
+            // For L1 message transactions (which have no signature), this extracts
+            // the `from` address directly from the transaction.
+            let recovered_tx = tx_with_encoded.value();
+            let tx_bytes = tx_with_encoded.encoded_bytes();
+            let is_l1_msg = recovered_tx.is_l1_msg();
             let tx_gas = recovered_tx.gas_limit();
 
             // Match morph-geth: stop L1 packing when the next message does not fit
             // remaining gas, and still seal the block with what already fits.
             // L1 messages are excluded from DA payload size (prepaid on L1).
-            if info.is_tx_over_limits(tx_gas, 0, block_gas_limit) {
+            if let Err(block_available_gas) =
+                info.gas_pool
+                    .check(&version, block_gas_limit, tx_gas, is_l1_msg)
+            {
                 // A deterministic build must reproduce the committed block exactly. Dropping
                 // the tail would silently seal a *different* block, and since SafeL2Data
                 // carries no expected hash to check against, the divergence would only
@@ -548,12 +568,16 @@ impl MorphPayloadBuilderCtx {
                         MorphPayloadBuilderError::BlockGasLimitExceeded {
                             tx_index: tx_idx,
                             tx_gas,
-                            gas_pool_used: info.gas_pool_used,
+                            block_available_gas,
                             block_gas_limit,
                         },
                     ));
                 }
 
+                debug_assert!(
+                    is_l1_msg,
+                    "non-L1 transactions are rejected above during sequencer assembly"
+                );
                 if info.transaction_count == 0 {
                     tracing::warn!(
                         target: "payload_builder",
@@ -568,7 +592,7 @@ impl MorphPayloadBuilderCtx {
                         tx_index = tx_idx,
                         tx_gas,
                         cumulative_gas_used = info.cumulative_gas_used,
-                        gas_pool_used = info.gas_pool_used,
+                        block_available_gas,
                         block_gas_limit,
                         "L1 message would exceed remaining block gas; stopping L1 packing"
                     );
@@ -578,11 +602,8 @@ impl MorphPayloadBuilderCtx {
 
             // Execute the transaction and record EVM execution time.
             let apply_started = Instant::now();
-            // `BlockBuilder::execute_transaction` returns a `GasOutput`; pre-Amsterdam morph
-            // treats regular and state gas as a single number, so collapse to
-            // `tx_gas_used()` immediately.
-            let gas_used = match builder.execute_transaction(recovered_tx.clone()) {
-                Ok(gas_output) => gas_output.tx_gas_used(),
+            let gas = match builder.execute_transaction(recovered_tx.clone()) {
+                Ok(gas) => gas,
                 Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                     error,
                     ..
@@ -632,20 +653,20 @@ impl MorphPayloadBuilderCtx {
 
             // For L1 messages, advance the next L1 message index.
             // L1 gas is prepaid on L1, so no fees are collected here.
-            if let Some(next_index) = next_l1_message_index {
-                info.next_l1_message_index = next_index;
+            if is_l1_msg {
+                info.next_l1_message_index =
+                    recovered_tx.queue_index().expect("validated above") + 1;
             } else {
+                info.cumulative_da_bytes_used += tx_bytes.len() as u64;
                 // Calculate fees for L2 transactions: effective_tip * gas_used
                 let effective_tip = recovered_tx
                     .effective_tip_per_gas(base_fee)
                     .unwrap_or_default();
-                info.total_fees += U256::from(effective_tip) * U256::from(gas_used);
+                info.total_fees += U256::from(effective_tip) * U256::from(gas.tx_gas_used());
             }
 
-            info.cumulative_gas_used += gas_used;
-            // Morph geth reports actual L1 execution gas in receipts but does not return unused
-            // L1-message gas to the block gas pool. Regular transactions do return unused gas.
-            info.gas_pool_used += if is_l1_msg { tx_gas } else { gas_used };
+            info.cumulative_gas_used += gas.tx_gas_used();
+            info.gas_pool.consume(tx_gas, is_l1_msg, &gas);
 
             // Track sender only after successful execution so later pool txs from the same
             // sender are never evicted if they fail against in-block mutated sender state.
@@ -714,6 +735,7 @@ impl MorphPayloadBuilderCtx {
             .block_env()
             .gas_limit
             .saturating_to::<u64>();
+        let version = *builder.evm_env().version();
         let base_fee = builder.evm_env().block_base_fee();
 
         while let Some(tx) = best_txs.next(()) {
@@ -725,11 +747,11 @@ impl MorphPayloadBuilderCtx {
             }
 
             // Check if the breaker triggers (time, gas, or DA limits)
-            if breaker.should_break(info.gas_pool_used, info.cumulative_da_bytes_used) {
+            if breaker.should_break(info.gas_pool.max_used(), info.cumulative_da_bytes_used) {
                 tracing::debug!(
                     target: "payload_builder",
                     cumulative_gas_used = info.cumulative_gas_used,
-                    gas_pool_used = info.gas_pool_used,
+                    gas_pool_used = info.gas_pool.max_used(),
                     cumulative_da_bytes_used = info.cumulative_da_bytes_used,
                     transaction_count = info.transaction_count,
                     elapsed = ?breaker.elapsed(),
@@ -780,7 +802,7 @@ impl MorphPayloadBuilderCtx {
 
             // Skip transactions that cannot fit in remaining block gas or DA size.
             let tx_size = tx.encode_2718_len() as u64;
-            if info.is_tx_over_limits(tx.gas_limit(), tx_size, block_gas_limit) {
+            if info.is_tx_over_limits(&version, tx.gas_limit(), tx_size, block_gas_limit) {
                 tracing::debug!(
                     target: "payload_builder",
                     signer = %tx.signer(),
@@ -796,10 +818,8 @@ impl MorphPayloadBuilderCtx {
             }
 
             let apply_started = Instant::now();
-            // Same reasoning as the supplied-transaction branch above: collapse `GasOutput`
-            // into a single u64 since we are still pre-Amsterdam.
-            let gas_used = match builder.execute_transaction(tx.clone()) {
-                Ok(gas_output) => gas_output.tx_gas_used(),
+            let gas = match builder.execute_transaction(tx.clone()) {
+                Ok(gas) => gas,
                 Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                     error,
                     ..
@@ -876,14 +896,14 @@ impl MorphPayloadBuilderCtx {
             info.executed_senders.insert(tx.signer());
 
             // Update execution info
-            info.cumulative_gas_used += gas_used;
-            info.gas_pool_used += gas_used;
+            info.cumulative_gas_used += gas.tx_gas_used();
+            info.gas_pool.consume(tx.gas_limit(), false, &gas);
             info.cumulative_da_bytes_used += tx_size;
             info.transaction_count += 1;
 
             // Calculate fees: effective_tip * gas_used
             let effective_tip = tx.effective_tip_per_gas(base_fee).unwrap_or_default();
-            info.total_fees += U256::from(effective_tip) * U256::from(gas_used);
+            info.total_fees += U256::from(effective_tip) * U256::from(gas.tx_gas_used());
 
             // Store the transaction bytes for ExecutableL2Data
             let mut tx_bytes = Vec::with_capacity(tx.encode_2718_len());
@@ -898,13 +918,10 @@ impl MorphPayloadBuilderCtx {
 /// Execution information collected during payload building.
 #[derive(Debug, Default)]
 struct ExecutionInfo {
-    /// Cumulative gas reported in transaction receipts and the block header.
+    /// Cumulative gas reported in transaction receipts.
     cumulative_gas_used: u64,
-    /// Gas unavailable to later transactions under Morph geth's block gas-pool rules.
-    ///
-    /// L1 messages contribute their full gas limit here, while regular transactions contribute
-    /// their actual gas used.
-    gas_pool_used: u64,
+    /// Gas unavailable to later transactions, tracked exactly as the block executor does.
+    gas_pool: BlockGasPool,
     /// Cumulative encoded L2 transaction bytes counted toward the DA packing cap.
     /// L1 messages are not included.
     cumulative_da_bytes_used: u64,
@@ -925,7 +942,7 @@ impl ExecutionInfo {
     fn new(next_l1_message_index: u64, max_da_block_size: Option<u64>) -> Self {
         Self {
             cumulative_gas_used: 0,
-            gas_pool_used: 0,
+            gas_pool: BlockGasPool::default(),
             cumulative_da_bytes_used: 0,
             total_fees: U256::ZERO,
             next_l1_message_index,
@@ -935,27 +952,27 @@ impl ExecutionInfo {
         }
     }
 
-    /// Returns true if the transaction would exceed remaining block gas or DA size.
-    ///
-    /// An overflowing sum counts as over the limit: wrapping would otherwise let a
-    /// transaction with an absurd gas limit through and produce an invalid block.
-    fn is_tx_over_limits(&self, tx_gas_limit: u64, tx_size: u64, block_gas_limit: u64) -> bool {
-        if self
-            .gas_pool_used
-            .checked_add(tx_gas_limit)
-            .is_none_or(|total_gas| total_gas > block_gas_limit)
-        {
-            return true;
-        }
+    /// Returns true if a pool transaction would exceed remaining block gas or DA size.
+    fn is_tx_over_limits(
+        &self,
+        version: &Version,
+        tx_gas_limit: u64,
+        tx_size: u64,
+        block_gas_limit: u64,
+    ) -> bool {
+        self.gas_pool
+            .check(version, block_gas_limit, tx_gas_limit, false)
+            .is_err()
+            || self.exceeds_da_limit(tx_size)
+    }
 
-        if let Some(da_limit) = self.max_da_block_size {
-            return self
-                .cumulative_da_bytes_used
+    /// Returns true when adding `tx_size` encoded L2 bytes would exceed the block DA limit.
+    fn exceeds_da_limit(&self, tx_size: u64) -> bool {
+        self.max_da_block_size.is_some_and(|limit| {
+            self.cumulative_da_bytes_used
                 .checked_add(tx_size)
-                .is_none_or(|total_da| total_da > da_limit);
-        }
-
-        false
+                .is_none_or(|total| total > limit)
+        })
     }
 }
 
@@ -1038,7 +1055,8 @@ where
         .saturating_to::<u64>();
 
     // Create breaker for early exit from pool transaction execution
-    let breaker = ctx.builder_config.breaker(block_gas_limit);
+    let min_tx_gas = min_tx_gas(builder.evm_env().version());
+    let breaker = ctx.builder_config.breaker(block_gas_limit, min_tx_gas);
 
     // Execute the supplied transactions (L1 messages must form a sequential prefix).
     let txs_all_started = Instant::now();
@@ -1072,7 +1090,7 @@ where
                 target: "payload_builder",
                 elapsed = ?breaker.elapsed(),
                 cumulative_gas_used = info.cumulative_gas_used,
-                gas_pool_used = info.gas_pool_used,
+                gas_pool_used = info.gas_pool.max_used(),
                 cumulative_da_bytes_used = info.cumulative_da_bytes_used,
                 tx_count = executed_txs.len(),
                 "breaker stopped pool execution, finalizing payload"
@@ -1224,6 +1242,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evm2::SpecId;
+    use reth_chainspec::MIN_TRANSACTION_GAS;
+    use reth_evm::GasOutput;
 
     // =========================================================================
     // ExecutionInfo tests
@@ -1233,7 +1254,7 @@ mod tests {
     fn test_execution_info_default() {
         let info = ExecutionInfo::default();
         assert_eq!(info.cumulative_gas_used, 0);
-        assert_eq!(info.gas_pool_used, 0);
+        assert_eq!(info.gas_pool, BlockGasPool::default());
         assert_eq!(info.cumulative_da_bytes_used, 0);
         assert_eq!(info.total_fees, U256::ZERO);
         assert_eq!(info.next_l1_message_index, 0);
@@ -1246,7 +1267,7 @@ mod tests {
         let info = ExecutionInfo::new(42, Some(720 * 1024));
         assert_eq!(info.next_l1_message_index, 42);
         assert_eq!(info.cumulative_gas_used, 0);
-        assert_eq!(info.gas_pool_used, 0);
+        assert_eq!(info.gas_pool, BlockGasPool::default());
         assert_eq!(info.cumulative_da_bytes_used, 0);
         assert_eq!(info.total_fees, U256::ZERO);
         assert_eq!(info.transaction_count, 0);
@@ -1269,69 +1290,87 @@ mod tests {
     // is_tx_over_limits tests
     // =========================================================================
 
+    /// A pool with `used` gas taken by regular transactions.
+    fn gas_pool(used: u64) -> BlockGasPool {
+        let mut pool = BlockGasPool::default();
+        pool.consume(0, false, &GasOutput::new(used, 0));
+        pool
+    }
+
+    /// Checks the limits under the rules of a fork without state gas.
+    fn is_tx_over_limits(
+        info: &ExecutionInfo,
+        tx_gas_limit: u64,
+        tx_size: u64,
+        block_gas_limit: u64,
+    ) -> bool {
+        let version = Version::base(SpecId::OSAKA);
+        info.is_tx_over_limits(version, tx_gas_limit, tx_size, block_gas_limit)
+    }
+
     #[test]
     fn test_is_tx_over_limits_within_gas() {
         let info = ExecutionInfo {
-            gas_pool_used: 100_000,
+            gas_pool: gas_pool(100_000),
             ..Default::default()
         };
         // tx_gas + gas_pool_used = 100_000 + 21_000 = 121_000, block limit = 30_000_000
-        assert!(!info.is_tx_over_limits(21_000, 100, 30_000_000));
+        assert!(!is_tx_over_limits(&info, 21_000, 100, 30_000_000));
     }
 
     #[test]
     fn test_is_tx_over_limits_exceeds_gas_limit() {
         let info = ExecutionInfo {
-            gas_pool_used: 29_990_000,
+            gas_pool: gas_pool(29_990_000),
             ..Default::default()
         };
         // tx_gas + gas_pool_used = 29_990_000 + 21_000 = 30_011_000 > 30_000_000
-        assert!(info.is_tx_over_limits(21_000, 100, 30_000_000));
+        assert!(is_tx_over_limits(&info, 21_000, 100, 30_000_000));
     }
 
     #[test]
     fn test_is_tx_over_limits_exactly_at_gas_limit() {
         let info = ExecutionInfo {
-            gas_pool_used: 29_979_000,
+            gas_pool: gas_pool(29_979_000),
             ..Default::default()
         };
         // tx_gas + gas_pool_used = 29_979_000 + 21_000 = 30_000_000 == block limit
         // Uses > comparison, so exactly at limit is NOT over
-        assert!(!info.is_tx_over_limits(21_000, 100, 30_000_000));
+        assert!(!is_tx_over_limits(&info, 21_000, 100, 30_000_000));
     }
 
     #[test]
     fn test_is_tx_over_limits_one_over_gas_limit() {
         let info = ExecutionInfo {
-            gas_pool_used: 29_979_001,
+            gas_pool: gas_pool(29_979_001),
             ..Default::default()
         };
         // tx_gas + gas_pool_used = 29_979_001 + 21_000 = 30_000_001 > 30_000_000
-        assert!(info.is_tx_over_limits(21_000, 100, 30_000_000));
+        assert!(is_tx_over_limits(&info, 21_000, 100, 30_000_000));
     }
 
     #[test]
     fn test_is_tx_over_limits_zero_gas_tx() {
         let info = ExecutionInfo::default();
-        assert!(!info.is_tx_over_limits(0, 0, 30_000_000));
+        assert!(!is_tx_over_limits(&info, 0, 0, 30_000_000));
     }
 
     #[test]
     fn test_is_tx_over_limits_zero_block_gas_limit() {
         let info = ExecutionInfo::default();
-        assert!(info.is_tx_over_limits(1, 0, 0));
+        assert!(is_tx_over_limits(&info, 1, 0, 0));
         // 0 > 0 is false
-        assert!(!info.is_tx_over_limits(0, 0, 0));
+        assert!(!is_tx_over_limits(&info, 0, 0, 0));
     }
 
     #[test]
     fn test_is_tx_over_limits_gas_sum_overflow() {
         let info = ExecutionInfo {
-            gas_pool_used: 1,
+            gas_pool: gas_pool(1),
             ..Default::default()
         };
         // Wrapping would yield 0 and wrongly report "fits"; overflow must count as over.
-        assert!(info.is_tx_over_limits(u64::MAX, 0, 30_000_000));
+        assert!(is_tx_over_limits(&info, u64::MAX, 0, 30_000_000));
     }
 
     #[test]
@@ -1342,9 +1381,11 @@ mod tests {
             ..Default::default()
         };
         // 700_000 + 40_000 = 740_000 > 737_280
-        assert!(info.is_tx_over_limits(21_000, 40_000, 30_000_000));
+        assert!(is_tx_over_limits(&info, 21_000, 40_000, 30_000_000));
         // 700_000 + 10_000 = 710_000 < 737_280
-        assert!(!info.is_tx_over_limits(21_000, 10_000, 30_000_000));
+        assert!(!is_tx_over_limits(&info, 21_000, 10_000, 30_000_000));
+        assert!(!is_tx_over_limits(&info, 21_000, 37_280, 30_000_000));
+        assert!(is_tx_over_limits(&info, 21_000, 37_281, 30_000_000));
     }
 
     #[test]
@@ -1354,7 +1395,7 @@ mod tests {
             max_da_block_size: None,
             ..Default::default()
         };
-        assert!(!info.is_tx_over_limits(21_000, 1_000, 30_000_000));
+        assert!(!is_tx_over_limits(&info, 21_000, 1_000, 30_000_000));
     }
 
     #[test]
@@ -1364,7 +1405,7 @@ mod tests {
             max_da_block_size: Some(720 * 1024),
             ..Default::default()
         };
-        assert!(info.is_tx_over_limits(21_000, u64::MAX, 30_000_000));
+        assert!(is_tx_over_limits(&info, 21_000, u64::MAX, 30_000_000));
     }
 
     // =========================================================================
@@ -1649,9 +1690,18 @@ mod tests {
         timestamp: u64,
         transactions: Vec<Bytes>,
     ) -> MorphPayloadBuilderCtx {
+        test_ctx_with_timestamp_txs_and_policy(timestamp, transactions, false)
+    }
+
+    fn test_ctx_with_timestamp_txs_and_policy(
+        timestamp: u64,
+        transactions: Vec<Bytes>,
+        no_tx_pool: bool,
+    ) -> MorphPayloadBuilderCtx {
         let mut rpc_attrs = morph_payload_types::MorphPayloadAttributes::default();
         rpc_attrs.inner.timestamp = timestamp;
         rpc_attrs.transactions = Some(transactions);
+        rpc_attrs.no_tx_pool = no_tx_pool;
         let attrs = MorphPayloadBuilderAttributes::try_new(
             B256::ZERO,
             rpc_attrs,
@@ -1669,7 +1719,7 @@ mod tests {
             cancel: Default::default(),
             best_payload: None,
             builder_config: MorphBuilderConfig::default(),
-            can_evict_from_pool: true,
+            can_evict_from_pool: !no_tx_pool,
             metrics: MorphPayloadBuilderMetrics::default(),
         }
     }
@@ -1897,7 +1947,7 @@ mod tests {
         };
         // Pre-Celadon, post-Jade timestamp on MORPH_MAINNET.
         let ctx = test_ctx_with_timestamp_and_txs(1_793_771_999, vec![]);
-        let breaker = ctx.builder_config.breaker(30_000_000);
+        let breaker = ctx.builder_config.breaker(30_000_000, MIN_TRANSACTION_GAS);
         let mut evicted = Vec::new();
 
         ctx.execute_pool_transactions_with_evictor(
@@ -1920,6 +1970,35 @@ mod tests {
             evicted.is_empty(),
             "fork-gated skip during reorg build must not evict from pool"
         );
+    }
+
+    #[test]
+    fn assembly_rejects_non_l1_supplied_transactions_before_execution() {
+        let tx = pool_tx(0, EXISTING, 0, 30_000).into_consensus();
+        let encoded_l2 = Bytes::from(tx.encoded_2718());
+        let valid_l1 = l1_message(0, EXISTING, 50_000);
+        let oversized_l1 = l1_message(0, EXISTING, 40_000_000);
+
+        for supplied in [
+            vec![encoded_l2.clone()],
+            vec![valid_l1, encoded_l2.clone()],
+            vec![oversized_l1, encoded_l2],
+        ] {
+            let mut info = ExecutionInfo::new(0, None);
+            let ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, supplied);
+            let mut builder = ScriptedBlockBuilder::new(Default::default());
+            let error = ctx
+                .execute_supplied_transactions(&mut builder, &mut info)
+                .expect_err("sequencer assembly must reject non-L1 supplied transactions");
+            assert!(
+                error
+                    .to_string()
+                    .contains("sequencer assembly only accepts L1 message transactions"),
+                "{error}"
+            );
+            assert_eq!(builder.executed_count, 0);
+            assert_eq!(info.cumulative_da_bytes_used, 0);
+        }
     }
 
     #[test]
@@ -1947,8 +2026,8 @@ mod tests {
             ))
             .encoded_2718(),
         );
-        // Pre-Celadon timestamp on MORPH_MAINNET.
-        let ctx = test_ctx_with_timestamp_and_txs(1_793_771_999, vec![encoded]);
+        // Pre-Celadon timestamp on MORPH_MAINNET under deterministic safe build (`no_tx_pool`).
+        let ctx = test_ctx_with_timestamp_txs_and_policy(1_793_771_999, vec![encoded], true);
         let mut builder = ScriptedBlockBuilder::new(std::collections::HashMap::new());
         let mut info = ExecutionInfo::default();
 
@@ -2122,7 +2201,7 @@ mod tests {
         };
         // Post-Celadon timestamp so MorphTx hardfork gates pass.
         let ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, vec![]);
-        let breaker = ctx.builder_config.breaker(30_000_000);
+        let breaker = ctx.builder_config.breaker(30_000_000, MIN_TRANSACTION_GAS);
         let mut evicted = Vec::new();
 
         ctx.execute_pool_transactions_with_evictor(
@@ -2188,7 +2267,7 @@ mod tests {
         let mut executed_txs = Vec::new();
         let mut ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, vec![]);
         ctx.can_evict_from_pool = false;
-        let breaker = ctx.builder_config.breaker(30_000_000);
+        let breaker = ctx.builder_config.breaker(30_000_000, MIN_TRANSACTION_GAS);
         let mut evicted = Vec::new();
 
         ctx.execute_pool_transactions_with_evictor(
@@ -2242,7 +2321,7 @@ mod tests {
             .expect("supplied L1 msg should execute");
         assert!(info.executed_senders.contains(&sender_l1));
 
-        let breaker = ctx.builder_config.breaker(30_000_000);
+        let breaker = ctx.builder_config.breaker(30_000_000, MIN_TRANSACTION_GAS);
         let mut evicted = Vec::new();
         ctx.execute_pool_transactions_with_evictor(
             &mut builder,
@@ -2274,7 +2353,7 @@ mod tests {
         let mut info = ExecutionInfo::default();
         let mut executed_txs = Vec::new();
         let ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, vec![]);
-        let breaker = ctx.builder_config.breaker(30_000_000);
+        let breaker = ctx.builder_config.breaker(30_000_000, MIN_TRANSACTION_GAS);
         let mut evicted = Vec::new();
         ctx.execute_pool_transactions_with_evictor(
             &mut builder,
@@ -2379,5 +2458,503 @@ mod tests {
             ctx.execute_supplied_transactions(&mut builder, &mut info)
                 .is_err()
         );
+    }
+    // =========================================================================
+    // Monteverde: separate execution and state gas
+    // =========================================================================
+
+    /// What the builder packed, together with what execution made of it.
+    struct Packed {
+        info: ExecutionInfo,
+        transactions: Vec<Bytes>,
+        output: BlockExecutionOutput<morph_primitives::MorphReceipt>,
+    }
+
+    /// Uses all the gas of a call.
+    const BURNER: Address = Address::repeat_byte(0xb0);
+    /// Writes a new storage slot for each caller.
+    const WRITER: Address = Address::repeat_byte(0xb1);
+    /// Clears a storage slot, which earns a refund. The slot is set for every test sender.
+    const CLEARER: Address = Address::repeat_byte(0xb2);
+    const EXISTING: Address = Address::repeat_byte(0xb3);
+    const L1_SENDER: Address = Address::repeat_byte(0x11);
+
+    fn monteverde_state() -> evm2::evm::InMemoryDB {
+        use evm2::{bytecode::Bytecode, evm::AccountInfo};
+
+        let mut db = evm2::evm::InMemoryDB::default();
+        for (address, code) in [
+            // JUMPDEST; PUSH0; JUMP
+            (BURNER, &[0x5b, 0x5f, 0x56][..]),
+            // PUSH1 1; CALLER; SSTORE
+            (WRITER, &[0x60, 0x01, 0x33, 0x55]),
+            // PUSH0; CALLER; SSTORE
+            (CLEARER, &[0x5f, 0x33, 0x55]),
+            (EXISTING, &[]),
+        ] {
+            let code = Bytecode::new_legacy(Bytes::copy_from_slice(code));
+            let account = AccountInfo::default().with_nonce(1).with_code(code);
+            db.insert_account_info(&address, account);
+        }
+        for index in 0..u8::MAX {
+            let sender = sender(index);
+            let balance = U256::from(10u128.pow(18));
+            db.insert_account_info(&sender, AccountInfo::default().with_balance(balance));
+            let slot = U256::from_be_bytes(sender.into_word().0);
+            db.insert_account_storage(&CLEARER, &slot, &U256::from(1));
+        }
+        db
+    }
+
+    fn sender(index: u8) -> Address {
+        Address::with_last_byte(index).create(0)
+    }
+
+    /// The first transaction of the sender with the given index. The gas price is different for
+    /// every sender, which makes the encodings unique.
+    fn pool_tx(
+        index: u8,
+        to: Address,
+        value: u64,
+        gas_limit: u64,
+    ) -> morph_txpool::MorphPooledTransaction {
+        use alloy_consensus::{Signed, TxLegacy};
+        use alloy_primitives::{Signature, TxKind};
+
+        let tx = MorphTxEnvelope::Legacy(Signed::new_unhashed(
+            TxLegacy {
+                chain_id: Some(1337),
+                gas_price: 1_000 + u128::from(index),
+                gas_limit,
+                to: TxKind::Call(to),
+                value: U256::from(value),
+                ..Default::default()
+            },
+            Signature::test_signature(),
+        ));
+        let tx = reth_primitives_traits::Recovered::new_unchecked(tx, sender(index));
+        let len = tx.encode_2718_len();
+        morph_txpool::MorphPooledTransaction::new(tx, len)
+    }
+
+    fn l1_message(queue_index: u64, to: Address, gas_limit: u64) -> Bytes {
+        use alloy_consensus::Sealable;
+
+        let message = morph_primitives::TxL1Msg {
+            queue_index,
+            gas_limit,
+            to,
+            value: U256::ZERO,
+            sender: L1_SENDER,
+            input: Bytes::new(),
+        };
+        MorphTxEnvelope::L1Msg(message.seal_slow())
+            .encoded_2718()
+            .into()
+    }
+
+    fn monteverde_evm_config() -> MorphEvmConfig {
+        let genesis = serde_json::from_value(serde_json::json!({
+            "config": {
+                "chainId": 1337,
+                "londonBlock": 0,
+                "bernoulliBlock": 0,
+                "curieBlock": 0,
+                "morph203Time": 0,
+                "viridianTime": 0,
+                "emeraldTime": 0,
+                "jadeForkTime": 0,
+                "celadonTime": 0,
+                "monteverdeTime": 0,
+                "morph": {}
+            },
+            "alloc": {}
+        }))
+        .unwrap();
+        MorphEvmConfig::new_with_default_factory(Arc::new(MorphChainSpec::from_genesis(genesis)))
+    }
+
+    fn parent_header(gas_limit: u64) -> SealedHeader<MorphHeader> {
+        let mut parent = MorphHeader::default();
+        parent.inner.gas_limit = gas_limit;
+        parent.inner.base_fee_per_gas = Some(1);
+        SealedHeader::seal_slow(parent)
+    }
+
+    /// A builder for the block after `parent` that runs transactions as the node does.
+    fn block_builder<'a>(
+        evm_config: &'a MorphEvmConfig,
+        parent: &'a SealedHeader<MorphHeader>,
+    ) -> impl BlockBuilder<
+        Primitives = morph_primitives::MorphPrimitives,
+        Executor = morph_evm::MorphBlockExecutor<'a>,
+    > {
+        let attributes = MorphNextBlockEnvAttributes {
+            inner: NextBlockEnvAttributes {
+                timestamp: 1_800_000_000,
+                suggested_fee_recipient: Address::ZERO,
+                prev_randao: B256::ZERO,
+                gas_limit: parent.gas_limit(),
+                withdrawals: None,
+                parent_beacon_block_root: None,
+                extra_data: Default::default(),
+                slot_number: None,
+            },
+            base_fee_per_gas: Some(1),
+        };
+        evm_config
+            .builder_for_next_block(monteverde_state(), parent, attributes)
+            .unwrap()
+    }
+
+    /// Fills a block on a Monteverde chain.
+    fn pack(
+        block_gas_limit: u64,
+        l1_messages: Vec<Bytes>,
+        pool: &[morph_txpool::MorphPooledTransaction],
+    ) -> Packed {
+        let evm_config = monteverde_evm_config();
+        let mut ctx = test_ctx_with_timestamp_and_txs(1_800_000_000, l1_messages);
+        ctx.evm_config = evm_config.clone();
+        let parent = parent_header(block_gas_limit);
+        let mut builder = block_builder(&evm_config, &parent);
+
+        let mut info = ExecutionInfo::new(0, None);
+        let mut transactions = ctx
+            .execute_supplied_transactions(&mut builder, &mut info)
+            .unwrap();
+        let min_tx_gas = min_tx_gas(builder.evm_env().version());
+        let breaker = ctx.builder_config.breaker(block_gas_limit, min_tx_gas);
+        ctx.execute_pool_transactions_with_evictor(
+            &mut builder,
+            &mut info,
+            &mut transactions,
+            ScriptedPoolTxs {
+                txs: pool.iter().cloned().collect(),
+                marked_invalid: Vec::new(),
+            },
+            &breaker,
+            || false,
+            |_| unreachable!(),
+        )
+        .unwrap();
+
+        // The builder has to know what is left of the block exactly as the executor does.
+        // Otherwise it would drop transactions that fit, or offer the executor ones that do not.
+        let version = *builder.evm_env().version();
+        let largest_fitting = |fits: &mut dyn FnMut(u64) -> bool| {
+            let (mut low, mut high) = (0, block_gas_limit + 1);
+            while high - low > 1 {
+                let middle = low + (high - low) / 2;
+                if fits(middle) {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        let by_builder = largest_fitting(&mut |gas_limit| {
+            let pool = &info.gas_pool;
+            pool.check(&version, block_gas_limit, gas_limit, false)
+                .is_ok()
+        });
+        let by_executor = largest_fitting(&mut |gas_limit| {
+            use reth_evm::BlockExecutor;
+            let executor = builder.executor_mut();
+            executor.validate_transaction_gas_limit(gas_limit).is_ok()
+        });
+        assert_eq!(by_builder, by_executor);
+
+        let output = reth_evm::BlockExecutor::finish(builder.into_executor()).unwrap();
+        assert!(output.result.gas_used <= block_gas_limit);
+        assert_eq!(output.result.receipts.len(), transactions.len());
+        Packed {
+            info,
+            transactions,
+            output,
+        }
+    }
+
+    /// The indices of the pool transactions that made it into the block.
+    fn packed_indices(
+        packed: &Packed,
+        pool: &[morph_txpool::MorphPooledTransaction],
+    ) -> Vec<usize> {
+        let is_packed = |tx: &morph_txpool::MorphPooledTransaction| {
+            let encoded = tx.clone().into_consensus().encoded_2718();
+            packed.transactions.iter().any(|tx| **tx == *encoded)
+        };
+        (0..pool.len())
+            .filter(|index| is_packed(&pool[*index]))
+            .collect()
+    }
+
+    #[test]
+    fn min_tx_gas_drops_with_monteverde() {
+        assert_eq!(min_tx_gas(Version::base(SpecId::OSAKA)), 21_000);
+        assert_eq!(min_tx_gas(Version::base(SpecId::AMSTERDAM)), 12_000);
+    }
+
+    #[test]
+    fn monteverde_block_fills_up_with_state_gas() {
+        let new_account = |index| Address::repeat_byte(index);
+        let pool = [
+            pool_tx(0, new_account(0xc0), 1, 204_600),
+            pool_tx(1, new_account(0xc1), 1, 204_600),
+            // Needs more state gas than the 32,800 that are left.
+            pool_tx(2, new_account(0xc2), 1, 204_600),
+            // Creates nothing, but its gas limit would allow it to.
+            pool_tx(3, EXISTING, 1, 32_801),
+            pool_tx(4, EXISTING, 1, 32_800),
+            pool_tx(5, EXISTING, 0, 15_000),
+        ];
+        let packed = pack(400_000, vec![], &pool);
+        assert_eq!(packed_indices(&packed, &pool), [0, 1, 4, 5]);
+        // 2 * 183,600 state gas against 3 * 21,000 + 15,000 execution gas.
+        assert_eq!(packed.output.result.gas_used, 367_200);
+        assert_eq!(packed.info.gas_pool.max_used(), 367_200);
+        assert_eq!(packed.info.cumulative_gas_used, 367_200 + 78_000);
+    }
+
+    #[test]
+    fn monteverde_block_fills_up_with_execution_gas() {
+        let pool = [
+            // Uses 16,777,216 of its 20 million gas, and leaves 13,222,784.
+            pool_tx(0, BURNER, 0, 20_000_000),
+            // More than is left, and below the cap that would limit it to less.
+            pool_tx(1, BURNER, 0, 13_222_785),
+            pool_tx(2, BURNER, 0, 13_200_000),
+            pool_tx(3, EXISTING, 0, 22_784),
+            // 7,784 are left, less than any transaction needs.
+            pool_tx(4, sender(4), 0, 12_000),
+        ];
+        let packed = pack(30_000_000, vec![], &pool);
+        assert_eq!(packed_indices(&packed, &pool), [0, 2, 3]);
+        assert_eq!(packed.output.result.gas_used, 29_992_216);
+    }
+
+    /// Below 12,000 gas the builder stops looking at the pool, above it even the smallest
+    /// transaction is still packed. It needed 21,000 before the fork.
+    #[test]
+    fn monteverde_block_has_room_for_a_12000_gas_transaction() {
+        let pool = [
+            pool_tx(0, BURNER, 0, 988_000),
+            pool_tx(1, sender(1), 0, 12_000),
+        ];
+        let packed = pack(1_000_000, vec![], &pool);
+        assert_eq!(packed_indices(&packed, &pool), [0, 1]);
+        assert_eq!(packed.output.result.gas_used, 1_000_000);
+    }
+
+    /// An L1 message takes its whole gas limit from the block, of both kinds of gas.
+    #[test]
+    fn monteverde_l1_messages_reserve_their_gas_limit() {
+        let pool = [
+            pool_tx(0, EXISTING, 0, 8_000_001),
+            pool_tx(1, EXISTING, 0, 8_000_000),
+        ];
+        let messages = vec![
+            l1_message(0, EXISTING, 20_000_000),
+            l1_message(1, EXISTING, 2_000_000),
+            // Rolls over to the next block.
+            l1_message(2, EXISTING, 8_000_001),
+        ];
+        let packed = pack(30_000_000, messages, &pool);
+        assert_eq!(packed.info.next_l1_message_index, 2);
+        assert_eq!(packed_indices(&packed, &pool), [1]);
+        // The header reports only what was used.
+        assert_eq!(packed.output.result.gas_used, 3 * 15_000);
+    }
+
+    #[test]
+    fn monteverde_assembly_validates_all_l1_queue_indices_before_rollover() {
+        let evm_config = monteverde_evm_config();
+        let supplied_l2 = |index: u8, gas_limit: u64| -> Bytes {
+            pool_tx(index, EXISTING, 0, gas_limit)
+                .into_consensus()
+                .encoded_2718()
+                .into()
+        };
+        let run = |block_gas_limit: u64, supplied: Vec<Bytes>, no_tx_pool: bool| {
+            let mut ctx =
+                test_ctx_with_timestamp_txs_and_policy(1_800_000_000, supplied, no_tx_pool);
+            ctx.evm_config = evm_config.clone();
+            let mut state = monteverde_state();
+            for tx in &ctx.attributes().transactions {
+                if !tx.value().is_l1_msg() {
+                    state.insert_account_info(
+                        &tx.value().signer(),
+                        evm2::evm::AccountInfo::default().with_balance(U256::from(10u128.pow(18))),
+                    );
+                }
+            }
+            let parent = parent_header(block_gas_limit);
+            let attributes = MorphNextBlockEnvAttributes {
+                inner: NextBlockEnvAttributes {
+                    timestamp: 1_800_000_000,
+                    suggested_fee_recipient: Address::ZERO,
+                    prev_randao: B256::ZERO,
+                    gas_limit: parent.gas_limit(),
+                    withdrawals: None,
+                    parent_beacon_block_root: None,
+                    extra_data: Default::default(),
+                    slot_number: None,
+                },
+                base_fee_per_gas: Some(1),
+            };
+            let mut builder = evm_config
+                .builder_for_next_block(state, &parent, attributes)
+                .unwrap();
+            let mut info = ExecutionInfo::new(0, None);
+            ctx.execute_supplied_transactions(&mut builder, &mut info)
+                .map(|txs| (txs, info))
+        };
+
+        // 1. Sequencer assembly (`!no_tx_pool`) rejects any supplied L2 transaction up front.
+        let err = run(
+            30_000_000,
+            vec![
+                l1_message(0, EXISTING, 25_000_000),
+                supplied_l2(0, 6_000_000),
+            ],
+            false,
+        )
+        .expect_err("supplied L2 tx during sequencer assembly must error");
+        assert!(
+            err.to_string()
+                .contains("sequencer assembly only accepts L1 message transactions"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Non-sequential L1 queue indices after an oversized L1 message are still rejected up
+        //    front during sequencer assembly rather than skipped by rollover.
+        let err = run(
+            30_000_000,
+            vec![
+                l1_message(0, EXISTING, 40_000_000),
+                l1_message(5, EXISTING, 50_000),
+            ],
+            false,
+        )
+        .expect_err("non-sequential L1 queue index after an oversized L1 message must fail");
+        assert!(
+            err.to_string().contains("invalid L1 message queue index"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Deterministic derivation (`no_tx_pool`) still validates structural ordering across the
+        //    entire supplied slice before failing on gas.
+        let err = run(
+            30_000_000,
+            vec![
+                l1_message(0, EXISTING, 40_000_000),
+                supplied_l2(0, 50_000),
+                l1_message(1, EXISTING, 50_000),
+            ],
+            true,
+        )
+        .expect_err("trailing L1 message after L2 tx must fail in deterministic build");
+        assert!(
+            err.to_string()
+                .contains("L1 message appears after regular transaction"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Valid sequential L1 messages during sequencer assembly execute the prefix that fits
+        //    and roll the oversized message and everything after it over to the next block.
+        let first_l1 = l1_message(0, EXISTING, 1_000_000);
+        let (executed, info) = run(
+            30_000_000,
+            vec![
+                first_l1.clone(),
+                l1_message(1, EXISTING, 40_000_000),
+                l1_message(2, EXISTING, 100_000),
+            ],
+            false,
+        )
+        .expect("oversized L1 suffix must roll over cleanly");
+        assert_eq!(info.next_l1_message_index, 1);
+        assert_eq!(executed, vec![first_l1]);
+    }
+
+    /// Whatever the pool holds, other nodes can execute the block the builder packs, and get the
+    /// same gas. The builder counts the tips of the gas that users pay for.
+    #[test]
+    fn monteverde_blocks_of_random_transactions_are_valid() {
+        use alloy_consensus::{TxReceipt, transaction::Transaction as _};
+        use alloy_eips::eip2718::Decodable2718;
+        use alloy_primitives::keccak256;
+        use reth_primitives_traits::Recovered;
+
+        let evm_config = monteverde_evm_config();
+        let (mut skipped, mut with_state_gas) = (0, 0);
+        for seed in 0..60u64 {
+            let random = |salt: &str, index: u64, end: u64| {
+                let hash = keccak256(format!("{salt}/{seed}/{index}"));
+                u64::from_be_bytes(hash[..8].try_into().unwrap()) % end
+            };
+            let messages = (0..random("messages", 0, 4))
+                .map(|i| {
+                    let to = [EXISTING, WRITER, BURNER][random("message", i, 3) as usize];
+                    l1_message(i, to, 100_000 + random("message gas", i, 200_000))
+                })
+                .collect();
+            let pool: Vec<_> = (0..40u8)
+                .map(|index| {
+                    let i = u64::from(index);
+                    let (to, value) = match random("target", i, 5) {
+                        0 => (Address::repeat_byte(0xc0).create(i), 1),
+                        1 => (WRITER, 0),
+                        2 => (CLEARER, 0),
+                        3 => (BURNER, 0),
+                        _ => (EXISTING, 0),
+                    };
+                    pool_tx(index, to, value, 21_000 + random("gas", i, 260_000))
+                })
+                .collect();
+            let block_gas_limit = 1_000_000 + random("block", 0, 2_000_000);
+
+            let packed = pack(block_gas_limit, messages, &pool);
+            let indices = packed_indices(&packed, &pool);
+            let receipts = &packed.output.result.receipts;
+            let l1_count = receipts.len() - indices.len();
+            skipped += pool.len() - indices.len();
+            with_state_gas +=
+                usize::from(packed.info.cumulative_gas_used > packed.output.result.gas_used);
+
+            let parent = parent_header(block_gas_limit);
+            let mut follower = block_builder(&evm_config, &parent);
+            for (position, encoded) in packed.transactions.iter().enumerate() {
+                let tx = MorphTxEnvelope::decode_2718_exact(encoded).unwrap();
+                let signer = match position.checked_sub(l1_count) {
+                    Some(position) => sender(indices[position] as u8),
+                    None => L1_SENDER,
+                };
+                follower
+                    .execute_transaction(Recovered::new_unchecked(tx, signer))
+                    .unwrap();
+            }
+            let output = reth_evm::BlockExecutor::finish(follower.into_executor()).unwrap();
+            assert_eq!(output.result, packed.output.result, "seed {seed}");
+
+            let mut tips = U256::ZERO;
+            for (position, index) in indices.iter().enumerate() {
+                let cumulative = |i: usize| receipts[i].cumulative_gas_used();
+                let position = l1_count + position;
+                let before = position.checked_sub(1).map_or(0, cumulative);
+                let tip = pool[*index].clone().into_consensus().gas_price().unwrap() - 1;
+                tips += U256::from(tip) * U256::from(cumulative(position) - before);
+            }
+            assert_eq!(packed.info.total_fees, tips, "seed {seed}");
+            assert_eq!(
+                packed.info.cumulative_gas_used,
+                receipts
+                    .last()
+                    .map_or(0, |receipt| receipt.cumulative_gas_used())
+            );
+        }
+        assert!(skipped > 100, "{skipped} transactions did not fit");
+        assert!(with_state_gas > 30, "{with_state_gas} blocks use state gas");
     }
 }

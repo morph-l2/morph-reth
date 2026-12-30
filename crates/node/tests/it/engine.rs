@@ -28,7 +28,7 @@ use reth_provider::{
 use super::helpers::{
     LOCAL_POLL_BUDGET, POLL_INTERVAL, assemble_l2_block, assemble_l2_block_v2,
     build_block_no_submit, canonical_block, canonical_snapshot, craft_and_try_import_block,
-    head_timestamp, import_l2_block, transaction_hashes, wait_until_pooled,
+    head_timestamp, import_l2_block, safe_data_from, transaction_hashes, wait_until_pooled,
 };
 
 /// Pre-Jade: a block with a wrong state root is still accepted.
@@ -765,22 +765,6 @@ async fn payload_builder_hash_matches_block_hash_with_nonzero_prev_randao() -> e
     );
 
     Ok(())
-}
-
-/// Recast a sequencer-assembled block as the `SafeL2Data` that derivation would reconstruct
-/// from an L1 batch: the same inputs, minus every execution output.
-///
-/// `parent_hash` is pinned so the follower reconstructs the block on the intended parent
-/// rather than on whatever its current head happens to be.
-fn safe_data_from(block: &ExecutableL2Data) -> SafeL2Data {
-    SafeL2Data {
-        number: block.number,
-        gas_limit: block.gas_limit,
-        base_fee_per_gas: block.base_fee_per_gas,
-        timestamp: block.timestamp,
-        transactions: block.transactions.clone(),
-        parent_hash: Some(block.parent_hash),
-    }
 }
 
 /// Hash of a raw encoded transaction.

@@ -1133,19 +1133,25 @@ async fn proof_history_reorg_replaces_old_branch() -> eyre::Result<()> {
     let nonce1 = nonce0 + 1;
     let tx_b1 = signed_transfer(0, nonce0, ACCOUNT1, 1_000)?;
     let tx_b2a = signed_transfer(0, nonce1, ACCOUNT1, 2_000)?;
-    let tx_b2b = signed_transfer(0, nonce1, ACCOUNT2, 3_000)?;
+    // Use sender 3 (distinct from ACCOUNT1 and ACCOUNT2) so `tx_b2b` can be admitted to the
+    // pool while block 2a is canonical and still execute cleanly on top of `block1_hash`.
+    let tx_b2b = signed_transfer(3, 0, ACCOUNT2, 3_000)?;
 
-    let mut p1 = morph_payload_types::AssembleL2BlockV2Params::new(genesis_hash, vec![tx_b1]);
+    let hash_b1 = env.node.rpc.inject_tx(tx_b1).await?;
+    let mut p1 = morph_payload_types::AssembleL2BlockV2Params::empty(genesis_hash);
     p1.timestamp = Some(now - 6);
     let block1: ExecutableL2Data = auth.request("engine_assembleL2BlockV2", (p1,)).await?;
     let block1_hash = block1.hash;
     let _: MorphHeader = auth.request("engine_newL2BlockV2", (block1,)).await?;
+    super::helpers::wait_until_evicted(&env.node, hash_b1).await?;
 
-    let mut p2a = morph_payload_types::AssembleL2BlockV2Params::new(block1_hash, vec![tx_b2a]);
+    let hash_b2a = env.node.rpc.inject_tx(tx_b2a).await?;
+    let mut p2a = morph_payload_types::AssembleL2BlockV2Params::empty(block1_hash);
     p2a.timestamp = Some(now - 4);
     let block2a: ExecutableL2Data = auth.request("engine_assembleL2BlockV2", (p2a,)).await?;
     let block2a_hash = block2a.hash;
     let _: MorphHeader = auth.request("engine_newL2BlockV2", (block2a,)).await?;
+    super::helpers::wait_until_evicted(&env.node, hash_b2a).await?;
     wait_for_proof_tip(&client, 2).await?;
 
     let balance_at_1 = get_verified_proof(&client, ACCOUNT1, vec![], "0x1")
@@ -1159,7 +1165,8 @@ async fn proof_history_reorg_replaces_old_branch() -> eyre::Result<()> {
     // No manual `unwind_history` here on purpose: the reorg notification alone has to
     // drive the revert. Poking storage first would let this test pass even if the ExEx
     // reorg path were broken.
-    let mut p2b = morph_payload_types::AssembleL2BlockV2Params::new(block1_hash, vec![tx_b2b]);
+    let _hash_b2b = env.node.rpc.inject_tx(tx_b2b).await?;
+    let mut p2b = morph_payload_types::AssembleL2BlockV2Params::empty(block1_hash);
     p2b.timestamp = Some(now - 2);
     let block2b: ExecutableL2Data = auth.request("engine_assembleL2BlockV2", (p2b,)).await?;
     assert_ne!(block2b.hash, block2a_hash);

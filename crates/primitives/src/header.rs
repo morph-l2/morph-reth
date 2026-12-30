@@ -139,7 +139,8 @@ impl BlockHeader for MorphHeader {
     }
 
     fn block_access_list_hash(&self) -> Option<B256> {
-        // EIP-7928 / Amsterdam fork field. Pre-Amsterdam Morph blocks do not carry it.
+        // No Morph fork has block access lists (EIP-7928), Monteverde included. Consensus reads
+        // the inner header to reject a block that carries the hash of one.
         None
     }
 
@@ -254,9 +255,8 @@ mod tests {
             excess_blob_gas: None,
             parent_beacon_block_root: None,
             requests_hash: None,
-            // Pre-Amsterdam morph headers carry no block-access-list hash and
-            // no PoS slot number. Both fields were introduced upstream in
-            // alloy 2.0 / EIP-7928.
+            // No Morph fork has block access lists or PoS slot numbers. Both fields
+            // were introduced upstream in alloy 2.0 / EIP-7928.
             block_access_list_hash: None,
             slot_number: None,
         }

@@ -52,6 +52,7 @@ thiserror.workspace = true
 [dev-dependencies]
 morph-txpool.workspace = true
 reth-trie-common.workspace = true
+serde_json.workspace = true
 
 [features]
 default = []

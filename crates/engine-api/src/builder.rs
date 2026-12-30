@@ -9,14 +9,14 @@ use alloy_consensus::{
     BlockHeader, EMPTY_OMMER_ROOT_HASH, Header, proofs::calculate_transaction_root,
 };
 use alloy_eips::eip2718::Decodable2718;
-use alloy_primitives::{Address, B64, B256, Sealable};
+use alloy_primitives::{Address, B64, B256, Bytes, Sealable};
 use alloy_rpc_types_engine::{PayloadAttributes, PayloadStatus, PayloadStatusEnum};
 use morph_chainspec::{MorphChainSpec, MorphHardforks};
 use morph_payload_types::{
     AssembleL2BlockParams, AssembleL2BlockV2Params, ExecutableL2Data, GenericResponse,
     MorphBuiltPayload, MorphExecutionData, MorphPayloadTypes, SafeL2Data,
 };
-use morph_primitives::{Block, BlockBody, MorphHeader, MorphTxEnvelope};
+use morph_primitives::{Block, BlockBody, L1_TX_TYPE_ID, MorphHeader, MorphTxEnvelope};
 use parking_lot::RwLock;
 use reth_payload_builder::{BuildNewPayload, PayloadBuilderHandle};
 #[cfg(test)]
@@ -118,6 +118,33 @@ impl TxPoolPolicy {
     const fn no_tx_pool(self) -> bool {
         matches!(self, Self::Exclude)
     }
+}
+
+/// Rejects empty or non-L1-message entries in `transactions` by inspecting only the leading
+/// EIP-2718 byte (`0x7e` for [`L1_TX_TYPE_ID`]; legacy RLP lists start with `0xc0..=0xff` and all
+/// other typed transactions start with their own 1-byte type ID).
+///
+/// Full RLP decoding of `0x7e`-prefixed entries happens once in
+/// [`morph_payload_types::MorphPayloadBuilderAttributes::try_new`].
+fn validate_assembly_supplied_transactions(transactions: &[Bytes]) -> EngineApiResult<()> {
+    for (index, tx_bytes) in transactions.iter().enumerate() {
+        match tx_bytes.first().copied() {
+            Some(L1_TX_TYPE_ID) => {}
+            Some(_) => {
+                return Err(MorphEngineApiError::InvalidTransaction {
+                    index,
+                    message: "sequencer assembly only accepts L1 message transactions".to_string(),
+                });
+            }
+            None => {
+                return Err(MorphEngineApiError::InvalidTransaction {
+                    index,
+                    message: "empty transaction bytes".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Chooses the timestamp of a payload built on a parent with timestamp `parent_timestamp`.
@@ -840,6 +867,15 @@ impl<Provider> RealMorphL2EngineApi<Provider> {
             });
         }
 
+        // Sequencer assembly (`engine_assembleL2Block` / `engine_assembleL2BlockV2`) only accepts
+        // L1 messages as caller-supplied transactions; L2 transactions must come from the txpool.
+        // Checking the 1-byte EIP-2718 type prefix (`0x7e`) rejects non-L1 transactions at the RPC
+        // boundary with an explicit `-32002` error and zero extra RLP decoding, leaving the single
+        // full RLP decode to `MorphPayloadBuilderAttributes::try_new`.
+        if tx_pool_policy == TxPoolPolicy::Include {
+            validate_assembly_supplied_transactions(&params.transactions)?;
+        }
+
         // 3. Build payload attributes.
         let timestamp = payload_timestamp(
             params.timestamp,
@@ -1113,8 +1149,7 @@ impl<Provider> RealMorphL2EngineApi<Provider> {
                 blob_gas_used: None,
                 excess_blob_gas: None,
                 requests_hash: None,
-                // Pre-Amsterdam Morph blocks do not carry a block-access-list hash,
-                // and there is no PoS slot number.
+                // No Morph fork has block access lists or PoS slot numbers.
                 block_access_list_hash: None,
                 slot_number: None,
             },
@@ -1671,5 +1706,41 @@ mod tests {
             payload_timestamp(None, parent_timestamp, false, TxPoolPolicy::Include),
             parent_timestamp + 1
         );
+    }
+
+    #[test]
+    fn test_validate_assembly_supplied_transactions_checks_eip2718_type_byte() {
+        assert!(validate_assembly_supplied_transactions(&[]).is_ok());
+        assert!(
+            validate_assembly_supplied_transactions(&[
+                Bytes::from_static(&[L1_TX_TYPE_ID, 0xc0]),
+                Bytes::from_static(&[L1_TX_TYPE_ID, 0xc1, 0x80]),
+            ])
+            .is_ok()
+        );
+
+        let err = validate_assembly_supplied_transactions(&[Bytes::new()]).unwrap_err();
+        assert!(matches!(
+            err,
+            MorphEngineApiError::InvalidTransaction { index: 0, ref message }
+                if message == "empty transaction bytes"
+        ));
+
+        // Legacy (`0xf8`), EIP-2930 (`0x01`), EIP-1559 (`0x02`), EIP-7702 (`0x04`), MorphTx (`0x7f`)
+        for first_byte in [0xf8, 0x01, 0x02, 0x04, 0x7f] {
+            let err = validate_assembly_supplied_transactions(&[
+                Bytes::from_static(&[L1_TX_TYPE_ID, 0xc0]),
+                Bytes::from(vec![first_byte, 0xc0]),
+            ])
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    MorphEngineApiError::InvalidTransaction { index: 1, ref message }
+                        if message.contains("sequencer assembly only accepts L1 message transactions")
+                ),
+                "first_byte={first_byte:#x}, err={err}"
+            );
+        }
     }
 }

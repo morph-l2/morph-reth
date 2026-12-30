@@ -61,6 +61,17 @@ pub enum MorphTxError {
         value: U256,
     },
 
+    /// The gas limit does not cover the account that the transaction creates for its sender.
+    ///
+    /// Not `IntrinsicGasTooLow`, which penalizes the peer: whether the sender has an account
+    /// depends on the state, and the peer can be at another block.
+    NewSenderGasTooLow {
+        /// The gas limit of the transaction.
+        gas_limit: u64,
+        /// The gas it needs before it runs, including the account.
+        required: u64,
+    },
+
     /// The token's balanceOf call reverted or returned malformed data.
     TokenBalanceQueryFailed {
         /// Token whose balance could not be evaluated.
@@ -123,6 +134,16 @@ impl fmt::Display for MorphTxError {
                     "insufficient ETH balance for transaction value: balance {balance}, value {value}"
                 )
             }
+            Self::NewSenderGasTooLow {
+                gas_limit,
+                required,
+            } => {
+                write!(
+                    f,
+                    "gas limit {gas_limit} is too low: the first transaction of an account that \
+                     holds only tokens also pays for creating the account, {required} gas in all"
+                )
+            }
             Self::TokenBalanceQueryFailed { token_id } => {
                 write!(f, "balanceOf failed for token ID {token_id}")
             }
@@ -158,6 +179,8 @@ impl PoolTransactionError for MorphTxError {
             | Self::TokenBalanceQueryFailed { .. } => false,
             // Insufficient balance or fee limit - normal validation failure
             Self::InsufficientTokenBalance { .. } | Self::InsufficientEthForValue { .. } => false,
+            // Depends on whether the sender has an account in the state we validate against
+            Self::NewSenderGasTooLow { .. } => false,
         }
     }
 
@@ -312,6 +335,15 @@ mod tests {
         assert!(!MorphTxError::InvalidPriceRatio { token_id: 1 }.is_bad_transaction());
         assert!(!MorphTxError::InvalidTokenScale { token_id: 1 }.is_bad_transaction());
         assert!(!MorphTxError::TokenBalanceQueryFailed { token_id: 1 }.is_bad_transaction());
+
+        // The sender may have an account at the block the peer is at = not bad
+        assert!(
+            !MorphTxError::NewSenderGasTooLow {
+                gas_limit: 1,
+                required: 2,
+            }
+            .is_bad_transaction()
+        );
     }
 
     #[test]
@@ -332,6 +364,10 @@ mod tests {
             MorphTxError::InsufficientEthForValue {
                 balance: U256::from(5u64),
                 value: U256::from(10u64),
+            },
+            MorphTxError::NewSenderGasTooLow {
+                gas_limit: 21_000,
+                required: 198_600,
             },
             MorphTxError::InvalidFormat {
                 reason: "bad version".into(),

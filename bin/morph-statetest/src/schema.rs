@@ -444,9 +444,10 @@ pub fn parse_fork(name: &str) -> Result<MorphHardfork, SchemaError> {
         "viridian" | "prague" => Ok(MorphHardfork::Viridian),
         "emerald" => Ok(MorphHardfork::Emerald),
         "jade" => Ok(MorphHardfork::Jade),
-        // OSAKA is the spec level of the latest Morph fork, so the generic
-        // Ethereum name maps to it (matches `MorphHardfork::from(SpecId::OSAKA)`).
+        // A generic Ethereum name maps to the latest Morph fork at that spec level
+        // (matches `MorphHardfork::from(SpecId)`).
         "celadon" | "osaka" => Ok(MorphHardfork::Celadon),
+        "monteverde" | "amsterdam" => Ok(MorphHardfork::Monteverde),
         "cancun" => Ok(MorphHardfork::Morph203),
         _ => Err(SchemaError::UnknownFork(name.to_string())),
     }
@@ -651,9 +652,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_fork_maps_celadon_and_osaka() {
+    fn parse_fork_maps_morph_and_ethereum_names() {
         assert_eq!(parse_fork("Celadon").unwrap(), MorphHardfork::Celadon);
         assert_eq!(parse_fork("osaka").unwrap(), MorphHardfork::Celadon);
+        assert_eq!(parse_fork("Monteverde").unwrap(), MorphHardfork::Monteverde);
+        assert_eq!(parse_fork("Amsterdam").unwrap(), MorphHardfork::Monteverde);
         assert_eq!(parse_fork("jade").unwrap(), MorphHardfork::Jade);
     }
 

@@ -86,7 +86,7 @@ use reth_evm_ethereum::EthBlockExecutionCtx;
 // Re-export types that surface in `BlockExecutorFactory` associated types so
 // downstream crates can name them. They are constructed via the factory.
 use crate::block::DefaultMorphReceiptBuilder;
-pub use crate::block::{MorphBlockExecutor, MorphTxResult, morph_invalid_tx_error};
+pub use crate::block::{BlockGasPool, MorphBlockExecutor, MorphTxResult, morph_invalid_tx_error};
 use morph_chainspec::MorphChainSpec;
 
 pub use morph_revm::{MorphBlockEnv, MorphEvmEnv, MorphEvmTypes, MorphInvalidTransaction};

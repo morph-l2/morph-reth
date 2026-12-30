@@ -2,11 +2,14 @@
 //!
 //! This module provides block execution functionality for Morph, including:
 //! - [`MorphBlockExecutor`]: The main block executor
+//! - [`BlockGasPool`]: The gas a block has left for more transactions
 //! - [`MorphReceiptBuilder`]: Receipt construction for transactions
 
+mod gas;
 mod receipt;
 mod simulate;
 
+pub use gas::BlockGasPool;
 pub(crate) use receipt::{
     DefaultMorphReceiptBuilder, MorphReceiptBuilder, MorphReceiptBuilderCtx, MorphReceiptTxFields,
 };
@@ -15,7 +18,7 @@ use crate::evm::MorphEvm;
 use alloy_consensus::{Transaction, transaction::TxHashRef};
 use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
 use alloy_primitives::{Address, B256};
-use evm2::{AnyError, TxResultWithState, evm::Bal, registry::HandlerError};
+use evm2::{AnyError, EvmFeatures, TxResultWithState, evm::Bal, registry::HandlerError};
 use morph_primitives::{MorphReceipt, MorphTxEnvelope, MorphTxType};
 use morph_revm::{
     L1_GAS_PRICE_ORACLE_ADDRESS, MorphEvmTypes, MorphInvalidTransaction, TokenFeeInfo,
@@ -172,13 +175,15 @@ pub struct MorphBlockExecutor<'a> {
     receipt_builder: DefaultMorphReceiptBuilder,
     /// Receipts of executed transactions
     receipts: Vec<MorphReceipt>,
-    /// Total gas used by executed transactions
+    /// Sum of the gas transactions paid for, as receipts report it.
     gas_used: u64,
+    /// Execution gas of the block. Counted before refunds from Monteverde on (EIP-7778), and equal
+    /// to `gas_used` until then.
+    execution_gas_used: u64,
+    /// State gas of the block (EIP-8037). Zero before Monteverde.
+    state_gas_used: u64,
     /// Gas unavailable to later transactions in this block.
-    ///
-    /// Unlike receipt gas, L1 messages reserve their full gas limit because Morph geth does not
-    /// return their unused gas to the block gas pool.
-    gas_pool_used: u64,
+    gas_pool: BlockGasPool,
     /// Accumulated state changes of the block.
     block_state: BlockState,
     state_update_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
@@ -201,10 +206,37 @@ impl<'a> MorphBlockExecutor<'a> {
             receipt_builder,
             receipts: Vec::with_capacity(tx_count_hint.unwrap_or_default()),
             gas_used: 0,
-            gas_pool_used: 0,
+            execution_gas_used: 0,
+            state_gas_used: 0,
+            gas_pool: BlockGasPool::default(),
             block_state: BlockState::new(),
             state_update_hook: None,
         }
+    }
+
+    /// Checks that the block has enough gas left for a transaction.
+    ///
+    /// Receipt gas cannot be used here: L1 messages report their actual execution cost in receipts
+    /// but reserve their full gas limit for block packing.
+    fn validate_block_gas_left(
+        &self,
+        tx_gas_limit: u64,
+        is_l1_msg: bool,
+    ) -> Result<(), BlockExecutionError> {
+        self.gas_pool
+            .check(
+                self.evm.version(),
+                self.evm.block().gas_limit.saturating_to(),
+                tx_gas_limit,
+                is_l1_msg,
+            )
+            .map_err(|block_available_gas| {
+                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    transaction_gas_limit: tx_gas_limit,
+                    block_available_gas,
+                }
+                .into()
+            })
     }
 
     /// Extract MorphTx-specific fields for MorphTx (0x7F) transactions.
@@ -316,10 +348,9 @@ impl<'a> BlockExecutor for MorphBlockExecutor<'a> {
         self.evm.state_mut().set_bal_index(index);
     }
 
-    fn enable_block_access_list_builder(&mut self) {
-        self.evm.state_mut().enable_bal_builder();
-        self.evm.state_mut().reset_bal_index();
-    }
+    /// Does nothing: no Morph fork has block access lists (EIP-7928), so recording one would be
+    /// wasted work on whichever path asked for it.
+    fn enable_block_access_list_builder(&mut self) {}
 
     fn take_block_access_list(&mut self) -> Option<BlockAccessList> {
         self.evm.state_mut().take_bal_builder().map(Into::into)
@@ -350,29 +381,14 @@ impl<'a> BlockExecutor for MorphBlockExecutor<'a> {
         self.block_state.into_bundle()
     }
 
+    /// Checks a gas limit as that of a regular transaction. This is exact for all of them and
+    /// lenient for L1 messages above the execution gas cap, whose type is unknown here; executing
+    /// one checks it again with its type.
     fn validate_transaction_gas_limit(
         &mut self,
         gas_limit: u64,
     ) -> Result<(), BlockExecutionError> {
-        // Validate gas limit against the geth-compatible block gas pool. Receipt gas cannot be
-        // used here: L1 messages report their actual execution cost in receipts but reserve
-        // their full gas limit for block packing.
-        let block_available_gas = self
-            .evm
-            .block()
-            .gas_limit
-            .saturating_to::<u64>()
-            .saturating_sub(self.gas_pool_used);
-        if gas_limit > block_available_gas {
-            return Err(
-                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                    transaction_gas_limit: gas_limit,
-                    block_available_gas,
-                }
-                .into(),
-            );
-        }
-        Ok(())
+        self.validate_block_gas_left(gas_limit, false)
     }
 
     fn execute_transaction_without_commit(
@@ -380,7 +396,7 @@ impl<'a> BlockExecutor for MorphBlockExecutor<'a> {
         transaction: impl ExecutorTx<Self>,
     ) -> Result<Self::TransactionResultWithState, BlockExecutionError> {
         let (mut transaction, tx) = transaction.into_parts();
-        self.validate_transaction_gas_limit(tx.tx().gas_limit())?;
+        self.validate_block_gas_left(tx.tx().gas_limit(), tx.tx().is_l1_msg())?;
 
         if simulate::needs_simulated_l1_encoding(self.evm.version(), transaction.rlp_bytes.as_ref())
         {
@@ -413,17 +429,20 @@ impl<'a> BlockExecutor for MorphBlockExecutor<'a> {
             ..
         } = result;
 
-        let gas_used = result.tx_gas_used();
-        self.gas_used += gas_used;
-
-        // Morph geth's L1-message path deducts the full transaction gas limit from GasPool and
-        // deliberately skips the refund path. Regular transactions return unused gas, so their
-        // net gas-pool charge is the actual gas used.
-        self.gas_pool_used += if input.is_l1_msg {
-            input.gas_limit
+        let gas = if self.evm.version().feature(EvmFeatures::EIP8037) {
+            GasOutput::new_with_regular(
+                result.tx_gas_used(),
+                result.execution_gas_spent(),
+                result.state_gas_spent(),
+            )
         } else {
-            gas_used
+            GasOutput::new(result.tx_gas_used(), 0)
         };
+        self.gas_used += gas.tx_gas_used();
+        self.execution_gas_used += gas.regular_gas_used();
+        self.state_gas_used += gas.state_gas_used();
+        self.gas_pool
+            .consume(input.gas_limit, input.is_l1_msg, &gas);
 
         let morph_tx_fields = match input.morph_tx_fields {
             Some(fields) => {
@@ -455,8 +474,7 @@ impl<'a> BlockExecutor for MorphBlockExecutor<'a> {
         self.evm.state_mut().set_pending_state(pending_state);
         self.evm.state_mut().commit_transaction();
 
-        // Morph is pre-EIP-8037, so all gas is regular gas (no state-gas tracking).
-        Ok(GasOutput::new(gas_used, 0))
+        Ok(gas)
     }
 
     fn receipts(&self) -> &[Self::Receipt] {
@@ -472,7 +490,8 @@ impl<'a> BlockExecutor for MorphBlockExecutor<'a> {
                 BlockExecutionResult {
                     receipts: self.receipts,
                     requests: Default::default(),
-                    gas_used: self.gas_used,
+                    // The header reports the scarcer kind of gas (EIP-8037).
+                    gas_used: self.execution_gas_used.max(self.state_gas_used),
                     blob_gas_used: 0,
                 },
                 self.block_state.into_bundle(),
@@ -486,9 +505,12 @@ impl<'a> BlockExecutor for MorphBlockExecutor<'a> {
 mod tests {
     use super::*;
     use crate::{MorphEvmConfig, evm::MorphEvmFactory};
-    use alloy_consensus::{Sealed, Signed, TxLegacy};
+    use alloy_consensus::{Sealed, Signed, TxLegacy, TxReceipt};
     use alloy_primitives::{Bytes, Signature, TxKind, U256};
-    use evm2::evm::{AccountInfo, InMemoryDB};
+    use evm2::{
+        bytecode::Bytecode,
+        evm::{AccountInfo, InMemoryDB},
+    };
     use morph_chainspec::{MorphChainSpec, hardfork::MorphHardfork};
     use morph_primitives::TxL1Msg;
     use morph_revm::{MorphBlockEnv, MorphTxEnv, morph_evm_env};
@@ -544,14 +566,18 @@ mod tests {
     }
 
     fn legacy_tx(tx_seq: u64, gas_limit: u64) -> MorphTxEnvelope {
+        value_tx(tx_seq, gas_limit, TARGET, 0)
+    }
+
+    fn value_tx(tx_seq: u64, gas_limit: u64, to: Address, value: u64) -> MorphTxEnvelope {
         MorphTxEnvelope::Legacy(Signed::new_unhashed(
             TxLegacy {
                 chain_id: Some(1337),
                 nonce: tx_seq,
                 gas_price: 1,
                 gas_limit,
-                to: TxKind::Call(TARGET),
-                value: U256::ZERO,
+                to: TxKind::Call(to),
+                value: U256::from(value),
                 input: Bytes::new(),
             },
             Signature::test_signature(),
@@ -579,10 +605,14 @@ mod tests {
     }
 
     fn evm_with_gas_limit(db: InMemoryDB, gas_limit: u64) -> MorphEvm<'static> {
+        evm_with_spec(MorphHardfork::default(), db, gas_limit)
+    }
+
+    fn evm_with_spec(spec: MorphHardfork, db: InMemoryDB, gas_limit: u64) -> MorphEvm<'static> {
         MorphEvm::new(
             db,
             morph_evm_env(
-                MorphHardfork::default(),
+                spec,
                 1337,
                 gas_limit,
                 MorphBlockEnv {
@@ -643,6 +673,184 @@ mod tests {
         assert_eq!(executor.receipts().len(), 2);
         let output = executor.finish().unwrap();
         assert_eq!(output.result.gas_used, 42_000);
+    }
+
+    /// An executor on Monteverde whose [`TARGET`] exists and runs `code`.
+    fn monteverde_executor(gas_limit: u64, code: &'static [u8]) -> MorphBlockExecutor<'static> {
+        executor_with_code(MorphHardfork::Monteverde, gas_limit, code)
+    }
+
+    fn executor_with_code(
+        spec: MorphHardfork,
+        gas_limit: u64,
+        code: &'static [u8],
+    ) -> MorphBlockExecutor<'static> {
+        let mut db = funded_db();
+        db.insert_account_info(
+            &TARGET,
+            AccountInfo::default()
+                .with_nonce(1)
+                .with_code(Bytecode::new_legacy(Bytes::from_static(code))),
+        );
+        db.insert_account_storage(&TARGET, &U256::from(9), &U256::from(1));
+        let evm = evm_with_spec(spec, db, gas_limit);
+        MorphBlockExecutor::new(evm, DefaultMorphReceiptBuilder, None)
+    }
+
+    fn available_gas(error: BlockExecutionError) -> u64 {
+        match error {
+            BlockExecutionError::Validation(
+                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    block_available_gas,
+                    ..
+                },
+            ) => block_available_gas,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Three transfers, of which the first creates an account. The receipts add up to 246,600 gas,
+    /// but the block used 63,000 execution gas and 183,600 state gas.
+    #[test]
+    fn monteverde_header_reports_the_scarcer_gas() {
+        let mut executor = monteverde_executor(1_000_000, &[]);
+        let new_account = Address::with_last_byte(0xcc);
+        let mut outputs = Vec::new();
+        for (nonce, to) in [new_account, TARGET, TARGET].into_iter().enumerate() {
+            let tx = value_tx(nonce as u64, 300_000, to, 1);
+            outputs.push(executor.execute_transaction(executable(tx)).unwrap());
+        }
+        assert_eq!(
+            outputs,
+            [
+                GasOutput::new_with_regular(204_600, 21_000, 183_600),
+                GasOutput::new(21_000, 0),
+                GasOutput::new(21_000, 0),
+            ]
+        );
+        let cumulative: Vec<_> = executor
+            .receipts()
+            .iter()
+            .map(|receipt| receipt.cumulative_gas_used())
+            .collect();
+        assert_eq!(cumulative, [204_600, 225_600, 246_600]);
+        assert_eq!(executor.finish().unwrap().result.gas_used, 183_600);
+    }
+
+    /// EIP-7778: a refund for clearing a slot no longer lowers the gas of the block. Until then
+    /// the header is the sum of what the receipts report, refunds included.
+    #[test]
+    fn monteverde_header_ignores_refunds() {
+        for (spec, paid, in_header) in [
+            (MorphHardfork::Celadon, 21_205, 21_205),
+            (MorphHardfork::Monteverde, 21_684, 27_105),
+        ] {
+            // PUSH0; PUSH1 9; SSTORE
+            let mut executor = executor_with_code(spec, 1_000_000, &[0x5f, 0x60, 0x09, 0x55]);
+            let gas = executor
+                .execute_transaction(executable(legacy_tx(0, 300_000)))
+                .unwrap();
+            assert_eq!(gas, GasOutput::new_with_regular(paid, in_header, 0));
+            assert_eq!(executor.receipts()[0].cumulative_gas_used(), paid);
+            assert_eq!(executor.finish().unwrap().result.gas_used, in_header);
+        }
+    }
+
+    /// State gas that fills most of the block leaves room for execution, but only for
+    /// transactions whose gas limit could not turn into more state gas than there is room for.
+    #[test]
+    fn monteverde_block_can_run_out_of_state_gas() {
+        let mut executor = monteverde_executor(204_600, &[]);
+        let new_account = value_tx(0, 204_600, Address::with_last_byte(0xcc), 1);
+        executor
+            .execute_transaction(executable(new_account))
+            .unwrap();
+        let error = executor
+            .execute_transaction(executable(value_tx(1, 21_001, TARGET, 1)))
+            .unwrap_err();
+        assert_eq!(available_gas(error), 21_000);
+        // 21,000 execution gas are used, and this uses as much again.
+        executor
+            .execute_transaction(executable(value_tx(1, 21_000, TARGET, 1)))
+            .unwrap();
+        assert_eq!(executor.finish().unwrap().result.gas_used, 183_600);
+    }
+
+    #[test]
+    fn monteverde_block_can_run_out_of_execution_gas() {
+        // JUMPDEST; PUSH0; JUMP
+        let mut executor = monteverde_executor(30_000_000, &[0x5b, 0x5f, 0x56]);
+        // Two transactions that would use all their gas, one after the other.
+        executor
+            .execute_transaction(executable(legacy_tx(0, 30_000_000)))
+            .unwrap();
+        let left = 30_000_000 - 16_777_216;
+        let error = executor
+            .execute_transaction(executable(legacy_tx(1, left + 1)))
+            .unwrap_err();
+        assert_eq!(available_gas(error), left);
+        executor
+            .execute_transaction(executable(legacy_tx(1, left)))
+            .unwrap();
+        assert_eq!(executor.finish().unwrap().result.gas_used, 30_000_000);
+    }
+
+    /// L1 messages may use more execution gas than the cap, so their whole gas limit has to fit
+    /// that dimension too. Their unused gas is lost to the block but not reported by the header.
+    #[test]
+    fn monteverde_l1_message_reserves_both_dimensions() {
+        let mut executor = monteverde_executor(30_000_000, &[]);
+        let gas = executor
+            .execute_transaction(executable(l1_msg_tx(0, 12_000_000)))
+            .unwrap();
+        assert_eq!(gas, GasOutput::new(15_000, 0));
+
+        let error = executor
+            .execute_transaction(executable(l1_msg_tx(1, 18_000_001)))
+            .unwrap_err();
+        assert_eq!(available_gas(error), 18_000_000);
+        executor
+            .execute_transaction(executable(l1_msg_tx(1, 17_990_000)))
+            .unwrap();
+        let error = executor
+            .execute_transaction(executable(legacy_tx(2, 15_000)))
+            .unwrap_err();
+        assert_eq!(available_gas(error), 10_000);
+        assert_eq!(executor.finish().unwrap().result.gas_used, 30_000);
+    }
+
+    /// The engine checks gas limits without knowing the transaction type. That must not reject
+    /// what execution accepts, nor let execution accept more.
+    #[test]
+    fn monteverde_untyped_gas_limit_check_is_the_one_of_regular_transactions() {
+        let mut executor = monteverde_executor(30_000_000, &[0x5b, 0x5f, 0x56]);
+        executor
+            .execute_transaction(executable(legacy_tx(0, 13_000_000)))
+            .unwrap();
+        // 17,000,000 execution gas are left: enough for the cap, not for all of an L1 message.
+        assert!(executor.validate_transaction_gas_limit(20_000_000).is_ok());
+        let error = executor
+            .execute_transaction(executable(l1_msg_tx(0, 20_000_000)))
+            .unwrap_err();
+        assert_eq!(available_gas(error), 17_000_000);
+        assert!(executor.validate_transaction_gas_limit(30_000_001).is_err());
+    }
+
+    /// Monteverde takes over Amsterdam's EVM rules without its block access lists.
+    #[test]
+    fn block_access_lists_are_never_recorded() {
+        for spec in [MorphHardfork::Celadon, MorphHardfork::Monteverde] {
+            let evm = evm_with_spec(spec, funded_db(), 1_000_000);
+            let mut executor = MorphBlockExecutor::new(evm, DefaultMorphReceiptBuilder, None);
+            executor.enable_block_access_list_builder();
+            executor
+                .execute_transaction(executable(legacy_tx(0, 100_000)))
+                .unwrap();
+            assert!(executor.evm().state().bal_builder().is_none());
+            assert_eq!(executor.take_block_access_list(), None);
+            let (_, block_access_list) = executor.finish_with_block_access_list().unwrap();
+            assert_eq!(block_access_list, None);
+        }
     }
 
     #[test]
@@ -765,7 +973,6 @@ mod tests {
     fn inspect_transaction_without_commit_returns_inspector_and_hides_fee_frames() {
         use evm2::{
             Inspector,
-            bytecode::Bytecode,
             interpreter::{Interpreter, Message, MessageResult},
         };
         use morph_primitives::TxMorph;

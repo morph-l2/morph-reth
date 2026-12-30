@@ -3,7 +3,8 @@
 use crate::MorphEthApiError;
 use crate::eth::receipt::MorphReceiptConverter;
 use crate::types::{MorphRpcReceipt, MorphRpcTransaction, MorphTransactionRequest};
-use alloy_primitives::U256;
+use alloy_eips::{BlockId, eip7928::BlockAccessList};
+use alloy_primitives::{Bytes, U256};
 use alloy_rpc_types_eth::Header as RpcHeader;
 use eyre::Result;
 use morph_chainspec::{MORPH_DEFAULT_PRIORITY_FEE, MorphChainSpec};
@@ -507,6 +508,8 @@ where
     }
 }
 
+/// No Morph block has an access list. The default methods would execute the whole block again to
+/// find that out, for every request.
 impl<N, Rpc> GetBlockAccessList for MorphEthApi<N, Rpc>
 where
     N: MorphNodeCore,
@@ -514,6 +517,19 @@ where
     MorphEthApiError: reth_rpc_eth_types::error::FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = EthApiError, Evm = N::Evm>,
 {
+    async fn get_block_access_list(
+        &self,
+        _block_id: BlockId,
+    ) -> Result<Option<BlockAccessList>, Self::Error> {
+        Ok(None)
+    }
+
+    async fn get_raw_block_access_list(
+        &self,
+        _block_id: BlockId,
+    ) -> Result<Option<Bytes>, Self::Error> {
+        Ok(None)
+    }
 }
 
 // ===== Internal container =====

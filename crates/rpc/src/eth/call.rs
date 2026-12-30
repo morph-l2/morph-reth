@@ -8,8 +8,9 @@
 //! - [`EstimateCall::estimate_gas_with`] replaces `MorphEvmConfig::evm_env`'s
 //!   `tx_gas_limit_cap = header.gas_limit()` with `--rpc.gascap` (`0` =
 //!   unlimited) before applying block overrides so `blockOverrides.gasLimit`
-//!   values above `header.gas_limit()` take effect, while fixing three upstream
-//!   estimation defects:
+//!   values above `header.gas_limit()` take effect. From Monteverde on it keeps
+//!   the EIP-7825 cap, which transactions are then subject to on chain. It also
+//!   fixes three upstream estimation defects:
 //!   1. Cap balance allowance using `tx_env.gas_price` (`maxFeePerGas` for
 //!      dynamic-fee requests) instead of `effective_gas_price`.
 //!   2. Guard the `is_basic_transfer` 21,000-gas shortcut with
@@ -30,7 +31,7 @@ use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, Bytes, TxKind, U256, U512};
 use alloy_rpc_types_eth::{BlockId, simulate::SimulatePayload, state::EvmOverrides};
 use evm2::{
-    EvmFeatures, TxResult,
+    EvmFeatures, TxResult, Version,
     evm::{CacheDB, Db},
     interpreter::InstrStop,
     registry::HandlerError,
@@ -127,13 +128,12 @@ where
             EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP,
         );
 
-        // Morph does not enforce EIP-7825's 2^24 cap; `MorphEvmConfig::evm_env` seeds
-        // `tx_gas_limit_cap = header.gas_limit()` to neutralize Osaka's cap during block
-        // execution. Replacing it with `--rpc.gascap` (`0` = unlimited) before block overrides
-        // lets `blockOverrides.gasLimit` above the header limit take effect while bounding all
-        // estimation paths and diagnostic retries to `call_gas_limit()`.
+        evm_env.version_mut().memory_limit = self.evm_memory_limit();
+
+        // Done before block overrides so that `blockOverrides.gasLimit` above the header limit
+        // takes effect.
         let gas_cap = self.call_gas_limit();
-        evm_env.version_mut().tx_gas_limit_cap = if gas_cap == 0 { u64::MAX } else { gas_cap };
+        cap_estimated_gas_limit(evm_env.version_mut(), gas_cap);
 
         request.as_mut().take_nonce();
 
@@ -202,7 +202,8 @@ where
 
         // Only short-circuit basic transfers when the capped gas budget actually
         // covers MIN_TRANSACTION_GAS (21,000); otherwise fall through so the cap
-        // reports `GasRequiredExceedsAllowance`.
+        // reports `GasRequiredExceedsAllowance`. From Monteverde on, a transfer that
+        // creates the recipient fails with 21,000 gas and takes the search below too.
         if is_basic_transfer
             && highest_gas_limit >= MIN_TRANSACTION_GAS
             && let Ok(res) = execute(MIN_TRANSACTION_GAS)
@@ -211,7 +212,7 @@ where
             return Ok(U256::from(res.tx_gas_used()));
         }
 
-        let mut res = match execute(highest_gas_limit) {
+        let res = match execute(highest_gas_limit) {
             Err(err) if err.is_gas_too_high() && gas_constrained => {
                 let retry = execute(max_gas_limit)?;
                 return map_out_of_gas_result::<_, EvmTypesFor<Self::Evm>>(
@@ -250,14 +251,29 @@ where
 
         let optimistic_gas_limit = (gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63;
         if optimistic_gas_limit < highest_gas_limit {
-            res = execute(optimistic_gas_limit)?;
-            gas_used = res.tx_gas_used();
-            update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
-                res,
-                optimistic_gas_limit,
-                &mut highest_gas_limit,
-                &mut lowest_gas_limit,
-            )?;
+            // Under EIP-8037 + EIP-8038 + EIP-7623, warm slot-clearing refunds can push
+            // `total_gas_spent - refunded` below `floor_gas` (making `final_refunded() == 0`)
+            // while `floor_gas < intrinsic + initial_state_gas`, leaving `optimistic_gas_limit`
+            // below the intrinsic minimum. Treat gas-bound rejections as search bounds rather
+            // than aborting estimation.
+            match execute(optimistic_gas_limit) {
+                Ok(optimistic_res) => {
+                    gas_used = optimistic_res.tx_gas_used();
+                    update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
+                        optimistic_res,
+                        optimistic_gas_limit,
+                        &mut highest_gas_limit,
+                        &mut lowest_gas_limit,
+                    )?;
+                }
+                Err(err) if err.is_gas_too_low() => {
+                    lowest_gas_limit = lowest_gas_limit.max(optimistic_gas_limit);
+                }
+                Err(err) if err.is_gas_too_high() => {
+                    highest_gas_limit = optimistic_gas_limit;
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         let mut mid_gas_limit = std::cmp::min(
@@ -422,10 +438,29 @@ where
     }
 }
 
+/// Bounds the gas limits an estimation tries, diagnostic retries included, by `--rpc.gascap`
+/// (`0` = unlimited).
+///
+/// Until Monteverde, Morph does not enforce EIP-7825's 2^24 cap; `MorphEvmConfig::evm_env` seeds
+/// `tx_gas_limit_cap = header.gas_limit()` to neutralize Osaka's cap during block execution, which
+/// this replaces.
+///
+/// From Monteverde on, `tx_gas_limit_cap` is the most execution gas a transaction can use however
+/// high its gas limit is (EIP-8037), so it stays: without it, calls would succeed here that run
+/// out of gas on chain. The gas limit itself has a cap of its own.
+fn cap_estimated_gas_limit(version: &mut Version, gas_cap: u64) {
+    let gas_cap = if gas_cap == 0 { u64::MAX } else { gas_cap };
+    if version.feature(EvmFeatures::EIP8037) {
+        version.tx_total_gas_cap = version.tx_total_gas_cap.min(gas_cap);
+    } else {
+        version.tx_gas_limit_cap = gas_cap;
+    }
+}
+
 /// Returns the EIP-2718 bytes used to size L1 data fees during `eth_estimateGas`.
 ///
 /// `EstimateCall::estimate_gas_with` constructs `tx_env` before clamping its gas limit
-/// to `min(tx_gas_limit_cap, block_gas_limit)`. When an oversized `gas` or `blockOverrides.gasLimit`
+/// to `min(tx_gas_caps().0, block_gas_limit)`. When an oversized `gas` or `blockOverrides.gasLimit`
 /// exceeds that effective cap, re-encode with the capped gas limit so L1 fee sizing matches
 /// `morph-geth`'s `DoEstimateGas` / `ToMessage(gasCap)`.
 fn estimate_l1_fee_rlp_bytes<'a>(
@@ -1073,6 +1108,27 @@ mod tests {
         assert_eq!(cap_call_gas_allowance(0, gas_cap), 0);
         assert_eq!(cap_call_gas_allowance(u64::MAX, 0), u64::MAX);
         assert_eq!(cap_call_gas_allowance(100_000_000, 0), 100_000_000);
+    }
+
+    #[test]
+    fn estimations_keep_the_execution_gas_cap_of_monteverde() {
+        use morph_chainspec::MorphHardfork;
+
+        let caps = |fork, gas_cap| {
+            let mut version = morph_revm::morph_version(fork, 2818, 45_000_000);
+            cap_estimated_gas_limit(&mut version, gas_cap);
+            // The cap of the gas limit, and the one of the execution gas within it.
+            version.tx_gas_caps()
+        };
+        // Not the header's gas limit, which would keep block overrides from raising it.
+        let celadon = MorphHardfork::Celadon;
+        assert_eq!(caps(celadon, 50_000_000), (50_000_000, u64::MAX));
+        assert_eq!(caps(celadon, 0), (u64::MAX, u64::MAX));
+
+        let monteverde = MorphHardfork::Monteverde;
+        assert_eq!(caps(monteverde, 50_000_000), (50_000_000, 1 << 24));
+        assert_eq!(caps(monteverde, 0), (u32::MAX.into(), 1 << 24));
+        assert_eq!(caps(monteverde, u64::MAX), (u32::MAX.into(), 1 << 24));
     }
 
     #[test]

@@ -28,19 +28,21 @@ pub enum MorphPayloadBuilderError {
 
     /// A supplied transaction did not fit the block gas limit during a deterministic build.
     ///
-    /// Only raised when `no_tx_pool` is set. Sequencer assembly instead stops packing and
-    /// seals the block with whatever already fits, leaving the rest for the next block.
+    /// Only raised when `no_tx_pool` is set. Sequencer assembly (`!no_tx_pool`) only accepts L1
+    /// messages in the supplied list; when an L1 message does not fit remaining block gas,
+    /// assembly stops L1 packing and rolls the rest over to the next block.
     #[error(
         "transaction {tx_index} exceeds block gas limit during deterministic build: \
-         tx_gas={tx_gas}, gas_pool_used={gas_pool_used}, block_gas_limit={block_gas_limit}"
+         tx_gas={tx_gas}, block_available_gas={block_available_gas}, \
+         block_gas_limit={block_gas_limit}"
     )]
     BlockGasLimitExceeded {
         /// Index of the offending transaction in the supplied list.
         tx_index: usize,
         /// Gas limit of the offending transaction.
         tx_gas: u64,
-        /// Gas unavailable to later transactions under the block gas-pool rules.
-        gas_pool_used: u64,
+        /// Gas the block had left for the transaction, in the dimension that was too small.
+        block_available_gas: u64,
         /// Gas limit of the block being built.
         block_gas_limit: u64,
     },

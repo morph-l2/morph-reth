@@ -4,14 +4,15 @@
 //! that is used by both the validator (for new transactions) and the maintenance
 //! task (for revalidating existing transactions).
 
+use alloy_consensus::Transaction;
 use alloy_primitives::{Address, U256};
 use morph_chainspec::hardfork::MorphHardfork;
 use morph_primitives::{
     MorphTxEnvelope, TxMorph,
     transaction::morph_transaction::{MORPH_TX_VERSION_1, MORPH_TX_VERSION_2},
 };
-use morph_revm::{MorphEvmEnv, TokenFeeInfo};
-use reth_evm::Database;
+use morph_revm::{MorphEvmEnv, TokenFeeInfo, handler::new_sender_state_gas};
+use reth_evm::{Database, EvmEnv};
 
 use crate::{
     MorphTxError, MorphTxValidationError,
@@ -27,6 +28,8 @@ pub struct MorphTxValidationInput<'a> {
     pub consensus_tx: &'a MorphTxEnvelope,
     /// The sender's address
     pub sender: Address,
+    /// Whether the sender has an account: a nonce, code or ETH. Tokens do not make one.
+    pub sender_exists: bool,
     /// The sender's ETH balance (for tx.value() check)
     pub eth_balance: U256,
     /// L1 data fee (pre-calculated)
@@ -56,7 +59,7 @@ pub struct MorphTxValidationResult {
 /// This is the main entry point for MorphTx validation. It:
 /// 1. Validates structural MorphTx rules (`version`, `fee_limit`, memo length, fee ordering)
 /// 2. Validates ETH balance >= tx.value() (value is still paid in ETH)
-/// 3. For `fee_token_id > 0`, validates token usability and balance with REVM-compatible fee_limit semantics
+/// 3. For `fee_token_id > 0`, validates that a new sender can pay for its account, then token usability and balance with REVM-compatible fee_limit semantics
 /// 4. For `fee_token_id == 0`, validates ETH can cover full tx cost + L1 data fee
 ///
 pub fn validate_morph_tx<DB: Database>(
@@ -179,6 +182,12 @@ pub(crate) fn validate_morph_tx_with<E>(
         });
     }
 
+    // Only the first transaction of a sender creates its account. Those queued behind it find the
+    // account when their turn comes.
+    if !input.sender_exists && morph_tx.nonce == 0 {
+        validate_new_sender_gas(morph_tx, input.sender, input.evm_env)?;
+    }
+
     let token_info = resolve_token(fee_token_id, input.sender)?;
 
     // Defensive usability guards in case a custom resolver did not check them.
@@ -230,17 +239,50 @@ pub(crate) fn validate_morph_tx_with<E>(
     })
 }
 
+/// Validates that a token-fee MorphTx can pay for the account it creates for its sender, which
+/// execution requires up front (see [`new_sender_state_gas`]).
+fn validate_new_sender_gas(
+    morph_tx: &TxMorph,
+    sender: Address,
+    evm_env: &MorphEvmEnv,
+) -> Result<(), MorphTxError> {
+    let gas = evm_env.transaction_validation_gas_rules().calculate(
+        sender,
+        morph_tx.to,
+        morph_tx.value,
+        &morph_tx.input,
+        morph_tx.access_list.len() as u64,
+        morph_tx.access_list.storage_keys_count() as u64,
+        morph_tx.authorization_count().unwrap_or_default(),
+    );
+    let required = gas.intrinsic_gas + new_sender_state_gas(&evm_env.version);
+    if morph_tx.gas_limit < required {
+        return Err(MorphTxError::NewSenderGasTooLow {
+            gas_limit: morph_tx.gas_limit,
+            required,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use alloy_consensus::Signed;
+    use alloy_consensus::{Signed, transaction::Recovered};
+    use alloy_eips::{
+        eip2930::{AccessList, AccessListItem},
+        eip7702::{Authorization, SignedAuthorization},
+    };
     use alloy_primitives::{B256, Bytes, Signature, TxKind, address};
     use evm2::bytecode::Bytecode;
     use evm2::evm::{AccountInfo, CacheDB, DynDatabase, EmptyDB, InMemoryDB};
+    use evm2::registry::HandlerError;
     use morph_primitives::{TxMorph, transaction::morph_transaction::MORPH_TX_VERSION_1};
     use morph_revm::{
-        L2_TOKEN_REGISTRY_ADDRESS, compute_mapping_slot, compute_mapping_slot_for_address,
+        L2_TOKEN_REGISTRY_ADDRESS, MorphTxEnv, compute_mapping_slot,
+        compute_mapping_slot_for_address,
     };
+    use reth_evm::FromRecoveredTx;
 
     /// The environment the fee-token balance query is evaluated in.
     pub(crate) fn test_evm_env(hardfork: MorphHardfork) -> MorphEvmEnv {
@@ -399,6 +441,7 @@ pub(crate) mod tests {
         let input = MorphTxValidationInput {
             consensus_tx: &envelope,
             sender,
+            sender_exists: true,
             eth_balance: U256::from(1_000_000_000_000_000_000u128),
             l1_data_fee: U256::from(100_000),
             hardfork: MorphHardfork::Viridian,
@@ -440,6 +483,7 @@ pub(crate) mod tests {
         let input = MorphTxValidationInput {
             consensus_tx: &envelope,
             sender,
+            sender_exists: true,
             eth_balance: U256::from(1_000_000_000_000_000_000u128),
             l1_data_fee: U256::ZERO,
             hardfork: MorphHardfork::Jade,
@@ -482,6 +526,7 @@ pub(crate) mod tests {
         let input = MorphTxValidationInput {
             consensus_tx: &envelope,
             sender,
+            sender_exists: true,
             eth_balance: U256::from(1_000_000_000_000_000_000u128),
             l1_data_fee: U256::ZERO,
             hardfork: MorphHardfork::Jade,
@@ -525,6 +570,7 @@ pub(crate) mod tests {
         let input = MorphTxValidationInput {
             consensus_tx: &envelope,
             sender,
+            sender_exists: true,
             eth_balance: U256::from(1_000_000_000_000_000_000u128),
             l1_data_fee: U256::ZERO,
             hardfork: MorphHardfork::Emerald,
@@ -570,6 +616,7 @@ pub(crate) mod tests {
         let mut input = MorphTxValidationInput {
             consensus_tx: &envelope,
             sender,
+            sender_exists: true,
             eth_balance: U256::from(1_000_000_000_000_000_000u128),
             l1_data_fee: U256::ZERO,
             hardfork: MorphHardfork::Jade,
@@ -630,12 +677,116 @@ pub(crate) mod tests {
         let input = MorphTxValidationInput {
             consensus_tx: &envelope,
             sender: TOKEN_PAYER,
+            sender_exists: true,
             eth_balance: U256::ZERO,
             l1_data_fee: U256::ZERO,
             hardfork: MorphHardfork::Celadon,
             evm_env: &env,
         };
         validate_morph_tx(db, &input)
+    }
+
+    /// The pool has to ask for exactly the gas that execution requires: less would let in
+    /// transactions that are never included, more would refuse valid ones.
+    #[test]
+    fn gas_of_a_new_sender_is_what_execution_requires() {
+        const FORK: MorphHardfork = MorphHardfork::Monteverde;
+        let plain = match token_fee_envelope() {
+            MorphTxEnvelope::Morph(signed) => signed.strip_signature(),
+            _ => unreachable!(),
+        };
+        let authorization = SignedAuthorization::new_unchecked(
+            Authorization {
+                chain_id: U256::from(2818),
+                address: FEE_TOKEN,
+                nonce: 0,
+            },
+            0,
+            U256::ONE,
+            U256::ONE,
+        );
+        let access_list = AccessList(vec![AccessListItem {
+            address: FEE_TOKEN,
+            storage_keys: vec![B256::ZERO; 3],
+        }]);
+        let cases = [
+            plain.clone(),
+            TxMorph {
+                to: TxKind::Call(TOKEN_PAYER),
+                ..plain.clone()
+            },
+            TxMorph {
+                to: TxKind::Create,
+                input: vec![0; 100].into(),
+                ..plain.clone()
+            },
+            TxMorph {
+                input: vec![1; 100].into(),
+                access_list,
+                ..plain.clone()
+            },
+            TxMorph {
+                version: MORPH_TX_VERSION_2,
+                authorization_list: vec![authorization; 2],
+                ..plain
+            },
+        ];
+
+        // The token has no `transfer`, so execution has to move its balances by slot. They are in a
+        // mapping at slot 0, which the registry stores plus one.
+        let tokens = U256::from(u64::MAX);
+        let mut db = call_mode_token_state(1, FEE_TOKEN, TOKEN_PAYER, tokens, BALANCE_OF_RUNTIME);
+        let [_, (slot, _), ..] = call_mode_registry_storage(1, FEE_TOKEN);
+        db.insert_account_storage(&L2_TOKEN_REGISTRY_ADDRESS, &slot, &U256::ONE);
+        let registry = AccountInfo::default().with_nonce(1);
+        db.insert_account_info(&L2_TOKEN_REGISTRY_ADDRESS, registry);
+
+        for tx in cases {
+            let with_gas = |gas_limit| {
+                let tx = TxMorph {
+                    gas_limit,
+                    ..tx.clone()
+                };
+                MorphTxEnvelope::Morph(Signed::new_unhashed(tx, Signature::test_signature()))
+            };
+            // What the pool and the EVM ask for, or `None` if `gas_limit` is enough.
+            let pool = |gas_limit| {
+                let input = MorphTxValidationInput {
+                    consensus_tx: &with_gas(gas_limit),
+                    sender: TOKEN_PAYER,
+                    sender_exists: false,
+                    eth_balance: U256::ZERO,
+                    l1_data_fee: U256::ZERO,
+                    hardfork: FORK,
+                    evm_env: &test_evm_env(FORK),
+                };
+                match validate_morph_tx(&mut db.clone(), &input) {
+                    Ok(_) => None,
+                    Err(MorphTxValidationError::Invalid(MorphTxError::NewSenderGasTooLow {
+                        required,
+                        ..
+                    })) => Some(required),
+                    Err(error) => panic!("{error:?}"),
+                }
+            };
+            let evm = |gas_limit| {
+                let block = morph_revm::MorphBlockEnv::default();
+                let env = morph_revm::morph_evm_env(FORK, 2818, 30_000_000, block);
+                let tx = Recovered::new_unchecked(with_gas(gas_limit), TOKEN_PAYER);
+                let tx = Recovered::new_unchecked(MorphTxEnv::from_recovered_tx(tx), TOKEN_PAYER);
+                match morph_revm::morph_evm(db.clone(), env).transact(&tx) {
+                    Ok(_) => None,
+                    Err(HandlerError::IntrinsicGasTooLow { required, .. }) => Some(required),
+                    Err(error) => panic!("{error:?}"),
+                }
+            };
+            let required = pool(0).unwrap();
+            assert!(required > 183_600);
+            for gas_limit in [0, required - 1, required] {
+                assert_eq!(pool(gas_limit), evm(gas_limit), "{gas_limit}: {tx:?}");
+            }
+            assert_eq!(evm(required), None);
+        }
     }
 
     #[test]

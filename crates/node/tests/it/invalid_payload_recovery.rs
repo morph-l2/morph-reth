@@ -214,7 +214,8 @@ async fn safe_exempt_rejection_does_not_poison_the_safe_import() -> eyre::Result
         .with_fees(25_000_000_000, 1_000_000_000)
         .with_gas_limit(100_000)
         .build_signed()?;
-    let mut params = AssembleL2BlockParams::new(1, vec![oversized_tx]);
+    sequencer.rpc.inject_tx(oversized_tx).await?;
+    let mut params = AssembleL2BlockParams::empty(1);
     params.timestamp = Some(head_timestamp(&sequencer)? + 1);
     let block = assemble_l2_block(&sequencer, params).await?;
     assert_eq!(block.transactions.len(), 1);
