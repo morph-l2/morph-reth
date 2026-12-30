@@ -1,7 +1,7 @@
 //! P2P network E2E tests.
 
 use morph_node::test_utils::{TestNodeBuilder, make_transfer_tx, wallet_at_index};
-use reth_network::NetworkInfo;
+use reth_network::{NetworkInfo, Peers, types::EthVersion};
 use reth_provider::BlockNumReader;
 use reth_transaction_pool::TransactionPool;
 
@@ -48,6 +48,44 @@ async fn peer_pool_reaches_node_before_first_block() -> eyre::Result<()> {
         tokio::time::sleep(POLL_INTERVAL).await;
     }
     assert_eq!(sequencer.inner.provider.best_block_number()?, 0);
+
+    Ok(())
+}
+
+/// Nodes do not offer `eth/71` to each other, the version that only adds the exchange of block
+/// access lists, and settle on `eth/70`.
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_do_not_exchange_block_access_lists() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (nodes, _) = TestNodeBuilder::new().with_num_nodes(2).build().await?;
+
+    for node in &nodes {
+        let deadline = tokio::time::Instant::now() + NETWORK_POLL_BUDGET;
+        let peers = loop {
+            let peers = node.inner.network.get_all_peers().await?;
+            if !peers.is_empty() {
+                break peers;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the nodes never connected"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+
+        for peer in peers {
+            assert_eq!(peer.eth_version, EthVersion::Eth70);
+            let offered: Vec<_> = peer
+                .capabilities
+                .capabilities()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(offered.contains(&"eth/70".to_owned()), "{offered:?}");
+            assert!(!offered.contains(&"eth/71".to_owned()), "{offered:?}");
+        }
+    }
 
     Ok(())
 }
