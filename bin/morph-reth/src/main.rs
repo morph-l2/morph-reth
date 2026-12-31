@@ -100,15 +100,25 @@ fn apply_morph_cli_defaults(
 /// `--rpc-cache.prewarm-bals` asks for the access list of every new block to cache it, until the
 /// first block that commits to one. A Morph block never does and none has a list to cache, so the
 /// task would run for the life of the node and do nothing. Refusing the option says so.
+///
+/// `--snap.v2` offers `snap/2` to peers. Its requests include one for block access lists, the
+/// same one `eth/71` has, which the node does not offer for that reason. No Morph node syncs over
+/// `snap/2`, so offering it would only serve state to whoever asks.
 fn reject_block_access_list_options(
     cli: &Cli<MorphChainSpecParser, MorphArgs, MorphRpcModuleValidator, MorphSubcommand>,
 ) -> Result<(), String> {
-    if let Commands::Node(command) = &cli.command
-        && command.rpc.rpc_state_cache.prewarm_bals.is_some()
-    {
+    let Commands::Node(command) = &cli.command else {
+        return Ok(());
+    };
+    if command.rpc.rpc_state_cache.prewarm_bals.is_some() {
         return Err(
             "--rpc-cache.prewarm-bals is not supported: Morph blocks have no block access list"
                 .to_owned(),
+        );
+    }
+    if command.network.snap_v2 {
+        return Err(
+            "--snap.v2 is not supported: Morph blocks have no block access list".to_owned(),
         );
     }
     Ok(())
@@ -368,6 +378,13 @@ mod tests {
             let err = reject_block_access_list_options(&cli).unwrap_err();
             assert!(err.contains("--rpc-cache.prewarm-bals"), "{err}");
         }
+    }
+
+    #[test]
+    fn snap_v2_is_rejected() {
+        let cli = parse_cli(["morph-reth", "node", "--chain", "hoodi", "--snap.v2"]);
+        let err = reject_block_access_list_options(&cli).unwrap_err();
+        assert!(err.contains("--snap.v2"), "{err}");
     }
 
     #[test]
