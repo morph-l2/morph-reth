@@ -2,6 +2,7 @@
 
 use crate::MorphNode;
 use alloy_consensus::BlockHeader;
+use alloy_eip7928::bal::RawBal;
 use alloy_primitives::{B256, keccak256};
 use morph_chainspec::{
     L2_MESSAGE_QUEUE_ADDRESS, L2_MESSAGE_QUEUE_WITHDRAW_TRIE_ROOT_SLOT, MorphChainSpec,
@@ -532,6 +533,17 @@ where
     }
 }
 
+/// Drops the block access list that was downloaded with a block.
+///
+/// No Morph fork has block access lists (EIP-7928). The upstream validator executes a block
+/// through its access list whenever one is attached, and ends that path by taking the access
+/// list the executor recorded. The Morph executor never records one.
+fn without_block_access_list(
+    block: SealedBlockWith<Block, Option<RawBal>>,
+) -> SealedBlockWith<Block, Option<RawBal>> {
+    SealedBlockWith::from_block(block.split().0)
+}
+
 impl<P, Evm> EngineValidator<MorphPayloadTypes, MorphPrimitives>
     for MorphTreeEngineValidator<P, Evm>
 where
@@ -604,9 +616,10 @@ where
 
     fn validate_block(
         &mut self,
-        block: SealedBlockWith<morph_primitives::Block, Option<alloy_eip7928::bal::RawBal>>,
+        block: SealedBlockWith<morph_primitives::Block, Option<RawBal>>,
         ctx: TreeCtx<'_, MorphPrimitives>,
     ) -> reth_engine_tree::tree::ValidationOutcome<MorphPrimitives> {
+        let block = without_block_access_list(block);
         let block_hash = block.block().hash();
         let l1_validation = self.validate_next_l1_msg_index_for_block(block.block(), &ctx);
         self.post_execution_validator
@@ -1178,6 +1191,23 @@ mod tests {
         let block = morph_primitives::Block::new(header, body);
         let sealed = reth_primitives_traits::SealedBlock::new_unchecked(block, hash);
         reth_primitives_traits::RecoveredBlock::new_sealed(sealed, Vec::new())
+    }
+
+    /// A downloaded block keeps its access list only when the header commits to it, so that is
+    /// the block to strip.
+    #[test]
+    fn downloaded_block_loses_its_access_list() {
+        // The empty access list, an empty RLP list.
+        let access_list = RawBal::new(vec![0xc0].into());
+        let mut header = MorphHeader::default();
+        header.inner.block_access_list_hash = Some(access_list.hash());
+        let block = SealedBlock::seal_slow(Block::new(header, BlockBody::default()));
+        let hash = block.hash();
+
+        let block = without_block_access_list(SealedBlockWith::new(block, Some(access_list)));
+
+        assert!(block.data().is_none());
+        assert_eq!(block.block().hash(), hash);
     }
 
     /// Block-input path (P2P sync, pipeline backfill) reaches
