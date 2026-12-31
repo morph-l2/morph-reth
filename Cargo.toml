@@ -131,9 +131,11 @@ reth-consensus-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2
 reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-db-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-e2e-test-utils = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ecies = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-engine-local = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-engine-tree = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-eth-wire = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-exex = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-exex-test-utils = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-execution-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }

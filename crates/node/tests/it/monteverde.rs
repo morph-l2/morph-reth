@@ -468,7 +468,8 @@ async fn rpc_follows_the_fork() -> eyre::Result<()> {
         assert_eq!(blocks[0].get("slotNumber"), None);
     }
 
-    // No block has an access list, whichever way it is asked for.
+    // No block has an access list, whichever way it is asked for, and the answer says so: a
+    // `null` would read as a list that is not there yet.
     for (number, hash) in [
         (BEFORE, canonical_block(node, 1)?.header.hash_slow()),
         (AFTER, canonical_block(node, 2)?.header.hash_slow()),
@@ -479,8 +480,8 @@ async fn rpc_follows_the_fork() -> eyre::Result<()> {
             ("eth_getBlockAccessList", json!(number)),
             ("eth_getBlockAccessListRaw", json!(number)),
         ] {
-            let response: Value = client.request(method, (block,)).await?;
-            assert_eq!(response, Value::Null, "{method}");
+            let answer = ask_for_access_list(&client, method, json!([block])).await;
+            assert_eq!(answer, AccessListAnswer::NotAvailable, "{method}");
         }
     }
 
@@ -493,6 +494,180 @@ async fn rpc_follows_the_fork() -> eyre::Result<()> {
     assert_eq!(pending["transactions"].as_array().unwrap().len(), 1);
     assert_eq!(pending["gasUsed"], json!(U64::from(NEW_ACCOUNT_STATE_GAS)));
     assert_eq!(pending.get("blockAccessListHash"), None);
+    Ok(())
+}
+
+/// How a node answers a request for the access list of a block.
+#[derive(Debug, PartialEq, Eq)]
+enum AccessListAnswer {
+    /// The node has the block, and no Morph block has a list.
+    NotAvailable,
+    BlockNotFound,
+    Null,
+    InvalidParams,
+    Other(String),
+}
+
+async fn ask_for_access_list(
+    client: &alloy_rpc_client::RpcClient,
+    method: &'static str,
+    params: Value,
+) -> AccessListAnswer {
+    let response: Result<Value, _> = client.request(method, params).await;
+    match response {
+        Ok(Value::Null) => AccessListAnswer::Null,
+        Ok(value) => AccessListAnswer::Other(value.to_string()),
+        Err(alloy_json_rpc::RpcError::ErrorResp(error)) => {
+            match (error.code, error.message.as_ref()) {
+                (-32001, "Block access list is not available on Morph") => {
+                    AccessListAnswer::NotAvailable
+                }
+                (-32001, message) if message.starts_with("block not found") => {
+                    AccessListAnswer::BlockNotFound
+                }
+                (-32602, _) => AccessListAnswer::InvalidParams,
+                (code, message) => AccessListAnswer::Other(format!("{code}: {message}")),
+            }
+        }
+        Err(error) => AccessListAnswer::Other(error.to_string()),
+    }
+}
+
+/// However a block is named and whichever server is asked, the answer about its access list
+/// depends on one thing: whether the node has the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn access_list_answer_depends_only_on_the_block() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    const BY_ID: [&str; 3] = [
+        "eth_getBlockAccessList",
+        "eth_getBlockAccessListRaw",
+        "debug_getRawBlockAccessList",
+    ];
+    const BY_NUMBER: &str = "eth_getBlockAccessListByBlockNumber";
+    const BY_HASH: &str = "eth_getBlockAccessListByBlockHash";
+
+    let (nodes, wallet) = TestNodeBuilder::new()
+        .with_monteverde_time(2)
+        .build()
+        .await?;
+    let node = &nodes[0];
+    let signer = wallet_at_index(0, wallet.chain_id);
+    // A block with a transaction before the fork, and two after it.
+    for tx_nonce in 0..3 {
+        let tx = transaction(&signer, tx_nonce, 300_000, new_account(tx_nonce), 1, vec![]);
+        node.rpc.inject_tx(tx).await?;
+        assert_eq!(produce(node, vec![]).await?.transactions.len(), 1);
+    }
+    let client = node
+        .rpc_client()
+        .ok_or_else(|| eyre::eyre!("HTTP RPC client not available"))?;
+
+    for number in 0..=3 {
+        let hash = canonical_block(node, number)?.header.hash_slow();
+        let number = json!(U64::from(number));
+        let names = [
+            number.clone(),
+            json!(hash),
+            json!({ "blockHash": hash }),
+            json!({ "blockHash": hash, "requireCanonical": true }),
+            json!({ "blockNumber": number }),
+        ];
+        let mut requests = vec![(BY_NUMBER, number.clone()), (BY_HASH, json!(hash))];
+        for method in BY_ID {
+            requests.extend(names.iter().map(|name| (method, name.clone())));
+        }
+        for (method, name) in requests {
+            let answer = ask_for_access_list(&client, method, json!([name])).await;
+            assert_eq!(answer, AccessListAnswer::NotAvailable, "{method} {name}");
+        }
+    }
+
+    // A tag names a block or it does not, as for `eth_getBlockByNumber`.
+    for tag in ["latest", "earliest", "safe", "finalized"] {
+        let block: Value = client.request("eth_getBlockByNumber", (tag, false)).await?;
+        let expected = if block.is_null() {
+            AccessListAnswer::BlockNotFound
+        } else {
+            AccessListAnswer::NotAvailable
+        };
+        for method in BY_ID.into_iter().chain([BY_NUMBER]) {
+            let answer = ask_for_access_list(&client, method, json!([tag])).await;
+            assert_eq!(answer, expected, "{method} {tag}");
+        }
+    }
+
+    let unknown = B256::repeat_byte(0xab);
+    let mut missing = vec![(BY_NUMBER, json!("0x64")), (BY_HASH, json!(unknown))];
+    for method in BY_ID {
+        missing.push((method, json!("0x64")));
+        missing.push((method, json!(unknown)));
+        missing.push((method, json!({ "blockHash": unknown })));
+    }
+    for (method, name) in missing {
+        let answer = ask_for_access_list(&client, method, json!([name])).await;
+        assert_eq!(answer, AccessListAnswer::BlockNotFound, "{method} {name}");
+    }
+
+    // The pending block has no list on any chain. The raw `debug` method reports every missing
+    // list as a missing block, as it does on Ethereum.
+    for (method, expected) in [
+        ("eth_getBlockAccessList", AccessListAnswer::Null),
+        ("eth_getBlockAccessListRaw", AccessListAnswer::Null),
+        (BY_NUMBER, AccessListAnswer::Null),
+        (
+            "debug_getRawBlockAccessList",
+            AccessListAnswer::BlockNotFound,
+        ),
+        (BY_HASH, AccessListAnswer::InvalidParams),
+    ] {
+        let answer = ask_for_access_list(&client, method, json!(["pending"])).await;
+        assert_eq!(answer, expected, "{method}");
+    }
+
+    for method in BY_ID.into_iter().chain([BY_NUMBER, BY_HASH]) {
+        for params in [
+            json!([]),
+            json!(["nonsense"]),
+            json!([{ "blockHash": "0x12" }]),
+        ] {
+            let answer = ask_for_access_list(&client, method, params.clone()).await;
+            assert_eq!(answer, AccessListAnswer::InvalidParams, "{method} {params}");
+        }
+    }
+
+    // The consensus client reads the same answers off the authenticated server.
+    let authenticated = node.auth_server_handle().http_client();
+    let hash = canonical_block(node, 3)?.header.hash_slow();
+    for (method, name, expected) in [
+        (
+            "eth_getBlockAccessList",
+            json!("0x3"),
+            AccessListAnswer::NotAvailable,
+        ),
+        (
+            "eth_getBlockAccessListRaw",
+            json!(hash),
+            AccessListAnswer::NotAvailable,
+        ),
+        (BY_NUMBER, json!("0x3"), AccessListAnswer::NotAvailable),
+        (BY_HASH, json!(hash), AccessListAnswer::NotAvailable),
+        (
+            "eth_getBlockAccessList",
+            json!("0x64"),
+            AccessListAnswer::BlockNotFound,
+        ),
+        (BY_HASH, json!(unknown), AccessListAnswer::BlockNotFound),
+        (
+            "eth_getBlockAccessList",
+            json!("pending"),
+            AccessListAnswer::Null,
+        ),
+    ] {
+        let answer = ask_for_access_list(&authenticated, method, json!([name])).await;
+        assert_eq!(answer, expected, "{method} {name}");
+    }
+
     Ok(())
 }
 
