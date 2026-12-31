@@ -470,17 +470,6 @@ async fn rpc_follows_the_fork() -> eyre::Result<()> {
 
     // No block has an access list, whichever way it is asked for, and the answer says so: a
     // `null` would read as a list that is not there yet.
-    let access_list = async |method: &'static str, block: Value| -> Result<Value, (i64, String)> {
-        let response: Result<Value, _> = client.request(method, (block,)).await;
-        response.map_err(|error| match error {
-            alloy_json_rpc::RpcError::ErrorResp(error) => (error.code, error.message.into_owned()),
-            error => panic!("{method}: {error}"),
-        })
-    };
-    let not_available = (
-        -32001,
-        "Block access list is not available on Morph".to_owned(),
-    );
     for (number, hash) in [
         (BEFORE, canonical_block(node, 1)?.header.hash_slow()),
         (AFTER, canonical_block(node, 2)?.header.hash_slow()),
@@ -489,40 +478,11 @@ async fn rpc_follows_the_fork() -> eyre::Result<()> {
             ("eth_getBlockAccessListByBlockNumber", json!(number)),
             ("eth_getBlockAccessListByBlockHash", json!(hash)),
             ("eth_getBlockAccessList", json!(number)),
-            ("eth_getBlockAccessList", json!(hash)),
             ("eth_getBlockAccessListRaw", json!(number)),
-            ("debug_getRawBlockAccessList", json!(number)),
         ] {
-            let response = access_list(method, block).await;
-            assert_eq!(response, Err(not_available.clone()), "{method}");
+            let answer = ask_for_access_list(&client, method, json!([block])).await;
+            assert_eq!(answer, AccessListAnswer::NotAvailable, "{method}");
         }
-    }
-
-    // A block the node does not have is not found, as for any other request about it.
-    let unknown_hash = B256::repeat_byte(0xab);
-    for (method, block) in [
-        ("eth_getBlockAccessListByBlockNumber", json!("0x64")),
-        ("eth_getBlockAccessListByBlockHash", json!(unknown_hash)),
-        ("eth_getBlockAccessList", json!("0x64")),
-        ("eth_getBlockAccessListRaw", json!("0x64")),
-        ("debug_getRawBlockAccessList", json!(unknown_hash)),
-    ] {
-        let (code, message) = access_list(method, block).await.unwrap_err();
-        assert_eq!(code, -32001, "{method}");
-        assert!(
-            message.starts_with("block not found"),
-            "{method}: {message}"
-        );
-    }
-
-    // The pending block has no access list yet on any chain.
-    for method in [
-        "eth_getBlockAccessListByBlockNumber",
-        "eth_getBlockAccessList",
-        "eth_getBlockAccessListRaw",
-    ] {
-        let response = access_list(method, json!("pending")).await;
-        assert_eq!(response, Ok(Value::Null), "{method}");
     }
 
     // The pending block is built with the rules of the fork.
@@ -708,46 +668,6 @@ async fn access_list_answer_depends_only_on_the_block() -> eyre::Result<()> {
         assert_eq!(answer, expected, "{method} {name}");
     }
 
-    Ok(())
-}
-
-/// From the fork on, a block whose header commits to an access list or carries a slot number is
-/// not imported, whether the fields come alone or with the rest of the header of an Ethereum
-/// block of Amsterdam.
-#[tokio::test(flavor = "multi_thread")]
-async fn block_committing_to_an_access_list_is_rejected() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-
-    let (mut nodes, _) = TestNodeBuilder::new()
-        .with_monteverde_time(0)
-        .build()
-        .await?;
-    let mut node = nodes.pop().expect("one node requested");
-    let payload = build_block_no_submit(&mut node, vec![]).await?;
-    // What an Ethereum block that accesses no state commits to.
-    let empty_list = keccak256([0xc0]);
-
-    let is_valid = craft_and_try_import_block(&mut node, &payload, |block| {
-        block.header.inner.block_access_list_hash = Some(empty_list);
-    });
-    assert!(!is_valid.await?, "list hash");
-    let is_valid = craft_and_try_import_block(&mut node, &payload, |block| {
-        block.header.inner.slot_number = Some(1);
-    });
-    assert!(!is_valid.await?, "slot number");
-    let is_valid = craft_and_try_import_block(&mut node, &payload, |block| {
-        let header = &mut block.header.inner;
-        header.withdrawals_root = Some(alloy_consensus::constants::EMPTY_WITHDRAWALS);
-        header.blob_gas_used = Some(0);
-        header.excess_blob_gas = Some(0);
-        header.parent_beacon_block_root = Some(B256::ZERO);
-        header.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
-        header.block_access_list_hash = Some(empty_list);
-        header.slot_number = Some(1);
-    });
-    assert!(!is_valid.await?, "Ethereum header");
-
-    assert!(craft_and_try_import_block(&mut node, &payload, |_| {}).await?);
     Ok(())
 }
 

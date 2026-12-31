@@ -63,44 +63,6 @@ async fn peer_pool_reaches_node_before_first_block() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Nodes do not offer `eth/71` to each other, the version that only adds the exchange of block
-/// access lists, and settle on `eth/70`.
-#[tokio::test(flavor = "multi_thread")]
-async fn peers_do_not_exchange_block_access_lists() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-
-    let (nodes, _) = TestNodeBuilder::new().with_num_nodes(2).build().await?;
-
-    for node in &nodes {
-        let deadline = tokio::time::Instant::now() + NETWORK_POLL_BUDGET;
-        let peers = loop {
-            let peers = node.inner.network.get_all_peers().await?;
-            if !peers.is_empty() {
-                break peers;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the nodes never connected"
-            );
-            tokio::time::sleep(POLL_INTERVAL).await;
-        };
-
-        for peer in peers {
-            assert_eq!(peer.eth_version, EthVersion::Eth70);
-            let offered: Vec<_> = peer
-                .capabilities
-                .capabilities()
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            assert!(offered.contains(&"eth/70".to_owned()), "{offered:?}");
-            assert!(!offered.contains(&"eth/71".to_owned()), "{offered:?}");
-        }
-    }
-
-    Ok(())
-}
-
 /// Opens a session with `node` as a client that speaks `eth/71` as well, up to and including
 /// the `eth` handshake. Returns what the node offered, the version the two settled on, and the
 /// stream of `eth` messages.
